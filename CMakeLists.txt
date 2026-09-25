@@ -10,7 +10,25 @@ project(
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(cmake/CompilerOptions.cmake)
+
+add_library(rqe
+    src/data/value.cpp
+)
+
+target_include_directories(
+    rqe
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+target_link_libraries(
+    rqe
+    PRIVATE
+        rqe_project_options
+        rqe_project_warnings
+)
 
 enable_testing()

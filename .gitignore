@@ -31,3 +31,6 @@ logs/
 .idea/
 .vscode/
 *.swp
+
+# Tool cache
+.cache/
