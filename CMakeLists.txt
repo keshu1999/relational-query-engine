@@ -16,6 +16,7 @@ include(cmake/CompilerOptions.cmake)
 
 add_library(rqe
     src/data/value.cpp
+    src/data/schema.cpp
 )
 
 target_include_directories(
