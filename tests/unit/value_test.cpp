@@ -1,33 +1,58 @@
 #include "rqe/data/value.hpp"
+#include "common/test_helpers.hpp"
 
-#include <exception>
-#include <iostream>
 #include <limits>
 #include <stdexcept>
 
 namespace {
 
-// Unlike assert(), these checks remain active in Release builds.
-void require(bool condition, const char* message)
+using rqe::test::require;
+
+using rqe::test::check_value;
+using rqe::test::require_throws;
+
+void test_integer_literal_construction()
 {
-    if (!condition) {
-        throw std::runtime_error(message);
+    check_value(rqe::Value{42}, rqe::DataType::Int64, std::int64_t{42});
+    check_value(rqe::Value{-42}, rqe::DataType::Int64, std::int64_t{-42});
+    check_value(rqe::Value{0}, rqe::DataType::Int64, std::int64_t{0});
+
+    for (int number : {std::numeric_limits<int>::min(), std::numeric_limits<int>::max()}) {
+        check_value(rqe::Value{number}, rqe::DataType::Int64,
+                    static_cast<std::int64_t>(number));
     }
 }
 
-template <typename T>
-void check_value(const rqe::Value& value, rqe::DataType type, const T& expected)
+void test_string_literal_construction()
 {
-    require(value.type() == type, "incorrect declared type");
-    require(!value.is_null(), "non-NULL value reported as NULL");
-    const T* stored = std::get_if<T>(&value.storage());
-    require(stored != nullptr, "incorrect variant alternative");
-    require(*stored == expected, "stored value differs from input");
+    check_value(rqe::Value("Alice"), rqe::DataType::String, std::string{"Alice"});
+    check_value(rqe::Value{"Alice"}, rqe::DataType::String, std::string{"Alice"});
+    check_value(rqe::Value{""}, rqe::DataType::String, std::string{});
+
+    char source[] = "Alice";
+    const rqe::Value value{source};
+    source[0] = 'X';
+    check_value(value, rqe::DataType::String, std::string{"Alice"});
+}
+
+void test_null_c_string_rejection()
+{
+    const char* null_string = nullptr;
+    require_throws<std::invalid_argument>([&] {
+        (void)rqe::Value{null_string};
+    }, "null C string must throw std::invalid_argument");
+}
+
+void test_nullptr_literal_rejection()
+{
+    require_throws<std::invalid_argument>([] {
+        (void)rqe::Value{nullptr};
+    }, "nullptr literal must throw std::invalid_argument");
 }
 
 void test_integers()
 {
-    int64_t numbers[] = {
+    std::int64_t numbers[] = {
         std::int64_t{0},
         std::int64_t{42},
         std::int64_t{-42},
@@ -95,26 +120,15 @@ void test_typed_nulls()
 
 int main()
 {
-    const struct Test {
-        const char* name;
-        void (*run)();
-    } tests[] = {
+    return rqe::test::run_tests({
+        {"integer literal construction", test_integer_literal_construction},
+        {"string literal construction", test_string_literal_construction},
+        {"null C string rejection", test_null_c_string_rejection},
+        {"nullptr literal rejection", test_nullptr_literal_rejection},
         {"integers", test_integers},
         {"doubles", test_doubles},
         {"booleans", test_booleans},
         {"strings", test_strings},
         {"typed NULLs", test_typed_nulls},
-    };
-
-    int failures = 0;
-    for (const auto& test : tests) {
-        try {
-            test.run();
-            std::cout << "PASS: " << test.name << '\n';
-        } catch (const std::exception& error) {
-            ++failures;
-            std::cerr << "FAIL: " << test.name << ": " << error.what() << '\n';
-        }
-    }
-    return failures == 0 ? 0 : 1;
+    });
 }

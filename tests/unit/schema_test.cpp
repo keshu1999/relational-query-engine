@@ -1,7 +1,6 @@
 #include "rqe/data/schema.hpp"
+#include "common/test_helpers.hpp"
 
-#include <exception>
-#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -10,28 +9,19 @@
 
 namespace {
 
-void require(bool condition, const char* message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
+using rqe::test::require;
 
-void require_out_of_range(const rqe::Schema& schema, std::size_t index)
-{
-    try {
-        (void)schema.column(index);
-    } catch (const std::out_of_range&) {
-        return;
-    }
-    throw std::runtime_error("invalid column index did not throw std::out_of_range");
-}
+using rqe::test::require_throws;
 
 void test_empty_schema()
 {
     const rqe::Schema schema{std::vector<rqe::Column>{}};
     require(schema.column_count() == 0, "empty schema has columns");
-    require_out_of_range(schema, 0);
+    require_throws<std::out_of_range>([&] {
+            (void)schema.column(0);
+        },
+        "invalid column index did not throw std::out_of_range"
+    );
 }
 
 void test_order_and_metadata()
@@ -64,9 +54,21 @@ void test_invalid_indexes()
         {"id", rqe::DataType::Int64}
     }};
     require(schema.column_count() == 1, "single-column schema has incorrect count");
-    require_out_of_range(schema, schema.column_count());
-    require_out_of_range(schema, 100);
-    require_out_of_range(schema, std::numeric_limits<std::size_t>::max());
+    require_throws<std::out_of_range>([&] {
+            (void)schema.column(schema.column_count());
+        },
+        "invalid column index did not throw std::out_of_range"
+    );
+    require_throws<std::out_of_range>([&] {
+            (void)schema.column(100);
+        },
+        "invalid column index did not throw std::out_of_range"
+    );
+    require_throws<std::out_of_range>([&] {
+            (void)schema.column(std::numeric_limits<std::size_t>::max());
+        },
+        "invalid column index did not throw std::out_of_range"
+    );
     require(schema.column(0).name == "id", "failed access changed the schema");
 }
 
@@ -105,26 +107,11 @@ void test_moved_input()
 
 int main()
 {
-    const struct Test {
-        const char* name;
-        void (*run)();
-    } tests[] = {
+    return rqe::test::run_tests({
         {"empty schema", test_empty_schema},
         {"column order and metadata", test_order_and_metadata},
         {"invalid indexes", test_invalid_indexes},
         {"owned columns", test_owned_columns},
         {"moved input", test_moved_input},
-    };
-
-    int failures = 0;
-    for (const auto& test : tests) {
-        try {
-            test.run();
-            std::cout << "PASS: " << test.name << '\n';
-        } catch (const std::exception& error) {
-            ++failures;
-            std::cerr << "FAIL: " << test.name << ": " << error.what() << '\n';
-        }
-    }
-    return failures == 0 ? 0 : 1;
+    });
 }

@@ -27,6 +27,9 @@ class Value {
         explicit Value(bool value);
         explicit Value(std::string value);
 
+        explicit Value(int value);
+        explicit Value(const char* value);
+
         [[nodiscard]] DataType type() const noexcept;
         [[nodiscard]] bool is_null() const noexcept;
         [[nodiscard]] const ValueStorage& storage() const noexcept;
@@ -36,8 +39,6 @@ class Value {
 
         DataType type_;
         ValueStorage storage_;
-
-    // To-Do
 };
 
 }
