@@ -20,9 +20,6 @@ Value::Value(std::int64_t value) : Value(DataType::Int64, ValueStorage(value)){
 Value::Value(double value) : Value(DataType::Double, ValueStorage(value)) {
 }
 
-Value::Value(bool value) : Value(DataType::Boolean, ValueStorage(value)) {
-}
-
 Value::Value(std::string value) : Value(DataType::String, ValueStorage{std::move(value)}) {
 }
 

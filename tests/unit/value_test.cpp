@@ -3,6 +3,7 @@
 
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
@@ -81,6 +82,46 @@ void test_booleans()
     }
 }
 
+void test_unrelated_object_pointers_rejected()
+{
+    static_assert(!std::is_constructible_v<rqe::Value, int*>,
+                  "int pointers must not become Boolean values");
+    static_assert(!std::is_constructible_v<rqe::Value, const int*>,
+                  "const int pointers must not become Boolean values");
+    static_assert(!std::is_constructible_v<rqe::Value, bool*>,
+                  "bool pointers must not become Boolean values");
+    static_assert(!std::is_constructible_v<rqe::Value, void*>,
+                  "void pointers must not become Boolean values");
+    static_assert(!std::is_constructible_v<rqe::Value, const void*>,
+                  "const void pointers must not become Boolean values");
+}
+
+void test_function_pointers_rejected()
+{
+    using FunctionPointer = void (*)();
+    static_assert(!std::is_constructible_v<rqe::Value, FunctionPointer>,
+                  "function pointers must not become Boolean values");
+}
+
+void test_constrained_boolean_construction()
+{
+    static_assert(std::is_constructible_v<rqe::Value, bool>);
+    static_assert(std::is_constructible_v<rqe::Value, bool&>);
+    static_assert(std::is_constructible_v<rqe::Value, const bool&>);
+    static_assert(!std::is_convertible_v<bool, rqe::Value>,
+                  "Boolean construction must remain explicit");
+
+    check_value(rqe::Value{true}, rqe::DataType::Boolean, true);
+    check_value(rqe::Value{false}, rqe::DataType::Boolean, false);
+    bool flag = true;
+    const rqe::Value snapshot{flag};
+    flag = false;
+    check_value(snapshot, rqe::DataType::Boolean, true);
+    check_value(rqe::Value{flag}, rqe::DataType::Boolean, false);
+    const bool constant_flag = true;
+    check_value(rqe::Value{constant_flag}, rqe::DataType::Boolean, true);
+}
+
 void test_strings()
 {
     std::string strings[] = {
@@ -128,6 +169,9 @@ int main()
         {"integers", test_integers},
         {"doubles", test_doubles},
         {"booleans", test_booleans},
+        {"unrelated object pointers rejected", test_unrelated_object_pointers_rejected},
+        {"function pointers rejected", test_function_pointers_rejected},
+        {"constrained Boolean construction", test_constrained_boolean_construction},
         {"strings", test_strings},
         {"typed NULLs", test_typed_nulls},
     });

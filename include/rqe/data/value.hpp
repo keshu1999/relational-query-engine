@@ -3,6 +3,7 @@
 
 #include "rqe/data/data_type.hpp"
 
+#include <concepts>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -23,12 +24,17 @@ class Value {
         static Value null(DataType type);
 
         explicit Value(std::int64_t value);
+
         explicit Value(double value);
-        explicit Value(bool value);
         explicit Value(std::string value);
 
         explicit Value(int value);
         explicit Value(const char* value);
+
+        // Not writing explicit Value(bool value) since we want to assert it accepts only a boolean value
+        template <typename T> requires std::same_as<T, bool> explicit Value(T value)
+            : Value(DataType::Boolean, ValueStorage{value}) {
+        }
 
         [[nodiscard]] DataType type() const noexcept;
         [[nodiscard]] bool is_null() const noexcept;
