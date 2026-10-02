@@ -1,4 +1,5 @@
 #include "rqe/data/column.hpp"
+
 #include "common/test_helpers.hpp"
 
 #include <string>

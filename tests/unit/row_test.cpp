@@ -1,4 +1,5 @@
 #include "rqe/data/row.hpp"
+
 #include "common/test_helpers.hpp"
 
 #include <limits>
