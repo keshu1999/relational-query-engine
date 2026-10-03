@@ -18,6 +18,7 @@ add_library(rqe
     src/data/value.cpp
     src/data/schema.cpp
     src/data/row.cpp
+    src/execution/execution_context.cpp
 )
 
 target_include_directories(

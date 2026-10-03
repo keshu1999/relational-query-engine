@@ -1,0 +1,39 @@
+#ifndef RQE_EXECUTION_EXECUTION_CONTEXT_HPP
+#define RQE_EXECUTION_EXECUTION_CONTEXT_HPP
+
+#include "rqe/execution/execution_stats.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+
+namespace rqe {
+
+struct ExecutionOptions {
+    std::size_t memory_budget_bytes = 64 * 1024 * 1024;
+    std::filesystem::path temporary_directory = std::filesystem::temp_directory_path();
+    std::uint64_t random_seed = 42;
+    bool tracing_enabled = false;
+};
+
+class ExecutionContext {
+public:
+    explicit ExecutionContext(ExecutionOptions options = {});
+
+    ExecutionContext(const ExecutionContext&) = delete;
+    ExecutionContext& operator = (const ExecutionContext&) = delete;
+    ExecutionContext(ExecutionContext&&) = delete;
+    ExecutionContext& operator = (ExecutionContext&&) = delete;
+
+    [[nodiscard]] const ExecutionOptions& options() const noexcept;
+    [[nodiscard]] ExecutionStats& stats() noexcept;
+    [[nodiscard]] const ExecutionStats& stats() const noexcept;
+
+private:
+    ExecutionOptions options_;
+    ExecutionStats stats_{};
+};
+
+}
+
+#endif

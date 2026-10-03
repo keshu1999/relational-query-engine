@@ -48,3 +48,26 @@ target_link_libraries(rqe_row_test
 )
 
 add_test(NAME row COMMAND rqe_row_test)
+
+add_executable(rqe_execution_context_test unit/execution_context_test.cpp)
+
+target_link_libraries(rqe_execution_context_test
+    PRIVATE
+        rqe_test_support
+        rqe
+        rqe_project_options
+        rqe_project_warnings
+)
+
+add_test(NAME execution_context COMMAND rqe_execution_context_test)
+
+# An existing regular file cannot serve as a temporary directory. Override the
+# platform temp settings only in this child process; no filesystem changes occur.
+add_test(NAME execution_context_explicit_options
+    COMMAND ${CMAKE_COMMAND} -E env
+        "TMPDIR=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+        "TMP=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+        "TEMP=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+        "TEMPDIR=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+        $<TARGET_FILE:rqe_execution_context_test> --explicit-options-only
+)
