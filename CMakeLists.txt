@@ -19,6 +19,7 @@ add_library(rqe
     src/data/schema.cpp
     src/data/row.cpp
     src/execution/execution_context.cpp
+    src/operator/scan.cpp
 )
 
 target_include_directories(

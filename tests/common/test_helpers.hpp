@@ -2,6 +2,7 @@
 #define RQE_TESTS_COMMON_TEST_HELPERS_HPP
 
 #include "rqe/data/value.hpp"
+#include "rqe/data/row.hpp"
 
 #include <exception>
 #include <initializer_list>
@@ -38,6 +39,16 @@ void check_value(const Value& value, DataType type, const T& expected)
     const T* stored = std::get_if<T>(&value.storage());
     require(stored != nullptr, "incorrect variant alternative");
     require(*stored == expected, "stored value differs from input");
+}
+
+// Exact storage comparison for test fixtures, not SQL equality semantics.
+inline void check_row(const Row& actual, const Row& expected)
+{
+    require(actual.column_count() == expected.column_count(), "row width differs from expected");
+    for (std::size_t i = 0; i < actual.column_count(); ++i) {
+        require(actual.value(i).type() == expected.value(i).type(), "row value type differs from expected");
+        require(actual.value(i).storage() == expected.value(i).storage(), "row value differs from expected");
+    }
 }
 
 struct TestCase {
