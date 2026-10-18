@@ -9,6 +9,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace rqe::test {
 
@@ -48,6 +49,14 @@ inline void check_row(const Row& actual, const Row& expected)
     for (std::size_t i = 0; i < actual.column_count(); ++i) {
         require(actual.value(i).type() == expected.value(i).type(), "row value type differs from expected");
         require(actual.value(i).storage() == expected.value(i).storage(), "row value differs from expected");
+    }
+}
+
+inline void check_rows(const std::vector<Row>& actual, const std::vector<Row>& expected)
+{
+    require(actual.size() == expected.size(), "row count differs from expected");
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        check_row(actual[i], expected[i]);
     }
 }
 

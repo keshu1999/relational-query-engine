@@ -23,6 +23,8 @@ add_library(rqe
     src/operator/generated_scan.cpp
 )
 
+target_compile_features(rqe PUBLIC cxx_std_20)
+
 target_include_directories(
     rqe
     PUBLIC

@@ -61,6 +61,30 @@ target_link_libraries(rqe_scan_test
 
 add_test(NAME scan COMMAND rqe_scan_test)
 
+add_executable(rqe_generated_scan_test unit/generated_scan_test.cpp)
+
+target_link_libraries(rqe_generated_scan_test
+    PRIVATE
+        rqe_test_support
+        rqe
+        rqe_project_options
+        rqe_project_warnings
+)
+
+add_test(NAME generated_scan COMMAND rqe_generated_scan_test)
+
+add_executable(rqe_execution_helpers_test unit/execution_helpers_test.cpp)
+
+target_link_libraries(rqe_execution_helpers_test
+    PRIVATE
+        rqe_test_support
+        rqe
+        rqe_project_options
+        rqe_project_warnings
+)
+
+add_test(NAME execution_helpers COMMAND rqe_execution_helpers_test)
+
 add_executable(rqe_execution_context_test unit/execution_context_test.cpp)
 
 target_link_libraries(rqe_execution_context_test
