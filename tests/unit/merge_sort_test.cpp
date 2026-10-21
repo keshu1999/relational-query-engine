@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@ namespace {
 using namespace rqe;
 using rqe::test::check_rows;
 using rqe::test::require;
+using rqe::test::require_throws;
 
 Schema integer_schema() {
     return Schema{std::vector<Column>{{"key", DataType::Int64}, {"id", DataType::Int64}}};
@@ -86,6 +88,21 @@ void check_against_standard(const Schema& schema, const SortKey& key, std::vecto
     stable_merge_sort(rows, comparator);
     check_output(rows, expected);
 }
+
+void check_invalid_input_unchanged(
+    const Schema& schema, const SortKey& key, std::vector<Row> rows) {
+    const auto original = rows;
+    ExecutionStats stats{11, 13, 17, 19, 23};
+    const RowComparator comparator{schema, key, stats};
+    require_throws<std::invalid_argument>([&] {
+        stable_merge_sort(rows, comparator);
+    }, "malformed input must be rejected before sorting");
+    check_output(rows, original);
+    require(stats.rows_scanned == 11 && stats.row_comparisons == 13 &&
+            stats.key_column_comparisons == 17 && stats.bytes_read == 19 &&
+            stats.bytes_written == 23, "validation failure changed statistics");
+}
+
 
 void test_empty() {
     ExecutionStats stats{};
@@ -320,6 +337,73 @@ void test_seeded_sizes_and_comparison_bound()
     }
 }
 
+void test_late_compound_key_failure_preserves_rows() {
+    check_invalid_input_unchanged(integer_schema(),
+        SortKey{KeyColumn{0}, KeyColumn{1}}, {
+            Row{{Value{0}, Value{0}}},
+            Row{{Value{1}, Value{"bad"}}},
+            Row{{Value{0}, Value{0}}},
+            Row{{Value{1}, Value{0}}},
+        }
+    );
+}
+
+void test_wrong_width_preserves_rows() {
+    std::vector<Row> malformed_rows = {
+        Row{},
+        Row{{Value{1}}},
+        Row{{Value{1}, Value{2}, Value{3}}}
+    };
+    for (const auto& malformed : malformed_rows) {
+        for (std::size_t position = 0; position < 4; position++) {
+            auto rows = integer_rows({4, 3, 2, 1});
+            rows[position] = malformed;
+            check_invalid_input_unchanged(integer_schema(), SortKey{KeyColumn{0}}, rows);
+        }
+    }
+}
+
+void test_invalid_non_key_column_preserves_rows() {
+    check_invalid_input_unchanged(integer_schema(), SortKey{KeyColumn{0}}, {
+        Row{{Value{3}, Value{0}}},
+        Row{{Value{1}, Value{"bad payload"}}},
+        Row{{Value{2}, Value{2}}},
+    });
+}
+
+void test_invalid_nulls_preserve_rows() {
+    check_invalid_input_unchanged(integer_schema(), SortKey{KeyColumn{0}}, {
+        Row{{Value{3}, Value{0}}},
+        Row{{Value{1}, Value::null(DataType::Int64)}},
+    });
+    const Schema nullable_schema{std::vector<Column>{
+        {"key", DataType::Int64, true},
+        {"id", DataType::Int64}
+    }};
+    check_invalid_input_unchanged(nullable_schema, SortKey{KeyColumn{0}}, {
+        Row{{Value{3}, Value{0}}},
+        Row{{Value::null(DataType::String), Value{1}}},
+    });
+}
+
+void test_invalid_singleton_rejected() {
+    std::vector<Row> malformed_rows = {
+        Row{},
+        Row{{Value{"bad"}, Value{1}}},
+        Row{{Value{1}, Value::null(DataType::Int64)}}
+    };
+    for (const auto& malformed : malformed_rows) {
+        check_invalid_input_unchanged(integer_schema(), SortKey{KeyColumn{0}}, {malformed});
+    }
+}
+
+void test_empty_key_still_validates_rows() {
+    check_invalid_input_unchanged(integer_schema(), SortKey{}, {
+        Row{{Value{3}, Value{0}}},
+        Row{{Value{1}, Value{"bad"}}},
+    });
+}
+
 }
 
 int main() {
@@ -338,5 +422,11 @@ int main() {
         {"NULLs, NaNs, infinities and signed zeros", test_nulls_and_special_doubles},
         {"comparison statistics", test_comparison_statistics},
         {"seeded sizes and comparison bound", test_seeded_sizes_and_comparison_bound},
+        {"late compound-key failure preserves rows", test_late_compound_key_failure_preserves_rows},
+        {"wrong width preserves rows", test_wrong_width_preserves_rows},
+        {"invalid non-key column preserves rows", test_invalid_non_key_column_preserves_rows},
+        {"invalid NULLs preserve rows", test_invalid_nulls_preserve_rows},
+        {"invalid singleton rejected", test_invalid_singleton_rejected},
+        {"empty key still validates rows", test_empty_key_still_validates_rows},
     });
 }

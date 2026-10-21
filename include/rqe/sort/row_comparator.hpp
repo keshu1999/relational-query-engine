@@ -15,6 +15,10 @@ public:
         SortKey key,
         ExecutionStats& stats);
 
+    // Checks the full row against the owned schema, including non-key columns.
+    // Throws invalid_argument on mismatch without changing statistics.
+    void validate_row(const Row& row) const;
+
     [[nodiscard]] int compare(const Row& left, const Row& right) const;
 
     [[nodiscard]] bool operator()(const Row& left, const Row& right) const;

@@ -79,6 +79,10 @@ RowComparator::RowComparator(Schema schema, SortKey key, ExecutionStats& stats)
     }
 }
 
+void RowComparator::validate_row(const Row& row) const {
+    schema_.validate(row);
+}
+
 // Returns the ordering of left and right Row depending on Sort key
 //  -1 if the left row comes first
 //  0 if the sort keys tie

@@ -70,6 +70,12 @@ void sort_range(
 }
 
 void stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator) {
+    // Validate before any row moves
+    // Late comparison failure could discard rows already moved into scratch.
+    for (const auto& row : rows) {
+        comparator.validate_row(row);
+    }
+
     if (rows.size() < 2) {
         return;
     }
