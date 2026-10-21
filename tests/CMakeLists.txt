@@ -49,6 +49,18 @@ target_link_libraries(rqe_row_test
 
 add_test(NAME row COMMAND rqe_row_test)
 
+add_executable(rqe_row_comparator_test unit/row_comparator_test.cpp)
+
+target_link_libraries(rqe_row_comparator_test
+    PRIVATE
+        rqe_test_support
+        rqe
+        rqe_project_options
+        rqe_project_warnings
+)
+
+add_test(NAME row_comparator COMMAND rqe_row_comparator_test)
+
 add_executable(rqe_scan_test unit/scan_test.cpp)
 
 target_link_libraries(rqe_scan_test

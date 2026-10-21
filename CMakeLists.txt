@@ -21,6 +21,7 @@ add_library(rqe
     src/execution/execution_context.cpp
     src/operator/scan.cpp
     src/operator/generated_scan.cpp
+    src/sort/row_comparator.cpp
 )
 
 target_compile_features(rqe PUBLIC cxx_std_20)

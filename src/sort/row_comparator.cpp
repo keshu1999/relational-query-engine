@@ -1,0 +1,144 @@
+#include "rqe/sort/row_comparator.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+
+namespace rqe {
+
+namespace {
+
+template <typename T>
+int compare_ordered(const T& left, const T& right) {
+    if (left < right) {
+        return -1;
+    }
+    if (right < left) {
+        return 1;
+    }
+    return 0;
+}
+
+// Preconditions: both values are non-NULL and have the same declared type.
+int compare_non_null(const Value& left, const Value& right) {
+    switch (left.type()) {
+        case DataType::Int64:
+            return compare_ordered(
+                std::get<std::int64_t>(left.storage()),
+                std::get<std::int64_t>(right.storage())
+            );
+
+        case DataType::Double: {
+            const double lhs = std::get<double>(left.storage());
+            const double rhs = std::get<double>(right.storage());
+
+            const bool lhs_nan = std::isnan(lhs);
+            const bool rhs_nan = std::isnan(rhs);
+
+            if (lhs_nan || rhs_nan) {
+                if (lhs_nan && rhs_nan) {
+                    return 0;
+                }
+                return lhs_nan ? 1 : -1;
+            }
+            return compare_ordered(lhs, rhs);
+        }
+
+        case DataType::Boolean:
+            return compare_ordered(
+                std::get<bool>(left.storage()),
+                std::get<bool>(right.storage())
+            );
+
+        case DataType::String:
+            return compare_ordered(
+                std::get<std::string>(left.storage()),
+                std::get<std::string>(right.storage())
+            );
+    }
+    throw std::invalid_argument("Unsupported sort value type");
+}
+
+}
+
+
+RowComparator::RowComparator(Schema schema, SortKey key, ExecutionStats& stats)
+    : schema_(std::move(schema)),
+    key_(std::move(key)),
+    stats_(stats) {
+
+    for (const auto& column : key_) {
+        if (column.index >= schema_.column_count()) {
+            throw std::invalid_argument(
+                "Sort key column index out of range: " +
+                std::to_string(column.index));
+        }
+    }
+}
+
+// Returns the ordering of left and right Row depending on Sort key
+//  -1 if the left row comes first
+//  0 if the sort keys tie
+//  1 if the right row comes first
+int RowComparator::compare(const Row& left, const Row& right) const {
+    if (
+        left.column_count() != schema_.column_count() ||
+        right.column_count() != schema_.column_count()
+    ) {
+        throw std::invalid_argument("Compared row width does not match schema");
+    }
+
+    ++stats_.row_comparisons;
+
+    // Iterate through the sort key columns in a priority order
+    for (const auto& key_column : key_) {
+        const auto& column = schema_.column(key_column.index);
+        const auto& lhs = left.value(key_column.index);
+        const auto& rhs = right.value(key_column.index);
+
+        if (lhs.type() != column.type || rhs.type() != column.type) {
+            throw std::invalid_argument(
+                "Sort value type mismatch at column " +
+                std::to_string(key_column.index)
+            );
+        }
+
+        const bool lhs_null = lhs.is_null();
+        const bool rhs_null = rhs.is_null();
+
+        if (!column.nullable && (lhs_null || rhs_null)) {
+            throw std::invalid_argument(
+                "NULL in non-nullable sort column " +
+                std::to_string(key_column.index)
+            );
+        }
+
+        ++stats_.key_column_comparisons;
+
+        if (lhs_null || rhs_null) {
+            if (lhs_null && rhs_null) {
+                continue;
+            }
+
+            const int result = lhs_null ? -1 : 1;
+
+            return key_column.null_order == NullOrder::First ? result : -result;
+        }
+
+        const int result = compare_non_null(lhs, rhs);
+
+        if (result != 0) {
+            return key_column.direction == SortDirection::Ascending ? result : -result;
+        }
+    }
+    return 0;
+}
+
+bool RowComparator::operator()(const Row& left, const Row& right) const {
+    return compare(left, right) < 0;
+}
+
+}
