@@ -61,6 +61,18 @@ target_link_libraries(rqe_row_comparator_test
 
 add_test(NAME row_comparator COMMAND rqe_row_comparator_test)
 
+add_executable(rqe_merge_sort_test unit/merge_sort_test.cpp)
+
+target_link_libraries(rqe_merge_sort_test
+    PRIVATE
+        rqe_test_support
+        rqe
+        rqe_project_options
+        rqe_project_warnings
+)
+
+add_test(NAME merge_sort COMMAND rqe_merge_sort_test)
+
 add_executable(rqe_scan_test unit/scan_test.cpp)
 
 target_link_libraries(rqe_scan_test

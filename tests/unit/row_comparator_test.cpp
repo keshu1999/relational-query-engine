@@ -37,10 +37,11 @@ struct SingleKeyFixture {
         DataType type,
         SortDirection direction = SortDirection::Ascending,
         NullOrder null_order = NullOrder::Last,
-        bool nullable = false)
-        : comparator(
-              Schema{std::vector<Column>{{"key", type, nullable}}},
-              SortKey{KeyColumn{0, direction, null_order}}, stats) {}
+        bool nullable = false
+    ) : comparator(
+            Schema{std::vector<Column>{{"key", type, nullable}}},
+            SortKey{KeyColumn{0, direction, null_order}}, stats
+        ) {}
 };
 
 // Input values are independently listed in strictly increasing expected order.
