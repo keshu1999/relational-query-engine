@@ -1,7 +1,7 @@
-#include "rqe/data/row.hpp"
 #include "rqe/sort/merge_sort.hpp"
 
 #include "common/test_helpers.hpp"
+#include "rqe/data/row.hpp"
 #include "rqe/sort/sort_key.hpp"
 
 #include <algorithm>
@@ -13,6 +13,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace {

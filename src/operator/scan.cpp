@@ -1,6 +1,7 @@
+#include "rqe/operator/scan.hpp"
+
 #include "rqe/execution/execution_context.hpp"
 #include "rqe/execution/iterator.hpp"
-#include "rqe/operator/scan.hpp"
 
 #include <cstddef>
 #include <memory>

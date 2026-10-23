@@ -4,8 +4,6 @@
 #include "rqe/data/column.hpp"
 
 #include <cstddef>
-#include <stdexcept>
-#include <utility>
 #include <vector>
 
 namespace rqe {

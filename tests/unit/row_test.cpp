@@ -2,9 +2,13 @@
 
 #include "common/test_helpers.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 

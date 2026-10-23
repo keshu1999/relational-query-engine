@@ -4,11 +4,13 @@
 #include "rqe/data/value.hpp"
 #include "rqe/data/row.hpp"
 
+#include <cstddef>
 #include <exception>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace rqe::test {

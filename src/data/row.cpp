@@ -1,5 +1,9 @@
 #include "rqe/data/row.hpp"
 
+#include <cstddef>
+#include <utility>
+#include <vector>
+
 namespace rqe {
 
 Row::Row(std::vector<Value> values) : values_(std::move(values)) {

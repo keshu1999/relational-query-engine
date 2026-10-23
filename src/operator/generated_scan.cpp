@@ -1,7 +1,8 @@
+#include "rqe/operator/generated_scan.hpp"
+
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/row.hpp"
 #include "rqe/execution/execution_context.hpp"
-#include "rqe/operator/generated_scan.hpp"
 
 #include <cstddef>
 #include <cstdint>
