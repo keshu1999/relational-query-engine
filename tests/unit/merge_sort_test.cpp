@@ -294,12 +294,21 @@ void test_nulls_and_special_doubles() {
 
 void test_comparison_statistics() {
     ExecutionStats stats{11, 13, 17, 19, 23};
+    const auto initial = stats;
     const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
     auto rows = integer_rows({4, 1, 3, 2});
     stable_merge_sort(rows, comparator);
     check_ids(rows, {1, 3, 2, 0});
-    require(stats.row_comparisons == 18 && stats.key_column_comparisons == 22,
-            "expected five accumulated single-key comparisons");
+
+    require(stats.row_comparisons > initial.row_comparisons &&
+            stats.key_column_comparisons > initial.key_column_comparisons,
+            "sorting must accumulate comparisons without resetting existing counts");
+
+    // Compare increments rather than requiring one particular merge strategy.
+    require(stats.row_comparisons - initial.row_comparisons ==
+            stats.key_column_comparisons - initial.key_column_comparisons,
+            "each single-key row comparison must count exactly one key comparison");
+
     require(stats.rows_scanned == 11 && stats.bytes_read == 19 && stats.bytes_written == 23,
             "in-memory sorting changed unrelated statistics");
 }

@@ -5,10 +5,8 @@
 
 namespace rqe {
 
-Value::Value(DataType type, ValueStorage storage) {
-    this->type_ = type;
-    this->storage_ = std::move(storage);                // transfer contents into member, avoiding string copy
-}
+Value::Value(DataType type, ValueStorage storage)
+    : type_(type), storage_(std::move(storage)) { }     // transfer contents into member, avoiding string copy
 
 Value Value::null(DataType type) {
     return Value(type, std::monostate{});

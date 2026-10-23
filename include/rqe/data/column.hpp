@@ -9,10 +9,8 @@
 namespace rqe {
 
 struct Column {
-    Column(std::string _name, DataType _type, bool _nullable = false) {
-        name = std::move(_name);
-        type = _type;
-        nullable = _nullable;
+    Column(std::string name, DataType type, bool nullable = false)
+        : name(std::move(name)), type(type), nullable(nullable) {
     }
 
     std::string name;
