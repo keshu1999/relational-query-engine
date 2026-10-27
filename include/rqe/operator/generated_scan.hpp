@@ -10,16 +10,16 @@
 namespace rqe {
 
 class GeneratedScanPlan final : public Plan {
-    public:
-        GeneratedScanPlan(Schema schema, std::size_t row_count);
+public:
+    GeneratedScanPlan(Schema schema, std::size_t row_count);
 
-        [[nodiscard]] const Schema& schema() const noexcept override;
+    [[nodiscard]] const Schema& schema() const noexcept override;
 
-        [[nodiscard]] std::unique_ptr<Iterator> make_iterator(ExecutionContext& context) const override;
+    [[nodiscard]] std::unique_ptr<Iterator> make_iterator(ExecutionContext& context) const override;
 
-    private:
-        Schema schema_;
-        std::size_t row_count_;
+private:
+    Schema schema_;
+    std::size_t row_count_;
 };
 
 }

@@ -54,7 +54,7 @@ void check_ids(const std::vector<Row>& rows, std::initializer_list<std::int64_t>
 // Local oracle also checks signed zeros and NaN signs survive row moves.
 void check_output(const std::vector<Row>& actual, const std::vector<Row>& expected) {
     require(actual.size() == expected.size(), "sort changed row count");
-    
+
     for (std::size_t i = 0; i < actual.size(); ++i) {
         require(actual[i].column_count() == expected[i].column_count(), "sort changed row width");
 
@@ -243,7 +243,7 @@ void test_strings_and_booleans() {
             KeyColumn{2}
         }, rows);
         check_against_standard(schema, SortKey{
-            KeyColumn{2, direction}, 
+            KeyColumn{2, direction},
             KeyColumn{0}
         },rows);
     }
@@ -317,7 +317,10 @@ void test_comparison_statistics() {
 void test_seeded_sizes_and_comparison_bound()
 {
     std::mt19937_64 generator{42};
-    std::vector<std::size_t> counts = {0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257, 4096};
+    const std::vector<std::size_t> counts{
+        0, 1, 2, 3, 5, 7, 8, 9, 10, 15, 16, 17, 29, 31, 32, 33,
+        100, 257, 576, 1000, 4096
+    };
     for (std::size_t count : counts) {
         std::vector<Row> input;
         for (std::size_t i = 0; i < count; ++i) {

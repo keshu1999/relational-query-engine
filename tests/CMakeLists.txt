@@ -157,6 +157,14 @@ add_test(NAME build_rejects_in_source
 )
 set_tests_properties(build_rejects_in_source PROPERTIES LABELS "build")
 
+add_test(NAME build_guard_nested_directory
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/build-safety"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/in_source_build_nested_test.cmake"
+)
+set_tests_properties(build_guard_nested_directory PROPERTIES LABELS "build")
+
 add_test(NAME driver_comparison_counter_checks
     COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_counter_test.cmake"
 )

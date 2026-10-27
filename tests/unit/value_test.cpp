@@ -146,13 +146,13 @@ void test_strings()
 
 void test_typed_nulls()
 {
-    rqe::DataType dataTypes[] = {
+    rqe::DataType data_types[] = {
         rqe::DataType::Int64,
         rqe::DataType::Double,
         rqe::DataType::Boolean,
         rqe::DataType::String
     };
-    for (rqe::DataType type : dataTypes) {
+    for (rqe::DataType type : data_types) {
         const rqe::Value value = rqe::Value::null(type);
         require(value.type() == type, "NULL lost its declared type");
         require(value.is_null(), "NULL reported as a non-NULL value");

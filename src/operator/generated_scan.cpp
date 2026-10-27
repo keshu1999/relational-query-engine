@@ -21,26 +21,26 @@ namespace rqe {
 namespace {
 
 class GeneratedScanIterator final : public Iterator {
-    public:
-        GeneratedScanIterator(
-            Schema schema,
-            std::size_t row_count,
-            ExecutionContext& context
-        );
+public:
+    GeneratedScanIterator(
+        Schema schema,
+        std::size_t row_count,
+        ExecutionContext& context
+    );
 
-        void open() override;
-        [[nodiscard]] bool next(Row& output) override;
-        void close() override;
+    void open() override;
+    [[nodiscard]] bool next(Row& output) override;
+    void close() override;
 
-    private:
-        Value generate_value(const Column& column);
+private:
+    Value generate_value(const Column& column);
 
-        Schema schema_;
-        std::size_t row_count_;
-        ExecutionContext& context_;
-        std::mt19937_64 random_;        // produces a repeatable pseudorandom sequence from a seed.
-        std::size_t position_ = 0;
-        bool is_open_ = false;
+    Schema schema_;
+    std::size_t row_count_;
+    ExecutionContext& context_;
+    std::mt19937_64 random_;        // produces a repeatable pseudorandom sequence from a seed.
+    std::size_t position_ = 0;
+    bool is_open_ = false;
 };
 
 GeneratedScanIterator::GeneratedScanIterator(
@@ -63,7 +63,7 @@ Value GeneratedScanIterator::generate_value(const Column& column) {
             std::uniform_int_distribution<std::int64_t> distribution{-1000, 1000};
             return Value{distribution(random_)};
         }
-        
+
         case DataType::Double: {
             std::uniform_real_distribution<double> distribution{-1000.0, 1000.0};
             return Value{distribution(random_)};
@@ -77,7 +77,7 @@ Value GeneratedScanIterator::generate_value(const Column& column) {
         case DataType::String: {
             std::uniform_int_distribution<int> length_distribution{0, 16};
             std::uniform_int_distribution<int> letter_distribution{0, 25};
-        
+
             const int length = length_distribution(random_);
             std::string text;
             text.reserve(static_cast<std::size_t>(length));

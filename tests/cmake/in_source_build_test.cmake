@@ -2,15 +2,16 @@ if(NOT DEFINED SOURCE_DIR OR NOT DEFINED TEST_ROOT)
     message(FATAL_ERROR "SOURCE_DIR and TEST_ROOT are required")
 endif()
 
-# Configure disposable copies, never the real source tree. Random directories
-# also keep repeated/concurrent test runs independent; artifacts stay in build/.
+# The guard must run before project() or source inclusion. Copy only its inputs
+# so a build nested under a source directory cannot recursively copy itself.
+# Random directories keep repeated/concurrent test runs independent.
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef fixture_id)
 foreach(path_case IN ITEMS relative absolute normalized)
     set(fixture "${TEST_ROOT}/in-source-${fixture_id}-${path_case}")
     file(MAKE_DIRECTORY "${fixture}/scratch")
-    foreach(entry IN ITEMS CMakeLists.txt Makefile Test.cpp cmake include src tests)
-        file(COPY "${SOURCE_DIR}/${entry}" DESTINATION "${fixture}")
-    endforeach()
+    file(COPY "${SOURCE_DIR}/CMakeLists.txt" "${SOURCE_DIR}/Makefile"
+        DESTINATION "${fixture}"
+    )
     file(SHA256 "${fixture}/Makefile" original_hash)
 
     if(path_case STREQUAL "relative")

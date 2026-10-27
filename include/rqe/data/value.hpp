@@ -19,31 +19,32 @@ using ValueStorage = std::variant<
 >;
 
 class Value {
-    public:
-        static Value null(DataType type);
+public:
+    static Value null(DataType type);
 
-        explicit Value(std::int64_t value);
+    explicit Value(std::int64_t value);
 
-        explicit Value(double value);
-        explicit Value(std::string value);
+    explicit Value(double value);
+    explicit Value(std::string value);
 
-        explicit Value(int value);
-        explicit Value(const char* value);
+    explicit Value(int value);
+    explicit Value(const char* value);
 
-        // Not writing explicit Value(bool value) since we want to assert it accepts only a boolean value
-        template <typename T> requires std::same_as<T, bool> explicit Value(T value)
-            : Value(DataType::Boolean, ValueStorage{value}) {
-        }
+    // Accept only bool; prevent pointers from converting to Boolean values.
+    template <typename T> requires std::same_as<T, bool>
+    explicit Value(T value)
+        : Value(DataType::Boolean, ValueStorage{value}) {
+    }
 
-        [[nodiscard]] DataType type() const noexcept;
-        [[nodiscard]] bool is_null() const noexcept;
-        [[nodiscard]] const ValueStorage& storage() const noexcept;
-    
-    private:
-        Value(DataType type, ValueStorage storage);
+    [[nodiscard]] DataType type() const noexcept;
+    [[nodiscard]] bool is_null() const noexcept;
+    [[nodiscard]] const ValueStorage& storage() const noexcept;
 
-        DataType type_;
-        ValueStorage storage_;
+private:
+    Value(DataType type, ValueStorage storage);
+
+    DataType type_;
+    ValueStorage storage_;
 };
 
 }

@@ -17,8 +17,8 @@ namespace {
 class ScanIterator final : public Iterator {
 public:
     ScanIterator(
-        std::shared_ptr<const std::vector<Row>>rows,
-        ExecutionContext &context
+        std::shared_ptr<const std::vector<Row>> rows,
+        ExecutionContext& context
     );
 
     void open() override;
@@ -30,7 +30,6 @@ private:
     ExecutionContext& context_;
     std::size_t position_ = 0;
     bool is_open_ = false;
-
 };
 
 ScanIterator::ScanIterator(
@@ -69,7 +68,7 @@ void ScanIterator::close() {
 ScanPlan::ScanPlan(Schema schema, std::vector<Row> rows)
     : schema_(std::move(schema)),
     rows_(std::make_shared<const std::vector<Row>>(std::move(rows))) {
-    for (const auto& row: *rows_) {
+    for (const auto& row : *rows_) {
         schema_.validate(row);
     }
 }

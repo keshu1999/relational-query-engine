@@ -21,7 +21,7 @@ private:
     Schema schema_;
     // Plan and the iterators will share the same read-only input.
     // Another iterator will not copy the whole dataset.
-    // Once the plan is destroyed, iterator still keeps the rows alives
+    // Iterators keep the rows alive after the plan is destroyed.
     std::shared_ptr<const std::vector<Row>> rows_;
 };
 

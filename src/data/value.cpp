@@ -9,13 +9,14 @@
 namespace rqe {
 
 Value::Value(DataType type, ValueStorage storage)
-    : type_(type), storage_(std::move(storage)) { }     // transfer contents into member, avoiding string copy
+    : type_(type), storage_(std::move(storage)) {
+}
 
 Value Value::null(DataType type) {
     return Value(type, std::monostate{});
 }
 
-Value::Value(std::int64_t value) : Value(DataType::Int64, ValueStorage(value)){
+Value::Value(std::int64_t value) : Value(DataType::Int64, ValueStorage(value)) {
 }
 
 Value::Value(double value) : Value(DataType::Double, ValueStorage(value)) {
@@ -24,7 +25,7 @@ Value::Value(double value) : Value(DataType::Double, ValueStorage(value)) {
 Value::Value(std::string value) : Value(DataType::String, ValueStorage{std::move(value)}) {
 }
 
-Value::Value(int value) : Value(static_cast<std::int64_t>(value)){
+Value::Value(int value) : Value(static_cast<std::int64_t>(value)) {
 }
 
 Value::Value(const char* value) : Value(
