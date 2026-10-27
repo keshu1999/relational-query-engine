@@ -131,3 +131,33 @@ add_test(NAME execution_context_explicit_options
         "TEMPDIR=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
         $<TARGET_FILE:rqe_execution_context_test> --explicit-options-only
 )
+
+set_tests_properties(
+    value column schema row row_comparator merge_sort scan generated_scan
+    execution_helpers execution_context execution_context_explicit_options
+    PROPERTIES LABELS "unit"
+)
+set_tests_properties(row_comparator merge_sort PROPERTIES LABELS "unit;sort")
+
+foreach(driver_case IN ITEMS default scan sort help unknown extra)
+    add_test(NAME driver_${driver_case}
+        COMMAND ${CMAKE_COMMAND}
+            "-DDRIVER=$<TARGET_FILE:rqe_driver>"
+            "-DCASE=${driver_case}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_cli_test.cmake"
+    )
+    set_tests_properties(driver_${driver_case} PROPERTIES LABELS "driver")
+endforeach()
+
+add_test(NAME build_rejects_in_source
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/build-safety"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/in_source_build_test.cmake"
+)
+set_tests_properties(build_rejects_in_source PROPERTIES LABELS "build")
+
+add_test(NAME driver_comparison_counter_checks
+    COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_counter_test.cmake"
+)
+set_tests_properties(driver_comparison_counter_checks PROPERTIES LABELS "driver")

@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
 
+file(REAL_PATH "${CMAKE_SOURCE_DIR}" rqe_source_directory)
+file(REAL_PATH "${CMAKE_BINARY_DIR}" rqe_binary_directory)
+if(rqe_source_directory STREQUAL rqe_binary_directory)
+    message(FATAL_ERROR
+        "In-source builds are not supported. Use cmake -S . -B build, "
+        "or make with BUILD_DIR pointing outside the source root."
+    )
+endif()
+
 project(
     relational-query-engine
     VERSION 0.1.0
@@ -38,6 +47,26 @@ target_link_libraries(
     PRIVATE
         rqe_project_options
         rqe_project_warnings
+)
+
+add_executable(rqe_driver Test.cpp)
+target_link_libraries(rqe_driver
+    PRIVATE rqe rqe_project_options rqe_project_warnings
+)
+set_target_properties(rqe_driver PROPERTIES OUTPUT_NAME Test SUFFIX ".exe")
+
+add_custom_target(run-scan
+    COMMAND $<TARGET_FILE:rqe_driver> scan
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+
+add_custom_target(run-sort
+    COMMAND $<TARGET_FILE:rqe_driver> sort
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
 )
 
 enable_testing()

@@ -1,0 +1,8 @@
+function(check_sort_counters output)
+    if(NOT output MATCHES "row_comparisons=([1-9][0-9]*)\nkey_column_comparisons=([1-9][0-9]*)\n")
+        message(FATAL_ERROR "Sort demo must report positive comparison counts\n${output}")
+    endif()
+    if(NOT "${CMAKE_MATCH_1}" STREQUAL "${CMAKE_MATCH_2}")
+        message(FATAL_ERROR "Single-key sort comparison counts must match\n${output}")
+    endif()
+endfunction()
