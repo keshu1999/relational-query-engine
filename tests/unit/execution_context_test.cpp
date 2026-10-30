@@ -3,6 +3,7 @@
 #include "common/test_helpers.hpp"
 
 #include <filesystem>
+#include <new>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -13,8 +14,7 @@ namespace {
 using rqe::test::require;
 using rqe::test::require_throws;
 
-void test_default_options()
-{
+void test_default_options() {
     const rqe::ExecutionContext context;
     const auto& options = context.options();
     require(options.memory_budget_bytes == 64 * 1024 * 1024, "incorrect default memory budget");
@@ -24,9 +24,7 @@ void test_default_options()
     require(!options.tracing_enabled, "tracing must default to disabled");
 }
 
-void test_explicit_options()
-{
-    // Initialize every field to avoid consulting the system temporary directory.
+void test_explicit_options() {
     const rqe::ExecutionContext context{rqe::ExecutionOptions{
         1024,
         ".",
@@ -41,8 +39,7 @@ void test_explicit_options()
     require(options.tracing_enabled, "custom tracing setting was not preserved");
 }
 
-void test_owned_options()
-{
+void test_owned_options() {
     rqe::ExecutionOptions options{
         2048,
         "original-directory",
@@ -62,8 +59,7 @@ void test_owned_options()
     require(context.options().tracing_enabled, "source mutation changed tracing");
 }
 
-void test_zero_budget_rejected()
-{
+void test_zero_budget_rejected() {
     require_throws<std::invalid_argument>([] {
             const rqe::ExecutionContext context{rqe::ExecutionOptions{
                 0,
@@ -76,8 +72,7 @@ void test_zero_budget_rejected()
     );
 }
 
-void test_minimum_positive_budget()
-{
+void test_minimum_positive_budget() {
     const rqe::ExecutionContext context{rqe::ExecutionOptions{
         1,
         ".",
@@ -88,8 +83,7 @@ void test_minimum_positive_budget()
     require(context.options().random_seed == 0, "zero is a valid random seed");
 }
 
-void test_initial_statistics()
-{
+void test_initial_statistics() {
     const rqe::ExecutionContext context{rqe::ExecutionOptions{
         1024,
         ".",
@@ -104,8 +98,7 @@ void test_initial_statistics()
     require(stats.bytes_written == 0, "bytes_written must start at zero");
 }
 
-void test_mutable_and_const_statistics()
-{
+void test_mutable_and_const_statistics() {
     rqe::ExecutionContext context{rqe::ExecutionOptions{
         1024,
         ".",
@@ -130,8 +123,7 @@ void test_mutable_and_const_statistics()
     require(view.rows_scanned == 4, "statistics access must not reset accumulated counters");
 }
 
-void test_independent_context_statistics()
-{
+void test_independent_context_statistics() {
     const rqe::ExecutionOptions options{
         1024,
         ".",
@@ -155,8 +147,7 @@ void test_independent_context_statistics()
             "updating one context changed another context's counters");
 }
 
-void test_context_api_contract()
-{
+void test_context_api_contract() {
     using Context = rqe::ExecutionContext;
     static_assert(!std::is_copy_constructible_v<Context>);
     static_assert(!std::is_copy_assignable_v<Context>);
@@ -173,13 +164,67 @@ void test_context_api_contract()
     static_assert(noexcept(std::declval<const Context&>().options()));
     static_assert(noexcept(std::declval<Context&>().stats()));
     static_assert(noexcept(std::declval<const Context&>().stats()));
+    static_assert(std::is_same_v<decltype(std::declval<Context&>().memory()), rqe::MemoryBudget&>);
+    static_assert(std::is_same_v<decltype(std::declval<const Context&>().memory()),
+                                const rqe::MemoryBudget&>);
+    static_assert(noexcept(std::declval<Context&>().memory()));
+    static_assert(noexcept(std::declval<const Context&>().memory()));
+}
+
+void test_shared_context_memory_budget() {
+    rqe::ExecutionContext context{
+        rqe::ExecutionOptions{
+            1000,
+            ".",
+            42,
+            false
+        }
+    };
+    const auto& view = std::as_const(context).memory();
+    require(&view == &context.memory(), "memory accessors must return the same budget");
+    require(view.limit_bytes() == 1000 && view.used_bytes() == 0 && view.peak_bytes() == 0,
+            "context did not initialize memory from its options");
+    auto first = context.memory().reserve(600);
+    require_throws<std::bad_alloc>([&] {
+            (void)context.memory().reserve(500);
+        },
+        "context clients bypassed their shared limit"
+    );
+    auto second = context.memory().reserve(400);
+    require(view.used_bytes() == 1000 && view.remaining_bytes() == 0,
+            "const view did not observe shared reservations");
+    first.reset();
+    second.reset();
+    require(view.used_bytes() == 0 && view.peak_bytes() == 1000,
+            "context lost memory release or peak accounting");
+}
+
+void test_independent_context_memory_budgets() {
+    const rqe::ExecutionOptions options{1000, ".", 42, false};
+    rqe::ExecutionContext first{options};
+    rqe::ExecutionContext second{options};
+    auto first_reservation = first.memory().reserve(1000);
+    require(second.memory().used_bytes() == 0 && second.memory().peak_bytes() == 0,
+            "independent contexts share accounting state");
+    auto second_reservation = second.memory().reserve(1000);
+    first_reservation.reset();
+    require(second.memory().used_bytes() == 1000,
+            "releasing one context's reservation changed another");
+}
+
+void test_reservation_outlives_context() {
+    auto reservation = [] {
+        rqe::ExecutionContext context{rqe::ExecutionOptions{1000, ".", 42, false}};
+        return context.memory().reserve(600);
+    }();
+    require(reservation.bytes() == 600, "context destruction invalidated its reservation");
+    reservation.reset();
+    require(reservation.bytes() == 0, "reservation could not release after context destruction");
 }
 
 }
 
-int main(int argc, char* argv[])
-{
-    // CTest runs this case in a separate process with invalid temp-directory settings.
+int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view{argv[1]} == "--explicit-options-only") {
         return rqe::test::run_tests({{"explicit options without system temp lookup", test_explicit_options}});
     }
@@ -196,5 +241,8 @@ int main(int argc, char* argv[])
         {"mutable and const statistics", test_mutable_and_const_statistics},
         {"independent context statistics", test_independent_context_statistics},
         {"context API contract", test_context_api_contract},
+        {"shared context memory budget", test_shared_context_memory_budget},
+        {"independent context memory budgets", test_independent_context_memory_budgets},
+        {"reservation outlives context", test_reservation_outlives_context},
     });
 }

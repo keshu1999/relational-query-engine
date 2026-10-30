@@ -2,6 +2,7 @@
 #define RQE_EXECUTION_EXECUTION_CONTEXT_HPP
 
 #include "rqe/execution/execution_stats.hpp"
+#include "rqe/execution/memory_budget.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -26,11 +27,14 @@ public:
     ExecutionContext& operator = (ExecutionContext&&) = delete;
 
     [[nodiscard]] const ExecutionOptions& options() const noexcept;
+    [[nodiscard]] MemoryBudget& memory() noexcept;
+    [[nodiscard]] const MemoryBudget& memory() const noexcept;
     [[nodiscard]] ExecutionStats& stats() noexcept;
     [[nodiscard]] const ExecutionStats& stats() const noexcept;
 
 private:
     ExecutionOptions options_;
+    MemoryBudget memory_;
     ExecutionStats stats_{};
 };
 

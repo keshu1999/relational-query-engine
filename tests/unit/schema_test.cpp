@@ -17,8 +17,7 @@ using rqe::test::require;
 
 using rqe::test::require_throws;
 
-void test_empty_schema()
-{
+void test_empty_schema() {
     const rqe::Schema schema{std::vector<rqe::Column>{}};
     require(schema.column_count() == 0, "empty schema has columns");
     require_throws<std::out_of_range>([&] {
@@ -28,8 +27,7 @@ void test_empty_schema()
     );
 }
 
-void test_order_and_metadata()
-{
+void test_order_and_metadata() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64},
         {"name", rqe::DataType::String, true},
@@ -52,8 +50,7 @@ void test_order_and_metadata()
             "last column metadata changed");
 }
 
-void test_invalid_indexes()
-{
+void test_invalid_indexes() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64}
     }};
@@ -76,8 +73,7 @@ void test_invalid_indexes()
     require(schema.column(0).name == "id", "failed access changed the schema");
 }
 
-void test_owned_columns()
-{
+void test_owned_columns() {
     std::vector<rqe::Column> columns{
         {"id", rqe::DataType::Int64}
     };
@@ -91,8 +87,7 @@ void test_owned_columns()
             "schema does not own its column metadata");
 }
 
-void test_moved_input()
-{
+void test_moved_input() {
     const rqe::Schema schema = [] {
         std::vector<rqe::Column> columns{
             {std::string(1000, 'x'), rqe::DataType::String, true}
@@ -107,14 +102,12 @@ void test_moved_input()
             "moved input lost metadata");
 }
 
-void test_validate_empty_row()
-{
+void test_validate_empty_row() {
     const rqe::Schema schema{std::vector<rqe::Column>{}};
     schema.validate(rqe::Row{});
 }
 
-void test_validate_matching_values()
-{
+void test_validate_matching_values() {
     bool nullables[] = {false, true};
     const rqe::Row row{std::vector<rqe::Value>{
         rqe::Value{42},
@@ -133,8 +126,7 @@ void test_validate_matching_values()
     }
 }
 
-void test_validate_too_few_values()
-{
+void test_validate_too_few_values() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64},
         {"name", rqe::DataType::String, true},
@@ -154,8 +146,7 @@ void test_validate_too_few_values()
     );
 }
 
-void test_validate_too_many_values()
-{
+void test_validate_too_many_values() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64}
     }};
@@ -176,8 +167,7 @@ void test_validate_too_many_values()
     );
 }
 
-void test_validate_wrong_value_types()
-{
+void test_validate_wrong_value_types() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64},
         {"score", rqe::DataType::Double},
@@ -207,8 +197,7 @@ void test_validate_wrong_value_types()
     }
 }
 
-void test_validate_matching_typed_nulls()
-{
+void test_validate_matching_typed_nulls() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64, true},
         {"score", rqe::DataType::Double, true},
@@ -224,8 +213,7 @@ void test_validate_matching_typed_nulls()
     schema.validate(row);
 }
 
-void test_validate_wrong_typed_nulls()
-{
+void test_validate_wrong_typed_nulls() {
     const rqe::DataType types[]{
         rqe::DataType::Int64,
         rqe::DataType::Double,
@@ -252,8 +240,7 @@ void test_validate_wrong_typed_nulls()
     }
 }
 
-void test_validate_null_in_nonnullable_columns()
-{
+void test_validate_null_in_nonnullable_columns() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64},
         {"score", rqe::DataType::Double},
@@ -278,8 +265,7 @@ void test_validate_null_in_nonnullable_columns()
     }
 }
 
-void test_validate_mixed_nullability_and_reuse()
-{
+void test_validate_mixed_nullability_and_reuse() {
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64},
         {"name", rqe::DataType::String, true},
@@ -314,8 +300,7 @@ void test_validate_mixed_nullability_and_reuse()
 
 }
 
-int main()
-{
+int main() {
     return rqe::test::run_tests({
         {"empty schema", test_empty_schema},
         {"column order and metadata", test_order_and_metadata},

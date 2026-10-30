@@ -103,8 +103,7 @@ struct Fixture {
     }};
 };
 
-void test_collects_scan_rows_and_reuses_plan()
-{
+void test_collects_scan_rows_and_reuses_plan() {
     Fixture fixture;
     const std::vector<rqe::Row> expected{
         rqe::Row{std::vector<rqe::Value>{rqe::Value{3}}},
@@ -116,15 +115,13 @@ void test_collects_scan_rows_and_reuses_plan()
     require(fixture.context.stats().rows_scanned == 4, "execute reset accumulated statistics");
 }
 
-void test_empty_scan()
-{
+void test_empty_scan() {
     Fixture fixture;
     const rqe::ScanPlan plan{fixture.plan.schema(), {}};
     require(execute(plan, fixture.context).empty(), "empty scan produced collected rows");
 }
 
-void test_successful_cleanup()
-{
+void test_successful_cleanup() {
     Fixture fixture;
     const auto rows = execute(fixture.plan, fixture.context);
     check_rows(rows, {rqe::Row{std::vector<rqe::Value>{rqe::Value{7}}}});
@@ -134,8 +131,7 @@ void test_successful_cleanup()
             "successful execute did not complete the iterator lifecycle exactly once");
 }
 
-void test_cleanup_after_open_failure()
-{
+void test_cleanup_after_open_failure() {
     Fixture fixture;
     fixture.probe.fail_open = true;
     require_throws<OpenError>([&] {
@@ -147,8 +143,7 @@ void test_cleanup_after_open_failure()
             "failed open must be cleaned up without calling next");
 }
 
-void test_cleanup_after_next_failure()
-{
+void test_cleanup_after_next_failure() {
     Fixture fixture;
     fixture.probe.fail_next = true;
     require_throws<NextError>([&] {
@@ -160,8 +155,7 @@ void test_cleanup_after_next_failure()
             "failure after partial output did not close and destroy the iterator");
 }
 
-void test_cleanup_preserves_original_exception()
-{
+void test_cleanup_preserves_original_exception() {
     Fixture fixture;
     fixture.probe.fail_next = true;
     fixture.probe.fail_close = true;
@@ -174,8 +168,7 @@ void test_cleanup_preserves_original_exception()
             "throwing cleanup did not destroy the iterator");
 }
 
-void test_close_failure_propagates_after_success()
-{
+void test_close_failure_propagates_after_success() {
     Fixture fixture;
     fixture.probe.fail_close = true;
     require_throws<CloseError>([&] {
@@ -187,8 +180,7 @@ void test_close_failure_propagates_after_success()
             "close failure caused a repeated close or lost destruction");
 }
 
-void test_null_iterator_rejected()
-{
+void test_null_iterator_rejected() {
     Fixture fixture;
     fixture.probe.null_iterator = true;
     require_throws<std::logic_error>([&] {
@@ -200,8 +192,7 @@ void test_null_iterator_rejected()
 
 }
 
-int main()
-{
+int main() {
     return rqe::test::run_tests({
         {"collects scan rows and reuses plan", test_collects_scan_rows_and_reuses_plan},
         {"empty scan", test_empty_scan},

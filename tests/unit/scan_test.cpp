@@ -27,8 +27,7 @@ struct ScanFixture {
     rqe::Row output{std::vector<rqe::Value>{rqe::Value{"sentinel"}}};
 };
 
-void test_empty_scan()
-{
+void test_empty_scan() {
     ScanFixture fixture;
     const rqe::ScanPlan plan{fixture.plan.schema(), std::vector<rqe::Row>{}};
     auto iterator = plan.make_iterator(fixture.context);
@@ -41,8 +40,7 @@ void test_empty_scan()
     iterator->close();
 }
 
-void test_single_row_and_schema()
-{
+void test_single_row_and_schema() {
     ScanFixture fixture;
     const rqe::ScanPlan plan{fixture.plan.schema(), std::vector<rqe::Row>{fixture.first}};
     const rqe::Plan& base = plan;
@@ -60,8 +58,7 @@ void test_single_row_and_schema()
     iterator->close();
 }
 
-void test_mixed_values_nulls_and_order()
-{
+void test_mixed_values_nulls_and_order() {
     ScanFixture fixture;
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64, true},
@@ -100,8 +97,7 @@ void test_mixed_values_nulls_and_order()
     iterator->close();
 }
 
-void test_zero_column_rows()
-{
+void test_zero_column_rows() {
     ScanFixture fixture;
     const rqe::ScanPlan plan{
         rqe::Schema{
@@ -123,8 +119,7 @@ void test_zero_column_rows()
     iterator->close();
 }
 
-void test_missing_columns_rejected()
-{
+void test_missing_columns_rejected() {
     ScanFixture fixture;
     require_throws<std::invalid_argument>([&] {
         const rqe::ScanPlan plan{fixture.plan.schema(), {
@@ -134,8 +129,7 @@ void test_missing_columns_rejected()
     }, "scan must reject a later row with missing columns during construction");
 }
 
-void test_extra_columns_rejected()
-{
+void test_extra_columns_rejected() {
     ScanFixture fixture;
     require_throws<std::invalid_argument>([&] {
         const rqe::ScanPlan plan{fixture.plan.schema(), {
@@ -147,8 +141,7 @@ void test_extra_columns_rejected()
     }, "scan must reject a row with extra columns during construction");
 }
 
-void test_wrong_type_rejected()
-{
+void test_wrong_type_rejected() {
     ScanFixture fixture;
     require_throws<std::invalid_argument>([&] {
         const rqe::ScanPlan plan{fixture.plan.schema(), {
@@ -158,8 +151,7 @@ void test_wrong_type_rejected()
     }, "scan must validate the type of every input row");
 }
 
-void test_nonnullable_null_rejected()
-{
+void test_nonnullable_null_rejected() {
     ScanFixture fixture;
     require_throws<std::invalid_argument>([&] {
         const rqe::ScanPlan plan{fixture.plan.schema(), {
@@ -170,8 +162,7 @@ void test_nonnullable_null_rejected()
     }, "scan must reject NULL in a non-nullable column");
 }
 
-void test_wrong_typed_null_rejected()
-{
+void test_wrong_typed_null_rejected() {
     require_throws<std::invalid_argument>([] {
         const rqe::ScanPlan plan{
             rqe::Schema{std::vector<rqe::Column>{
@@ -184,8 +175,7 @@ void test_wrong_typed_null_rejected()
     }, "scan must reject a NULL with the wrong declared type");
 }
 
-void test_next_before_open()
-{
+void test_next_before_open() {
     ScanFixture fixture;
     const auto sentinel = fixture.output;
     require_throws<std::logic_error>([&] {
@@ -199,8 +189,7 @@ void test_next_before_open()
     check_row(fixture.output, fixture.first);
 }
 
-void test_next_after_close()
-{
+void test_next_after_close() {
     ScanFixture fixture;
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing first row");
@@ -213,8 +202,7 @@ void test_next_after_close()
     require(fixture.context.stats().rows_scanned == 1, "next after close changed statistics");
 }
 
-void test_double_open_preserves_position()
-{
+void test_double_open_preserves_position() {
     ScanFixture fixture;
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing first row");
@@ -228,8 +216,7 @@ void test_double_open_preserves_position()
     fixture.iterator->close();
 }
 
-void test_repeated_exhaustion()
-{
+void test_repeated_exhaustion() {
     ScanFixture fixture;
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing first row");
@@ -246,8 +233,7 @@ void test_repeated_exhaustion()
     fixture.iterator->close();
 }
 
-void test_close_is_idempotent()
-{
+void test_close_is_idempotent() {
     ScanFixture fixture;
     fixture.iterator->close();
     fixture.iterator->close();
@@ -261,8 +247,7 @@ void test_close_is_idempotent()
     fixture.iterator->close();
 }
 
-void test_reopen_after_partial_scan()
-{
+void test_reopen_after_partial_scan() {
     ScanFixture fixture;
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing first row");
@@ -277,8 +262,7 @@ void test_reopen_after_partial_scan()
     fixture.iterator->close();
 }
 
-void test_reopen_after_exhaustion()
-{
+void test_reopen_after_exhaustion() {
     ScanFixture fixture;
     for (int pass = 0; pass < 2; ++pass) {
         fixture.iterator->open();
@@ -292,8 +276,7 @@ void test_reopen_after_exhaustion()
     require(fixture.context.stats().rows_scanned == 4, "repeated scans lost cumulative statistics");
 }
 
-void test_independent_iterators()
-{
+void test_independent_iterators() {
     ScanFixture fixture;
     auto other = fixture.plan.make_iterator(fixture.context);
     fixture.iterator->open();
@@ -310,8 +293,7 @@ void test_independent_iterators()
     other->close();
 }
 
-void test_independent_contexts_and_unrelated_counters()
-{
+void test_independent_contexts_and_unrelated_counters() {
     ScanFixture fixture;
     rqe::ExecutionContext other_context{rqe::ExecutionOptions{1024, ".", 42, false}};
     auto other = fixture.plan.make_iterator(other_context);
@@ -331,8 +313,7 @@ void test_independent_contexts_and_unrelated_counters()
             "in-memory scan changed unrelated statistics");
 }
 
-void test_plan_owns_input()
-{
+void test_plan_owns_input() {
     ScanFixture fixture;
     auto schema = fixture.plan.schema();
     std::vector<rqe::Row> rows{fixture.first, fixture.second};
@@ -351,8 +332,7 @@ void test_plan_owns_input()
     iterator->close();
 }
 
-void test_iterator_outlives_plan()
-{
+void test_iterator_outlives_plan() {
     ScanFixture fixture;
     auto iterator = [&] {
         rqe::Schema schema = fixture.plan.schema();
@@ -369,8 +349,7 @@ void test_iterator_outlives_plan()
     iterator->close();
 }
 
-void test_output_ownership()
-{
+void test_output_ownership() {
     ScanFixture fixture;
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing first output row");
@@ -390,8 +369,7 @@ void test_output_ownership()
 
 }
 
-int main()
-{
+int main() {
     return rqe::test::run_tests({
         {"empty scan", test_empty_scan},
         {"single row and schema", test_single_row_and_schema},

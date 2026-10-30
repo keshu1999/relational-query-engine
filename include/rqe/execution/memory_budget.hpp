@@ -1,0 +1,65 @@
+#ifndef RQE_EXECUTION_MEMORY_BUDGET_HPP
+#define RQE_EXECUTION_MEMORY_BUDGET_HPP
+
+#include <cstddef>
+#include <memory>
+
+namespace rqe {
+
+struct MemoryBudgetState;
+
+// Keeps its accounting state alive, even after the originating budget is destroyed.
+class MemoryReservation {
+public:
+    MemoryReservation() noexcept = default;
+    ~MemoryReservation();
+
+    MemoryReservation(const MemoryReservation&) = delete;
+    MemoryReservation& operator=(const MemoryReservation&) = delete;
+
+    MemoryReservation(MemoryReservation&& other) noexcept;
+    MemoryReservation& operator=(MemoryReservation&& other) noexcept;
+
+    [[nodiscard]] std::size_t bytes() const noexcept;
+
+    // Release only after the covered storage has been freed.
+    void reset() noexcept;
+
+private:
+    friend class MemoryBudget;
+
+    MemoryReservation(
+        std::shared_ptr<MemoryBudgetState> state,
+        std::size_t bytes
+    ) noexcept;
+
+    std::shared_ptr<MemoryBudgetState> state_;
+    std::size_t bytes_ = 0;
+};
+
+// Single-threaded accounting. Does not allocate the reserved storage.
+class MemoryBudget {
+public:
+    explicit MemoryBudget(std::size_t limit_bytes);
+
+    MemoryBudget(const MemoryBudget&) = delete;
+    MemoryBudget& operator=(const MemoryBudget&) = delete;
+    MemoryBudget(MemoryBudget&&) = delete;
+    MemoryBudget& operator=(MemoryBudget&&) = delete;
+
+    // Throws std::bad_alloc if the request exceeds the remaining budget.
+    // A rejected request leaves existing reservations and counters unchanged.
+    [[nodiscard]] MemoryReservation reserve(std::size_t bytes);
+
+    [[nodiscard]] std::size_t limit_bytes() const noexcept;
+    [[nodiscard]] std::size_t used_bytes() const noexcept;
+    [[nodiscard]] std::size_t remaining_bytes() const noexcept;
+    [[nodiscard]] std::size_t peak_bytes() const noexcept;
+
+private:
+    std::shared_ptr<MemoryBudgetState> state_;
+};
+
+}
+
+#endif

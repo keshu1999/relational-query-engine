@@ -45,8 +45,7 @@ struct SingleKeyFixture {
 };
 
 // Input values are independently listed in strictly increasing expected order.
-void check_ascending_sequence(DataType type, const std::vector<Value>& values)
-{
+void check_ascending_sequence(DataType type, const std::vector<Value>& values) {
     for (auto direction : {SortDirection::Ascending, SortDirection::Descending}) {
         SingleKeyFixture fixture{type, direction};
         for (std::size_t i = 0; i < values.size(); ++i) {
@@ -62,8 +61,7 @@ void check_ascending_sequence(DataType type, const std::vector<Value>& values)
     }
 }
 
-void test_key_column_defaults()
-{
+void test_key_column_defaults() {
     static_assert(!std::is_default_constructible_v<KeyColumn>);
     static_assert(!std::is_convertible_v<std::size_t, KeyColumn>);
     const KeyColumn key{2};
@@ -71,8 +69,7 @@ void test_key_column_defaults()
             key.null_order == NullOrder::Last, "incorrect key-column defaults");
 }
 
-void test_invalid_key_indexes()
-{
+void test_invalid_key_indexes() {
     const Schema schema{std::vector<Column>{{"id", DataType::Int64}}};
     ExecutionStats stats{3, 5, 7, 11, 13};
     for (auto index : {std::size_t{1}, std::numeric_limits<std::size_t>::max()}) {
@@ -88,8 +85,7 @@ void test_invalid_key_indexes()
             "constructor changed statistics");
 }
 
-void test_empty_sort_key()
-{
+void test_empty_sort_key() {
     ExecutionStats stats{};
     const RowComparator comparator{
         Schema{std::vector<Column>{{"id", DataType::Int64}}}, SortKey{}, stats
@@ -104,16 +100,14 @@ void test_empty_sort_key()
     require(empty_schema.compare(Row{}, Row{}) == 0, "zero-column rows must tie on an empty key");
 }
 
-void test_integer_extremes()
-{
+void test_integer_extremes() {
     check_ascending_sequence(DataType::Int64, {
         Value{std::numeric_limits<std::int64_t>::min()}, Value{-1}, Value{0}, Value{1},
         Value{std::numeric_limits<std::int64_t>::max()},
     });
 }
 
-void test_finite_doubles_and_infinities()
-{
+void test_finite_doubles_and_infinities() {
     check_ascending_sequence(DataType::Double, {
         Value{-std::numeric_limits<double>::infinity()},
         Value{-std::numeric_limits<double>::max()}, Value{-1.5}, Value{0.0}, Value{1.5},
@@ -121,8 +115,7 @@ void test_finite_doubles_and_infinities()
     });
 }
 
-void test_signed_zero_equivalence()
-{
+void test_signed_zero_equivalence() {
     for (auto direction : {SortDirection::Ascending, SortDirection::Descending}) {
         SingleKeyFixture fixture{DataType::Double, direction};
         const Row negative{{Value{-0.0}}};
@@ -135,8 +128,7 @@ void test_signed_zero_equivalence()
     }
 }
 
-void test_nan_ordering()
-{
+void test_nan_ordering() {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     for (auto direction : {SortDirection::Ascending, SortDirection::Descending}) {
         SingleKeyFixture fixture{DataType::Double, direction};
@@ -156,13 +148,11 @@ void test_nan_ordering()
     }
 }
 
-void test_booleans()
-{
+void test_booleans() {
     check_ascending_sequence(DataType::Boolean, {Value{false}, Value{true}});
 }
 
-void test_strings()
-{
+void test_strings() {
     check_ascending_sequence(DataType::String, {
         Value{""}, Value{"A"}, Value{"a"}, Value{std::string{"a\0", 2}},
         Value{std::string{"a\0b", 3}}, Value{"aa"}, Value{"b"},
@@ -173,8 +163,7 @@ void test_strings()
     });
 }
 
-void test_null_placement_independent_of_direction()
-{
+void test_null_placement_independent_of_direction() {
     const std::vector<Value> values{
         Value{7}, Value{3.5}, Value{false}, Value{"Alice"},
     };
@@ -197,8 +186,7 @@ void test_null_placement_independent_of_direction()
     }
 }
 
-void test_null_and_nan_are_distinct()
-{
+void test_null_and_nan_are_distinct() {
     const Row null_row{{Value::null(DataType::Double)}};
     const Row nan_row{{Value{std::numeric_limits<double>::quiet_NaN()}}};
     for (auto direction : {SortDirection::Ascending, SortDirection::Descending}) {
@@ -212,8 +200,7 @@ void test_null_and_nan_are_distinct()
     }
 }
 
-void test_compound_key_priority_and_directions()
-{
+void test_compound_key_priority_and_directions() {
     ExecutionStats stats{};
     const RowComparator comparator{
         Schema{std::vector<Column>{
@@ -236,8 +223,7 @@ void test_compound_key_priority_and_directions()
             "fully tied compound keys have incorrect counts");
 }
 
-void test_null_ties_continue_to_next_key()
-{
+void test_null_ties_continue_to_next_key() {
     ExecutionStats stats{};
     const RowComparator comparator{
         Schema{std::vector<Column>{{"group", DataType::String, true}, {"id", DataType::Int64}}},
@@ -251,8 +237,7 @@ void test_null_ties_continue_to_next_key()
             "NULL tie did not count both examined columns");
 }
 
-void test_nan_ties_continue_to_next_key()
-{
+void test_nan_ties_continue_to_next_key() {
     ExecutionStats stats{};
     const RowComparator comparator{
         Schema{std::vector<Column>{{"score", DataType::Double}, {"id", DataType::Int64}}},
@@ -264,8 +249,7 @@ void test_nan_ties_continue_to_next_key()
     require(stats.key_column_comparisons == 2, "NaN tie did not count both examined columns");
 }
 
-void test_wrong_row_width_rejected()
-{
+void test_wrong_row_width_rejected() {
     SingleKeyFixture fixture{DataType::Int64};
     const Row valid{{Value{1}}};
     for (const Row& invalid : {Row{}, Row{{Value{1}, Value{2}}}}) {
@@ -278,8 +262,7 @@ void test_wrong_row_width_rejected()
             "width rejection must happen before comparison counters advance");
 }
 
-void test_wrong_key_types_rejected()
-{
+void test_wrong_key_types_rejected() {
     SingleKeyFixture fixture{DataType::Int64};
     const Row valid{{Value{1}}};
     for (const auto& wrong : {Value{1.0}, Value{true}, Value{"1"}}) {
@@ -294,8 +277,7 @@ void test_wrong_key_types_rejected()
     require(fixture.stats.key_column_comparisons == 0, "rejected values were counted as key comparisons");
 }
 
-void test_wrong_typed_null_rejected()
-{
+void test_wrong_typed_null_rejected() {
     SingleKeyFixture fixture{DataType::Int64, SortDirection::Ascending, NullOrder::Last, true};
     const Row valid{{Value::null(DataType::Int64)}};
     const Row invalid{{Value::null(DataType::String)}};
@@ -305,8 +287,7 @@ void test_wrong_typed_null_rejected()
                                         "wrong typed NULL on the right must be rejected");
 }
 
-void test_nonnullable_null_rejected()
-{
+void test_nonnullable_null_rejected() {
     for (const auto& value : {Value{1}, Value{1.5}, Value{false}, Value{"Alice"}}) {
         SingleKeyFixture fixture{value.type()};
         const Row null_row{{Value::null(value.type())}};
@@ -320,8 +301,7 @@ void test_nonnullable_null_rejected()
     }
 }
 
-void test_boolean_wrapper_and_counters()
-{
+void test_boolean_wrapper_and_counters() {
     SingleKeyFixture fixture{DataType::Int64};
     fixture.stats = ExecutionStats{3, 5, 7, 11, 13};
     const Row low{{Value{1}}};
@@ -335,8 +315,7 @@ void test_boolean_wrapper_and_counters()
             "comparator changed unrelated statistics");
 }
 
-void test_owned_schema_and_key()
-{
+void test_owned_schema_and_key() {
     ExecutionStats stats{};
     const RowComparator comparator = [&] {
         Schema schema{std::vector<Column>{{"id", DataType::Int64}}};
@@ -353,8 +332,7 @@ void test_owned_schema_and_key()
     require(stats.row_comparisons == 1, "comparator lost its reference to caller statistics");
 }
 
-void test_input_rows_unchanged()
-{
+void test_input_rows_unchanged() {
     SingleKeyFixture fixture{DataType::String};
     const std::vector<Row> rows{Row{{Value{std::string(1000, 'a')}}}, Row{{Value{std::string(1000, 'b')}}}};
     const auto expected = rows;
@@ -362,8 +340,7 @@ void test_input_rows_unchanged()
     check_rows(rows, expected);
 }
 
-void test_stable_sort_integration()
-{
+void test_stable_sort_integration() {
     ExecutionStats stats{};
     const RowComparator comparator{
         Schema{std::vector<Column>{{"key", DataType::Int64}, {"payload", DataType::String}}},
@@ -382,8 +359,7 @@ void test_stable_sort_integration()
             "standard-library comparator copies must update shared statistics");
 }
 
-void test_strict_weak_order_with_nan_and_null()
-{
+void test_strict_weak_order_with_nan_and_null() {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const std::vector<Row> rows{
         Row{{Value::null(DataType::Double)}}, Row{{Value{-std::numeric_limits<double>::infinity()}}},
@@ -417,8 +393,7 @@ void test_strict_weak_order_with_nan_and_null()
 
 }
 
-int main()
-{
+int main() {
     return rqe::test::run_tests({
         {"key column defaults", test_key_column_defaults},
         {"invalid key indexes", test_invalid_key_indexes},

@@ -28,6 +28,8 @@ add_library(rqe
     src/data/schema.cpp
     src/data/row.cpp
     src/execution/execution_context.cpp
+    src/execution/memory_budget.cpp
+    src/project/execution_options.cpp
     src/operator/scan.cpp
     src/operator/generated_scan.cpp
     src/sort/row_comparator.cpp

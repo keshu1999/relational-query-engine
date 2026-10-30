@@ -5,6 +5,7 @@
 #include "rqe/data/value.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "rqe/operator/scan.hpp"
+#include "rqe/project/execution_options.hpp"
 #include "rqe/sort/merge_sort.hpp"
 #include "rqe/sort/row_comparator.hpp"
 #include "rqe/sort/sort_key.hpp"
@@ -84,7 +85,7 @@ void run_demo(std::string_view mode) {
     }};
     const auto input = demo_rows();
     const rqe::ScanPlan scan{schema, input};
-    rqe::ExecutionContext context;
+    rqe::ExecutionContext context{rqe::project::make_execution_options()};
     auto rows = collect_scan(scan, context);
 
     if (mode == "sort") {

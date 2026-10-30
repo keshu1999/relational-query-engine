@@ -18,8 +18,7 @@ using rqe::test::require_throws;
 
 using rqe::test::check_value;
 
-void test_empty_rows()
-{
+void test_empty_rows() {
     const rqe::Row default_row;
     const rqe::Row explicit_empty{std::vector<rqe::Value>{}};
     require(default_row.column_count() == 0, "default row is not empty");
@@ -36,8 +35,7 @@ void test_empty_rows()
     );
 }
 
-void test_mixed_values()
-{
+void test_mixed_values() {
     const rqe::Row row{std::vector<rqe::Value>{
         rqe::Value{std::int64_t{42}},
         rqe::Value{std::string{"Alice"}},
@@ -50,8 +48,7 @@ void test_mixed_values()
     check_value(row.value(3), rqe::DataType::Boolean, false);
 }
 
-void test_typed_nulls()
-{
+void test_typed_nulls() {
     const rqe::DataType types[] = {
         rqe::DataType::Int64,
         rqe::DataType::Double,
@@ -70,8 +67,7 @@ void test_typed_nulls()
     }
 }
 
-void test_invalid_indexes()
-{
+void test_invalid_indexes() {
     const rqe::Row row{std::vector<rqe::Value>{
         rqe::Value{std::int64_t{7}}
     }};
@@ -93,8 +89,7 @@ void test_invalid_indexes()
     check_value(row.value(0), rqe::DataType::Int64, std::int64_t{7});
 }
 
-void test_owned_values()
-{
+void test_owned_values() {
     std::vector<rqe::Value> values{rqe::Value{
         std::string(1000, 'x')
     }};
@@ -112,8 +107,7 @@ void test_owned_values()
     check_value(moved.value(0), rqe::DataType::String, std::string(1000, 'y'));
 }
 
-void test_output_assignment()
-{
+void test_output_assignment() {
     rqe::Row source{std::vector<rqe::Value>{
         rqe::Value{std::string{"Alice"}}
     }};
@@ -143,8 +137,7 @@ void test_output_assignment()
 
 }
 
-int main()
-{
+int main() {
     return rqe::test::run_tests({
         {"empty rows", test_empty_rows},
         {"mixed values and order", test_mixed_values},

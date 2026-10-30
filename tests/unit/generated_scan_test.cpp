@@ -22,8 +22,7 @@ using rqe::test::execute;
 using rqe::test::require;
 using rqe::test::require_throws;
 
-rqe::Schema generated_schema(bool nullable = false)
-{
+rqe::Schema generated_schema(bool nullable = false) {
     return rqe::Schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64, nullable},
         {"score", rqe::DataType::Double, nullable},
@@ -47,8 +46,7 @@ struct Fixture {
     rqe::Row output{std::vector<rqe::Value>{rqe::Value{"sentinel"}}};
 };
 
-void test_zero_rows()
-{
+void test_zero_rows() {
     Fixture fixture;
     const rqe::GeneratedScanPlan plan{
         generated_schema(),
@@ -67,8 +65,7 @@ void test_zero_rows()
     require(fixture.context.stats().rows_scanned == 0, "zero-row scan incremented statistics");
 }
 
-void test_single_row_and_schema()
-{
+void test_single_row_and_schema() {
     Fixture fixture;
     const rqe::GeneratedScanPlan plan{
         generated_schema(),
@@ -91,8 +88,7 @@ void test_single_row_and_schema()
     require(fixture.context.stats().rows_scanned == 1, "single row was not counted exactly once");
 }
 
-void test_nonnullable_types_and_ranges()
-{
+void test_nonnullable_types_and_ranges() {
     Fixture fixture;
     const rqe::GeneratedScanPlan plan{
         generated_schema(),
@@ -120,8 +116,7 @@ void test_nonnullable_types_and_ranges()
     require(fixture.context.stats().rows_scanned == 512, "incorrect generated row statistics");
 }
 
-void test_typed_null_generation()
-{
+void test_typed_null_generation() {
     Fixture fixture;
     const rqe::GeneratedScanPlan plan{
         generated_schema(true),
@@ -147,8 +142,7 @@ void test_typed_null_generation()
     }
 }
 
-void test_mixed_nullability()
-{
+void test_mixed_nullability() {
     Fixture fixture;
     const rqe::GeneratedScanPlan plan{
         rqe::Schema{std::vector<rqe::Column>{
@@ -166,8 +160,7 @@ void test_mixed_nullability()
     }
 }
 
-void test_zero_column_rows()
-{
+void test_zero_column_rows() {
     Fixture fixture;
     const rqe::GeneratedScanPlan plan{
         rqe::Schema{std::vector<rqe::Column>{}},
@@ -181,8 +174,7 @@ void test_zero_column_rows()
     require(fixture.context.stats().rows_scanned == 3, "zero-column rows were not counted");
 }
 
-void test_same_seed_reproduces_rows()
-{
+void test_same_seed_reproduces_rows() {
     Fixture fixture;
     rqe::ExecutionContext other{
         rqe::ExecutionOptions{
@@ -199,8 +191,7 @@ void test_same_seed_reproduces_rows()
             "execution contexts shared or reset statistics");
 }
 
-void test_seed_affects_generated_data()
-{
+void test_seed_affects_generated_data() {
     Fixture fixture;
     rqe::ExecutionContext other{
         rqe::ExecutionOptions{
@@ -222,8 +213,7 @@ void test_seed_affects_generated_data()
     require(differs, "fixed test seeds produced identical samples; seed may be ignored");
 }
 
-void test_next_before_open()
-{
+void test_next_before_open() {
     Fixture fixture;
     const auto sentinel = fixture.output;
     require_throws<std::logic_error>([&] {
@@ -235,8 +225,7 @@ void test_next_before_open()
     require(fixture.context.stats().rows_scanned == 0, "invalid next changed counters");
 }
 
-void test_next_after_close()
-{
+void test_next_after_close() {
     Fixture fixture;
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing generated row");
@@ -251,8 +240,7 @@ void test_next_after_close()
     require(fixture.context.stats().rows_scanned == 1, "next after close changed counters");
 }
 
-void test_double_open_preserves_generator_state()
-{
+void test_double_open_preserves_generator_state() {
     Fixture fixture;
     const auto expected = execute(fixture.plan, fixture.context);
     fixture.iterator->open();
@@ -268,8 +256,7 @@ void test_double_open_preserves_generator_state()
     require(fixture.context.stats().rows_scanned == 34, "double open reset statistics");
 }
 
-void test_exhaustion_preserves_output()
-{
+void test_exhaustion_preserves_output() {
     Fixture fixture;
     fixture.iterator->open();
     for (int i = 0; i < 32; ++i) {
@@ -289,8 +276,7 @@ void test_exhaustion_preserves_output()
     fixture.iterator->close();
 }
 
-void test_close_is_idempotent()
-{
+void test_close_is_idempotent() {
     Fixture fixture;
     fixture.iterator->close();
     fixture.iterator->close();
@@ -303,8 +289,7 @@ void test_close_is_idempotent()
     fixture.iterator->close();
 }
 
-void test_reopen_after_partial_scan()
-{
+void test_reopen_after_partial_scan() {
     Fixture fixture;
     const auto expected = execute(fixture.plan, fixture.context);
     fixture.iterator->open();
@@ -322,8 +307,7 @@ void test_reopen_after_partial_scan()
     require(fixture.context.stats().rows_scanned == 67, "partial reopen reset statistics");
 }
 
-void test_reopen_after_exhaustion()
-{
+void test_reopen_after_exhaustion() {
     Fixture fixture;
     std::vector<rqe::Row> expected;
     fixture.iterator->open();
@@ -342,8 +326,7 @@ void test_reopen_after_exhaustion()
     require(fixture.context.stats().rows_scanned == 64, "full reopen reset statistics");
 }
 
-void test_interleaved_iterators_are_independent()
-{
+void test_interleaved_iterators_are_independent() {
     Fixture fixture;
     const auto expected = execute(fixture.plan, fixture.context);
     auto other = fixture.plan.make_iterator(fixture.context);
@@ -360,8 +343,7 @@ void test_interleaved_iterators_are_independent()
     require(fixture.context.stats().rows_scanned == 36, "shared context missed iterator emissions");
 }
 
-void test_schema_ownership_and_iterator_lifetime()
-{
+void test_schema_ownership_and_iterator_lifetime() {
     Fixture fixture;
     const auto expected = execute(fixture.plan, fixture.context);
     auto iterator = [&] {
@@ -385,8 +367,7 @@ void test_schema_ownership_and_iterator_lifetime()
     check_row(fixture.output, expected.back());
 }
 
-void test_large_requested_count_is_streamed()
-{
+void test_large_requested_count_is_streamed() {
     Fixture fixture;
     const rqe::GeneratedScanPlan plan{
         generated_schema(),
@@ -402,8 +383,7 @@ void test_large_requested_count_is_streamed()
     require(fixture.context.stats().rows_scanned == 3, "scan counted rows that were never requested");
 }
 
-void test_unrelated_statistics_unchanged()
-{
+void test_unrelated_statistics_unchanged() {
     Fixture fixture;
     fixture.context.stats() = rqe::ExecutionStats{
         5,
@@ -423,8 +403,7 @@ void test_unrelated_statistics_unchanged()
 
 }
 
-int main()
-{
+int main() {
     return rqe::test::run_tests({
         {"zero rows", test_zero_rows},
         {"single row and schema", test_single_row_and_schema},

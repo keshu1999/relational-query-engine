@@ -16,8 +16,7 @@ using rqe::test::require;
 using rqe::test::check_value;
 using rqe::test::require_throws;
 
-void test_integer_literal_construction()
-{
+void test_integer_literal_construction() {
     check_value(rqe::Value{42}, rqe::DataType::Int64, std::int64_t{42});
     check_value(rqe::Value{-42}, rqe::DataType::Int64, std::int64_t{-42});
     check_value(rqe::Value{0}, rqe::DataType::Int64, std::int64_t{0});
@@ -28,8 +27,7 @@ void test_integer_literal_construction()
     }
 }
 
-void test_string_literal_construction()
-{
+void test_string_literal_construction() {
     check_value(rqe::Value("Alice"), rqe::DataType::String, std::string{"Alice"});
     check_value(rqe::Value{"Alice"}, rqe::DataType::String, std::string{"Alice"});
     check_value(rqe::Value{""}, rqe::DataType::String, std::string{});
@@ -40,23 +38,20 @@ void test_string_literal_construction()
     check_value(value, rqe::DataType::String, std::string{"Alice"});
 }
 
-void test_null_c_string_rejection()
-{
+void test_null_c_string_rejection() {
     const char* null_string = nullptr;
     require_throws<std::invalid_argument>([&] {
         (void)rqe::Value{null_string};
     }, "null C string must throw std::invalid_argument");
 }
 
-void test_nullptr_literal_rejection()
-{
+void test_nullptr_literal_rejection() {
     require_throws<std::invalid_argument>([] {
         (void)rqe::Value{nullptr};
     }, "nullptr literal must throw std::invalid_argument");
 }
 
-void test_integers()
-{
+void test_integers() {
     std::int64_t numbers[] = {
         std::int64_t{0},
         std::int64_t{42},
@@ -70,24 +65,21 @@ void test_integers()
     }
 }
 
-void test_doubles()
-{
+void test_doubles() {
     double numbers[] = {0.0, 3.14, -2.5};
     for (double number : numbers) {
         check_value(rqe::Value{number}, rqe::DataType::Double, number);
     }
 }
 
-void test_booleans()
-{
+void test_booleans() {
     bool booleans[] = {false, true};
     for (bool flag : booleans) {
         check_value(rqe::Value{flag}, rqe::DataType::Boolean, flag);
     }
 }
 
-void test_unrelated_object_pointers_rejected()
-{
+void test_unrelated_object_pointers_rejected() {
     static_assert(!std::is_constructible_v<rqe::Value, int*>,
                   "int pointers must not become Boolean values");
     static_assert(!std::is_constructible_v<rqe::Value, const int*>,
@@ -100,15 +92,13 @@ void test_unrelated_object_pointers_rejected()
                   "const void pointers must not become Boolean values");
 }
 
-void test_function_pointers_rejected()
-{
+void test_function_pointers_rejected() {
     using FunctionPointer = void (*)();
     static_assert(!std::is_constructible_v<rqe::Value, FunctionPointer>,
                   "function pointers must not become Boolean values");
 }
 
-void test_constrained_boolean_construction()
-{
+void test_constrained_boolean_construction() {
     static_assert(std::is_constructible_v<rqe::Value, bool>);
     static_assert(std::is_constructible_v<rqe::Value, bool&>);
     static_assert(std::is_constructible_v<rqe::Value, const bool&>);
@@ -126,8 +116,7 @@ void test_constrained_boolean_construction()
     check_value(rqe::Value{constant_flag}, rqe::DataType::Boolean, true);
 }
 
-void test_strings()
-{
+void test_strings() {
     std::string strings[] = {
         std::string{},
         std::string{"Alice"},
@@ -144,8 +133,7 @@ void test_strings()
     check_value(value, rqe::DataType::String, std::string{"original"});
 }
 
-void test_typed_nulls()
-{
+void test_typed_nulls() {
     rqe::DataType data_types[] = {
         rqe::DataType::Int64,
         rqe::DataType::Double,
@@ -163,8 +151,7 @@ void test_typed_nulls()
 
 }
 
-int main()
-{
+int main() {
     return rqe::test::run_tests({
         {"integer literal construction", test_integer_literal_construction},
         {"string literal construction", test_string_literal_construction},

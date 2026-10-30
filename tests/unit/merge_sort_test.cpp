@@ -314,8 +314,7 @@ void test_comparison_statistics() {
             "in-memory sorting changed unrelated statistics");
 }
 
-void test_seeded_sizes_and_comparison_bound()
-{
+void test_seeded_sizes_and_comparison_bound() {
     std::mt19937_64 generator{42};
     const std::vector<std::size_t> counts{
         0, 1, 2, 3, 5, 7, 8, 9, 10, 15, 16, 17, 29, 31, 32, 33,
