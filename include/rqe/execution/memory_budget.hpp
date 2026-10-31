@@ -6,6 +6,9 @@
 
 namespace rqe {
 
+template <typename T>
+class BudgetAllocator;
+
 struct MemoryBudgetState;
 
 // Keeps its accounting state alive, even after the originating budget is destroyed.
@@ -37,7 +40,7 @@ private:
     std::size_t bytes_ = 0;
 };
 
-// Single-threaded accounting. Does not allocate the reserved storage.
+// Single-threaded accounting. reserve() alone does not allocate storage.
 class MemoryBudget {
 public:
     explicit MemoryBudget(std::size_t limit_bytes);
@@ -57,6 +60,22 @@ public:
     [[nodiscard]] std::size_t peak_bytes() const noexcept;
 
 private:
+    template <typename T>
+    friend class BudgetAllocator;
+
+    static MemoryReservation reserve(
+        const std::shared_ptr<MemoryBudgetState>& state,
+        std::size_t bytes
+    );
+
+    static void* allocate(
+        const std::shared_ptr<MemoryBudgetState>& state,
+        std::size_t bytes,
+        std::size_t alignment
+    );
+
+    static void deallocate(void* pointer, std::size_t alignment) noexcept;
+
     std::shared_ptr<MemoryBudgetState> state_;
 };
 

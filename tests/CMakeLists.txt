@@ -141,6 +141,16 @@ target_link_libraries(rqe_memory_budget_test
 )
 add_test(NAME memory_budget COMMAND rqe_memory_budget_test)
 
+add_executable(rqe_budget_allocator_test unit/budget_allocator_test.cpp)
+target_link_libraries(rqe_budget_allocator_test
+    PRIVATE
+        rqe_test_support
+        rqe
+        rqe_project_options
+        rqe_project_warnings
+)
+add_test(NAME budget_allocator COMMAND rqe_budget_allocator_test)
+
 # An existing regular file cannot serve as a temporary directory. Override the
 # platform temp settings only in this child process; no filesystem changes occur.
 add_test(NAME execution_context_explicit_options
@@ -155,7 +165,7 @@ add_test(NAME execution_context_explicit_options
 set_tests_properties(
     value column schema row row_comparator merge_sort scan generated_scan
     execution_helpers execution_context execution_context_explicit_options
-    project_execution_options memory_budget
+    project_execution_options memory_budget budget_allocator
     PROPERTIES LABELS "unit"
 )
 set_tests_properties(row_comparator merge_sort PROPERTIES LABELS "unit;sort")
