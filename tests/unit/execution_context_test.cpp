@@ -1,4 +1,5 @@
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/config/execution_defaults.hpp"
 
 #include "common/test_helpers.hpp"
 
@@ -17,7 +18,8 @@ using rqe::test::require_throws;
 void test_default_options() {
     const rqe::ExecutionContext context;
     const auto& options = context.options();
-    require(options.memory_budget_bytes == 64 * 1024 * 1024, "incorrect default memory budget");
+    require(options.memory_budget_bytes == rqe::config::default_memory_budget_bytes,
+            "default memory budget differs from the engine configuration");
     require(options.temporary_directory == std::filesystem::temp_directory_path(),
             "default temporary directory differs from the system directory");
     require(options.random_seed == 42, "incorrect default random seed");

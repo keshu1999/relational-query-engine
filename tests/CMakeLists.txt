@@ -1,5 +1,9 @@
-add_library(rqe_test_support INTERFACE)
-target_include_directories(rqe_test_support INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+add_library(rqe_test_support STATIC common/generated_scan.cpp)
+target_include_directories(rqe_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(rqe_test_support
+    PUBLIC rqe
+    PRIVATE rqe_project_options rqe_project_warnings
+)
 
 add_executable(rqe_value_test unit/value_test.cpp)
 

@@ -1,4 +1,4 @@
-#include "rqe/operator/generated_scan.hpp"
+#include "common/generated_scan.hpp"
 
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/row.hpp"
@@ -16,7 +16,7 @@
 // Generates synthetic input data for testing and benchmarking
 // Pseudorandom values which are repeated from same seed.
 
-namespace rqe {
+namespace rqe::test {
 
 namespace {
 

@@ -55,8 +55,8 @@ int compare_non_null(const Value& left, const Value& right) {
 
         case DataType::String:
             return compare_ordered(
-                std::get<std::string>(left.storage()),
-                std::get<std::string>(right.storage())
+                std::get<ValueString>(left.storage()),
+                std::get<ValueString>(right.storage())
             );
     }
     throw std::invalid_argument("Unsupported sort value type");

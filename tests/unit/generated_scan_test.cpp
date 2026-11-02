@@ -1,4 +1,4 @@
-#include "rqe/operator/generated_scan.hpp"
+#include "common/generated_scan.hpp"
 
 #include "common/execution_helpers.hpp"
 #include "common/test_helpers.hpp"
@@ -38,7 +38,7 @@ struct Fixture {
         42,
         false
     }};
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         generated_schema(true),
         32
     };
@@ -48,7 +48,7 @@ struct Fixture {
 
 void test_zero_rows() {
     Fixture fixture;
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         generated_schema(),
         0
     };
@@ -67,7 +67,7 @@ void test_zero_rows() {
 
 void test_single_row_and_schema() {
     Fixture fixture;
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         generated_schema(),
         1
     };
@@ -90,7 +90,7 @@ void test_single_row_and_schema() {
 
 void test_nonnullable_types_and_ranges() {
     Fixture fixture;
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         generated_schema(),
         512
     };
@@ -107,7 +107,7 @@ void test_nonnullable_types_and_ranges() {
                 "generated double outside configured range");
         require(std::holds_alternative<bool>(row.value(2).storage()), "incorrect Boolean storage");
 
-        const auto& text = std::get<std::string>(row.value(3).storage());
+        const auto& text = std::get<rqe::ValueString>(row.value(3).storage());
         require(text.size() <= 16, "generated string is too long");
         for (char character : text) {
             require(character >= 'a' && character <= 'z', "generated string is not lowercase ASCII");
@@ -118,7 +118,7 @@ void test_nonnullable_types_and_ranges() {
 
 void test_typed_null_generation() {
     Fixture fixture;
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         generated_schema(true),
         512
     };
@@ -144,7 +144,7 @@ void test_typed_null_generation() {
 
 void test_mixed_nullability() {
     Fixture fixture;
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         rqe::Schema{std::vector<rqe::Column>{
             {"id", rqe::DataType::Int64},
             {"score", rqe::DataType::Double, true},
@@ -162,7 +162,7 @@ void test_mixed_nullability() {
 
 void test_zero_column_rows() {
     Fixture fixture;
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         rqe::Schema{std::vector<rqe::Column>{}},
         3
     };
@@ -348,7 +348,7 @@ void test_schema_ownership_and_iterator_lifetime() {
     const auto expected = execute(fixture.plan, fixture.context);
     auto iterator = [&] {
         auto schema = generated_schema(true);
-        const rqe::GeneratedScanPlan plan{
+        const rqe::test::GeneratedScanPlan plan{
             schema,
             32
         };
@@ -369,7 +369,7 @@ void test_schema_ownership_and_iterator_lifetime() {
 
 void test_large_requested_count_is_streamed() {
     Fixture fixture;
-    const rqe::GeneratedScanPlan plan{
+    const rqe::test::GeneratedScanPlan plan{
         generated_schema(),
         std::numeric_limits<std::size_t>::max()
     };

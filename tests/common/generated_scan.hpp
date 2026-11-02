@@ -1,5 +1,5 @@
-#ifndef RQE_OPERATOR_GENERATED_SCAN_HPP
-#define RQE_OPERATOR_GENERATED_SCAN_HPP
+#ifndef RQE_TESTS_COMMON_GENERATED_SCAN_HPP
+#define RQE_TESTS_COMMON_GENERATED_SCAN_HPP
 
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/plan.hpp"
@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <memory>
 
-namespace rqe {
+namespace rqe::test {
 
 class GeneratedScanPlan final : public Plan {
 public:

@@ -7,14 +7,15 @@ optimization planned for later development.
 ## Capabilities
 
 - Typed rows and schemas supporting integers, doubles, booleans, strings, and NULLs.
-- In-memory scans and seeded synthetic-data generation.
+- In-memory scans.
 - Compound sort keys with per-column ascending/descending order and NULL placement.
 - Stable in-memory merge sort.
 
 The engine is under development. Sorting is currently available as a standalone
 algorithm; integration into the iterator pipeline is in progress. External
 sorting, joins, aggregation, and SQL parsing are not yet available. Memory
-budgets are configurable but not yet enforced.
+budgets are enforced for explicitly budgeted allocations and strings; row and
+sort-buffer integration is still in progress.
 
 ## Build
 
@@ -56,6 +57,17 @@ Queries are currently assembled in C++; the executable does not accept SQL.
 
 Use `make help` for additional build and test commands.
 
+## Configuration
+
+`include/rqe/config/execution_defaults.hpp` sets the generic execution budget
+(64 MiB). The example driver uses `include/MemHierarchy.h` through the project
+options helper, which defaults to and caps project budgets at `MEMORY_SIZE`
+(100 MB). Smaller budgets can be supplied through the C++ options API.
+
+`MemHierarchy.h` also records cache and SSD/HDD parameters for planned storage
+support. Device page sizes are unset (`0`) until buffered I/O is implemented;
+these settings do not enable storage tiers yet.
+
 ## Project layout
 
 ```text
@@ -65,3 +77,5 @@ tests/         Test suites and support code
 cmake/         Build configuration
 Test.cpp       Example driver
 ```
+
+Seeded synthetic scans live in `tests/common` as reusable test input sources.

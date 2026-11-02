@@ -59,9 +59,7 @@ public:
     }
 
     template <typename U>
-    [[nodiscard]] bool operator==(
-        const BudgetAllocator<U>& other
-    ) const noexcept {
+    [[nodiscard]] bool operator==(const BudgetAllocator<U>& other) const noexcept {
         return state_ == other.state_;
     }
 

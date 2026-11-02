@@ -9,6 +9,8 @@
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -39,9 +41,16 @@ void check_value(const Value& value, DataType type, const T& expected)
 {
     require(value.type() == type, "incorrect declared type");
     require(!value.is_null(), "non-NULL value reported as NULL");
-    const T* stored = std::get_if<T>(&value.storage());
-    require(stored != nullptr, "incorrect variant alternative");
-    require(*stored == expected, "stored value differs from input");
+    if constexpr (std::is_convertible_v<const T&, std::string_view>) {
+        const auto* stored = std::get_if<ValueString>(&value.storage());
+        require(stored != nullptr, "incorrect variant alternative");
+        require(std::string_view{stored->data(), stored->size()} == std::string_view{expected},
+                "stored value differs from input");
+    } else {
+        const T* stored = std::get_if<T>(&value.storage());
+        require(stored != nullptr, "incorrect variant alternative");
+        require(*stored == expected, "stored value differs from input");
+    }
 }
 
 // Exact storage comparison for test fixtures, not SQL equality semantics.

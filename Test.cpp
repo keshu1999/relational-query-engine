@@ -105,7 +105,7 @@ void run_demo(std::string_view mode) {
     std::cout << "mode=" << mode << '\n';
     for (const auto& row : rows) {
         std::cout << std::get<std::int64_t>(row.value(0).storage()) << '\t'
-                  << std::get<std::string>(row.value(1).storage()) << '\n';
+                  << std::get<rqe::ValueString>(row.value(1).storage()) << '\n';
     }
     std::cout << "rows_scanned=" << stats.rows_scanned << '\n'
               << "rows_output=" << rows.size() << '\n'

@@ -1,6 +1,7 @@
 #ifndef RQE_EXECUTION_EXECUTION_CONTEXT_HPP
 #define RQE_EXECUTION_EXECUTION_CONTEXT_HPP
 
+#include "rqe/config/execution_defaults.hpp"
 #include "rqe/execution/execution_stats.hpp"
 #include "rqe/execution/memory_budget.hpp"
 
@@ -11,7 +12,7 @@
 namespace rqe {
 
 struct ExecutionOptions {
-    std::size_t memory_budget_bytes = 64 * 1024 * 1024;
+    std::size_t memory_budget_bytes = config::default_memory_budget_bytes;
     std::filesystem::path temporary_directory = std::filesystem::temp_directory_path();
     std::uint64_t random_seed = 42;
     bool tracing_enabled = false;
