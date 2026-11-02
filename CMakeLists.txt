@@ -36,6 +36,7 @@ add_library(rqe
     src/sort/row_comparator.cpp
     src/sort/merge_sort.cpp
     src/storage/row_codec.cpp
+    src/storage/temp_run_file.cpp
 )
 
 target_compile_features(rqe PUBLIC cxx_std_20)

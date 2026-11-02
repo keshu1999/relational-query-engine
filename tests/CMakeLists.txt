@@ -101,6 +101,10 @@ add_executable(rqe_row_codec_test unit/row_codec_test.cpp)
 target_link_libraries(rqe_row_codec_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME row_codec COMMAND rqe_row_codec_test)
 
+add_executable(rqe_temp_run_file_test unit/temp_run_file_test.cpp)
+target_link_libraries(rqe_temp_run_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME temp_run_file COMMAND rqe_temp_run_file_test)
+
 add_executable(rqe_generated_scan_test unit/generated_scan_test.cpp)
 
 target_link_libraries(rqe_generated_scan_test
@@ -181,7 +185,7 @@ add_test(NAME execution_context_explicit_options
 set_tests_properties(
     value column schema row row_comparator merge_sort scan sort_operator witness_operator generated_scan
     execution_helpers execution_context execution_context_explicit_options
-    project_execution_options memory_budget budget_allocator row_codec
+    project_execution_options memory_budget budget_allocator row_codec temp_run_file
     PROPERTIES LABELS "unit"
 )
 set_tests_properties(row_comparator merge_sort sort_operator PROPERTIES LABELS "unit;sort")
