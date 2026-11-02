@@ -4,7 +4,10 @@
 #include "rqe/data/schema.hpp"
 #include "rqe/data/value.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/plan.hpp"
 #include "rqe/operator/scan.hpp"
+#include "rqe/operator/sort.hpp"
+#include "rqe/operator/witness.hpp"
 #include "rqe/project/execution_options.hpp"
 #include "rqe/sort/merge_sort.hpp"
 #include "rqe/sort/row_comparator.hpp"
@@ -14,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,9 +28,9 @@
 namespace {
 
 void print_usage(std::ostream& output) {
-    output << "Usage: Test.exe [scan|sort|--help]\n"
-           << "Default: sort. Both demos use four fixed rows and verify their output.\n"
-           << "sort calls the standalone helper; SortIterator is not implemented yet.\n"
+    output << "Usage: Test.exe [scan|sort|witness|--help]\n"
+           << "Default: sort. Demos use four fixed rows and verify their output.\n"
+           << "sort calls the standalone helper; witness uses the Sort iterator.\n"
            << "These are small in-memory demos, not budget or external-sort tests.\n";
 }
 
@@ -40,8 +44,8 @@ std::vector<rqe::Row> demo_rows() {
 }
 
 // Bounded demo collector only. Large inputs will use a streaming result sink.
-std::vector<rqe::Row> collect_scan(
-    const rqe::ScanPlan& plan, rqe::ExecutionContext& context
+std::vector<rqe::Row> collect_rows(
+    const rqe::Plan& plan, rqe::ExecutionContext& context
 ) {
     auto iterator = plan.make_iterator(context);
     std::vector<rqe::Row> rows;
@@ -84,15 +88,29 @@ void run_demo(std::string_view mode) {
         {"key", rqe::DataType::Int64}, {"label", rqe::DataType::String},
     }};
     const auto input = demo_rows();
-    const rqe::ScanPlan scan{schema, input};
     rqe::ExecutionContext context{rqe::project::make_execution_options()};
-    auto rows = collect_scan(scan, context);
+    std::unique_ptr<rqe::Plan> plan;
+    if (mode == "witness") {
+        auto state = std::make_shared<rqe::WitnessState>();
+        const rqe::SortKey key{rqe::KeyColumn{0}};
+        auto scan = std::make_unique<rqe::ScanPlan>(schema, input);
+        auto input_witness = std::make_unique<rqe::WitnessPlan>(
+            std::move(scan), state, rqe::WitnessRole::Input);
+        auto sort = std::make_unique<rqe::SortPlan>(std::move(input_witness), key);
+        plan = std::make_unique<rqe::WitnessPlan>(
+            std::move(sort), state, rqe::WitnessRole::Output, key, true);
+    } else {
+        plan = std::make_unique<rqe::ScanPlan>(schema, input);
+    }
+    auto rows = collect_rows(*plan, context);
 
     if (mode == "sort") {
         const rqe::RowComparator comparator{
             schema, rqe::SortKey{rqe::KeyColumn{0}}, context.stats()};
         rqe::stable_merge_sort(rows, comparator);
         // Independent expected order includes payloads to check tied-row stability.
+        verify_rows(rows, {input[1], input[2], input[3], input[0]});
+    } else if (mode == "witness") {
         verify_rows(rows, {input[1], input[2], input[3], input[0]});
     } else {
         verify_rows(rows, input);
@@ -127,7 +145,7 @@ int main(int argc, char* argv[]) {
         print_usage(std::cout);
         return 0;
     }
-    if (mode != "scan" && mode != "sort") {
+    if (mode != "scan" && mode != "sort" && mode != "witness") {
         std::cerr << "Unknown command: " << mode << '\n';
         print_usage(std::cerr);
         return 2;

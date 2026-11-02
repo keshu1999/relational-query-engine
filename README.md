@@ -8,8 +8,10 @@ optimization planned for later development.
 
 - Typed rows and schemas supporting integers, doubles, booleans, strings, and NULLs.
 - In-memory scans.
+- Budget-aware binary row encoding and decoding.
 - Compound sort keys with per-column ascending/descending order and NULL placement.
 - Stable in-memory merge sort, available as an iterator operator.
+- Input/output witnesses for sort ordering and probabilistic row preservation.
 
 The engine is under development. The sort iterator currently requires its input
 to fit in memory. External sorting, joins, aggregation, and SQL parsing are not
@@ -43,15 +45,18 @@ ctest --test-dir build --output-on-failure
 
 ## Usage
 
-Run the included scan and sort examples:
+Run the included scan, sort, and witness examples:
 
 ```sh
 make demo-scan
 make demo-sort
+make demo-witness
 ```
 
-Both examples use a small in-memory dataset and print the resulting rows and
-execution counters. The sort example preserves input order among equal keys.
+The examples use a small in-memory dataset and print the resulting rows and
+execution counters. The witness example checks sorted order and compares
+input/output fingerprints; fingerprints are probabilistic. Both sort examples
+preserve input order among equal keys.
 Queries are currently assembled in C++; the executable does not accept SQL.
 
 Use `make help` for additional build and test commands.
