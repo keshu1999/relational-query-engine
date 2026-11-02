@@ -3,10 +3,13 @@
 
 #include "common/test_helpers.hpp"
 
+#include <cstddef>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -14,6 +17,18 @@ namespace {
 using rqe::test::check_row;
 using rqe::test::require;
 using rqe::test::require_throws;
+
+// Measure the row representation without assuming allocator header/string sizes.
+std::size_t row_charge(const rqe::Row& source) {
+    rqe::MemoryBudget budget{65536};
+    std::size_t charge;
+    {
+        const auto copy = source.clone(budget);
+        charge = budget.used_bytes();
+    }
+    require(budget.used_bytes() == 0, "row charge measurement leaked storage");
+    return charge;
+}
 
 struct ScanFixture {
     rqe::ExecutionContext context{rqe::ExecutionOptions{1024, ".", 42, false}};
@@ -60,6 +75,7 @@ void test_single_row_and_schema() {
 
 void test_mixed_values_nulls_and_order() {
     ScanFixture fixture;
+    rqe::ExecutionContext context{rqe::ExecutionOptions{65536, ".", 42, false}};
     const rqe::Schema schema{std::vector<rqe::Column>{
         {"id", rqe::DataType::Int64, true},
         {"score", rqe::DataType::Double, true},
@@ -86,14 +102,14 @@ void test_mixed_values_nulls_and_order() {
         }},
     };
     const rqe::ScanPlan plan{schema, rows};
-    auto iterator = plan.make_iterator(fixture.context);
+    auto iterator = plan.make_iterator(context);
     iterator->open();
     for (const auto& expected : rows) {
         require(iterator->next(fixture.output), "scan ended before all rows were emitted");
         check_row(fixture.output, expected);
     }
     require(!iterator->next(fixture.output), "scan emitted extra rows");
-    require(fixture.context.stats().rows_scanned == rows.size(), "incorrect mixed-row count");
+    require(context.stats().rows_scanned == rows.size(), "incorrect mixed-row count");
     iterator->close();
 }
 
@@ -110,7 +126,7 @@ void test_zero_column_rows() {
     };
     auto iterator = plan.make_iterator(fixture.context);
     iterator->open();
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 2; i++) {
         require(iterator->next(fixture.output), "zero-column row mistaken for end-of-stream");
         require(fixture.output.column_count() == 0, "zero-column row did not replace output");
     }
@@ -221,7 +237,7 @@ void test_repeated_exhaustion() {
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing first row");
     require(fixture.iterator->next(fixture.output), "missing second row");
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3; i++) {
         require(!fixture.iterator->next(fixture.output), "exhausted scan returned true");
         check_row(fixture.output, fixture.second);
     }
@@ -264,7 +280,7 @@ void test_reopen_after_partial_scan() {
 
 void test_reopen_after_exhaustion() {
     ScanFixture fixture;
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 2; pass++) {
         fixture.iterator->open();
         require(fixture.iterator->next(fixture.output), "missing first row on repeated scan");
         check_row(fixture.output, fixture.first);
@@ -367,6 +383,183 @@ void test_output_ownership() {
     check_row(saved, fixture.first);
 }
 
+void test_output_storage_is_charged_until_released() {
+    const rqe::Row source{{rqe::Value{std::string(1024, 'x')},
+                           rqe::Value::null(rqe::DataType::Int64)}};
+    const auto charge = row_charge(source);
+    rqe::ExecutionContext context{rqe::ExecutionOptions{charge, ".", 42, false}};
+    const rqe::ScanPlan plan{
+        rqe::Schema{{{"text", rqe::DataType::String}, {"id", rqe::DataType::Int64, true}}},
+        {source}
+    };
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    require(context.memory().used_bytes() == 0, "opening scan charged caller-owned input");
+    rqe::Row output;
+    require(iterator->next(output), "missing budgeted output");
+    check_row(output, source);
+    require(context.memory().used_bytes() == charge && context.memory().remaining_bytes() == 0,
+            "scan did not charge both the value array and string buffer");
+    require(std::get<rqe::ValueString>(output.value(0).storage()).get_allocator()
+                == rqe::BudgetAllocator<char>{context.memory()},
+            "scan output string retained the fixture allocator");
+    require(!iterator->next(output), "exhausted scan tried to allocate another row");
+    iterator->close();
+    iterator.reset();
+    require(context.memory().used_bytes() == charge, "closing scan released caller-retained output");
+    check_row(output, source);
+    output = rqe::Row{};
+    require(context.memory().used_bytes() == 0 && context.memory().peak_bytes() == charge,
+            "releasing output lost current or peak accounting");
+}
+
+void test_replacement_overlap_failure_and_retry() {
+    const rqe::Row first{{rqe::Value{10}}};
+    const rqe::Row second{{rqe::Value{20}}};
+    const auto charge = row_charge(first);
+    rqe::ExecutionContext context{rqe::ExecutionOptions{charge, ".", 42, false}};
+    const rqe::ScanPlan plan{rqe::Schema{{{"id", rqe::DataType::Int64}}}, {first, second}};
+    auto iterator = plan.make_iterator(context);
+    rqe::Row output;
+    iterator->open();
+    require(iterator->next(output), "exact-fit first row was rejected");
+    require_throws<std::bad_alloc>([&] { (void)iterator->next(output); },
+                                  "replacement ignored the still-live previous output");
+    check_row(output, first);
+    require(context.stats().rows_scanned == 1 && context.memory().used_bytes() == charge,
+            "failed replacement advanced statistics or changed accounting");
+    output = rqe::Row{};
+    require(context.memory().used_bytes() == 0, "clearing output did not make room for retry");
+    require(iterator->next(output), "retry skipped the second row");
+    check_row(output, second);
+    require(context.stats().rows_scanned == 2, "retry did not count exactly one new row");
+    require(!iterator->next(output), "retry duplicated a row");
+    iterator->close();
+}
+
+void test_successful_replacement_accounts_for_overlap() {
+    const rqe::Row first{{rqe::Value{10}}};
+    const rqe::Row second{{rqe::Value{20}}};
+    const auto charge = row_charge(first);
+    rqe::ExecutionContext context{rqe::ExecutionOptions{2 * charge, ".", 42, false}};
+    const rqe::ScanPlan plan{rqe::Schema{{{"id", rqe::DataType::Int64}}}, {first, second}};
+    auto iterator = plan.make_iterator(context);
+    rqe::Row output;
+    iterator->open();
+    require(iterator->next(output) && iterator->next(output), "replacement failed with enough space");
+    check_row(output, second);
+    require(context.memory().used_bytes() == charge && context.memory().peak_bytes() == 2 * charge,
+            "replacement did not account for simultaneous old and new row storage");
+    iterator->close();
+    output = rqe::Row{};
+    require(context.memory().used_bytes() == 0, "replacement leaked old or new storage");
+}
+
+void test_partial_string_failure_preserves_position_and_counters() {
+    const std::string text(1024, 'x');
+    const rqe::Row source{{rqe::Value{text}, rqe::Value{text}}};
+    const rqe::Row partial{{rqe::Value{text}, rqe::Value::null(rqe::DataType::String)}};
+    const auto charge = row_charge(source);
+    const auto partial_charge = row_charge(partial);
+    require(charge > partial_charge, "fixture must require two separately allocated strings");
+    rqe::ExecutionContext context{rqe::ExecutionOptions{charge, ".", 42, false}};
+    const rqe::ScanPlan plan{
+        rqe::Schema{{{"first", rqe::DataType::String}, {"second", rqe::DataType::String}}},
+        {source}
+    };
+    auto iterator = plan.make_iterator(context);
+    auto occupied = context.memory().reserve(charge - partial_charge);
+    const auto occupied_bytes = occupied.bytes();
+    const rqe::Row sentinel{{rqe::Value{7}}};
+    rqe::Row output = sentinel;
+    context.stats() = rqe::ExecutionStats{5, 7, 11, 13, 17};
+    iterator->open();
+    require_throws<std::bad_alloc>([&] { (void)iterator->next(output); },
+                                  "scan should fail while cloning the second string");
+    check_row(output, sentinel);
+    require(context.memory().used_bytes() == occupied_bytes
+                && context.memory().peak_bytes() == charge,
+            "partially cloned row leaked storage or did not reach the intended failure point");
+    const auto& stats = context.stats();
+    require(stats.rows_scanned == 5 && stats.row_comparisons == 7
+                && stats.key_column_comparisons == 11 && stats.bytes_read == 13 && stats.bytes_written == 17,
+            "failed next changed statistics");
+    occupied.reset();
+    require(iterator->next(output), "failed clone consumed the row");
+    check_row(output, source);
+    require(context.stats().rows_scanned == 6, "successful retry was not counted once");
+    require(!iterator->next(output), "successful retry duplicated the row");
+    iterator->close();
+    output = rqe::Row{};
+    require(context.memory().used_bytes() == 0, "retry leaked row storage");
+}
+
+void test_iterators_share_output_budget() {
+    const rqe::Row source{{rqe::Value{10}}};
+    const auto charge = row_charge(source);
+    rqe::ExecutionContext context{rqe::ExecutionOptions{charge, ".", 42, false}};
+    const rqe::ScanPlan plan{rqe::Schema{{{"id", rqe::DataType::Int64}}}, {source}};
+    auto first = plan.make_iterator(context);
+    auto second = plan.make_iterator(context);
+    rqe::Row first_output;
+    rqe::Row second_output;
+    first->open();
+    second->open();
+    require(first->next(first_output), "first iterator missing output");
+    first->close();
+    require_throws<std::bad_alloc>([&] { (void)second->next(second_output); },
+                                  "second iterator bypassed the shared budget");
+    require(second_output.column_count() == 0 && context.stats().rows_scanned == 1,
+            "failed second iterator changed output or counters");
+    first_output = rqe::Row{};
+    require(second->next(second_output), "released output did not make room for second iterator");
+    check_row(second_output, source);
+    require(context.stats().rows_scanned == 2, "shared scan counter is incorrect");
+    second->close();
+    second_output = rqe::Row{};
+    require(context.memory().used_bytes() == 0, "shared iterators leaked a charge");
+}
+
+void test_empty_and_zero_column_scans_need_no_row_allocation() {
+    rqe::ExecutionContext context{rqe::ExecutionOptions{1, ".", 42, false}};
+    auto occupied = context.memory().reserve(1);
+    const rqe::Row sentinel{{rqe::Value{7}}};
+    rqe::Row output = sentinel;
+    const rqe::ScanPlan empty{rqe::Schema{{}}, {}};
+    auto iterator = empty.make_iterator(context);
+    iterator->open();
+    require(!iterator->next(output), "empty scan produced a row");
+    check_row(output, sentinel);
+    iterator->close();
+    const rqe::ScanPlan zero_columns{rqe::Schema{{}}, {rqe::Row{}}};
+    iterator = zero_columns.make_iterator(context);
+    iterator->open();
+    require(iterator->next(output), "zero-column row required memory despite empty storage");
+    require(output.column_count() == 0, "zero-column row did not replace output");
+    require(!iterator->next(output), "zero-column scan emitted extra rows");
+    iterator->close();
+    require(context.memory().used_bytes() == 1 && context.memory().peak_bytes() == 1
+                && context.stats().rows_scanned == 1,
+            "allocation-free scan changed accounting or counted exhaustion");
+}
+
+void test_scan_output_outlives_context() {
+    const rqe::Row source{{rqe::Value{std::string(1024, 'x')}}};
+    const auto output = [&] {
+        rqe::ExecutionContext context{rqe::ExecutionOptions{65536, ".", 42, false}};
+        const rqe::ScanPlan plan{rqe::Schema{{{"text", rqe::DataType::String}}}, {source}};
+        auto iterator = plan.make_iterator(context);
+        rqe::Row row;
+        iterator->open();
+        require(iterator->next(row), "scan did not produce its retained output");
+        iterator->close();
+        return row;
+    }();
+    check_row(output, source);
+    const auto copy = output;
+    check_row(copy, source);
+}
+
 }
 
 int main() {
@@ -392,5 +585,12 @@ int main() {
         {"plan owns input", test_plan_owns_input},
         {"iterator outlives plan", test_iterator_outlives_plan},
         {"output ownership", test_output_ownership},
+        {"output storage charged until released", test_output_storage_is_charged_until_released},
+        {"replacement overlap failure and retry", test_replacement_overlap_failure_and_retry},
+        {"successful replacement accounts for overlap", test_successful_replacement_accounts_for_overlap},
+        {"partial string failure preserves position and counters", test_partial_string_failure_preserves_position_and_counters},
+        {"iterators share output budget", test_iterators_share_output_budget},
+        {"empty and zero-column scans need no allocation", test_empty_and_zero_column_scans_need_no_row_allocation},
+        {"scan output outlives context", test_scan_output_outlives_context},
     });
 }

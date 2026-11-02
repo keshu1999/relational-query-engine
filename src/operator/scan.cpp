@@ -51,7 +51,7 @@ bool ScanIterator::next(Row& output) {
     if (position_ == rows_->size())
         return false;
 
-    output = (*rows_)[position_];
+    output = (*rows_)[position_].clone(context_.memory());
     position_++;
     context_.stats().rows_scanned++;
 

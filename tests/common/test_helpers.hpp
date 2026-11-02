@@ -57,7 +57,7 @@ void check_value(const Value& value, DataType type, const T& expected)
 inline void check_row(const Row& actual, const Row& expected)
 {
     require(actual.column_count() == expected.column_count(), "row width differs from expected");
-    for (std::size_t i = 0; i < actual.column_count(); ++i) {
+    for (std::size_t i = 0; i < actual.column_count(); i++) {
         require(actual.value(i).type() == expected.value(i).type(), "row value type differs from expected");
         require(actual.value(i).storage() == expected.value(i).storage(), "row value differs from expected");
     }
@@ -66,7 +66,7 @@ inline void check_row(const Row& actual, const Row& expected)
 inline void check_rows(const std::vector<Row>& actual, const std::vector<Row>& expected)
 {
     require(actual.size() == expected.size(), "row count differs from expected");
-    for (std::size_t i = 0; i < actual.size(); ++i) {
+    for (std::size_t i = 0; i < actual.size(); i++) {
         check_row(actual[i], expected[i]);
     }
 }
@@ -84,10 +84,10 @@ inline int run_tests(std::initializer_list<TestCase> tests)
             test.run();
             std::cout << "PASS: " << test.name << '\n';
         } catch (const std::exception& error) {
-            ++failures;
+            failures++;
             std::cerr << "FAIL: " << test.name << ": " << error.what() << '\n';
         } catch (...) {
-            ++failures;
+            failures++;
             std::cerr << "FAIL: " << test.name << ": unknown exception\n";
         }
     }

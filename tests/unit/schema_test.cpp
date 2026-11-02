@@ -180,7 +180,7 @@ void test_validate_wrong_value_types() {
         rqe::Value{true},
         rqe::Value{"Alice"},
     };
-    for (std::size_t i = 0; i < matching.size(); ++i) {
+    for (std::size_t i = 0; i < matching.size(); i++) {
         for (const auto& replacement : matching) {
             if (replacement.type() == matching[i].type()) {
                 continue;
@@ -253,7 +253,7 @@ void test_validate_null_in_nonnullable_columns() {
         rqe::Value{true},
         rqe::Value{"Alice"},
     };
-    for (std::size_t i = 0; i < matching.size(); ++i) {
+    for (std::size_t i = 0; i < matching.size(); i++) {
         auto values = matching;
         values[i] = rqe::Value::null(schema.column(i).type);
         const rqe::Row row{std::move(values)};

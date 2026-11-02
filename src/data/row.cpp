@@ -1,12 +1,34 @@
 #include "rqe/data/row.hpp"
 
 #include <cstddef>
+#include <iterator>
 #include <utility>
 #include <vector>
 
 namespace rqe {
 
-Row::Row(std::vector<Value> values) : values_(std::move(values)) {
+Row::Row(std::vector<Value> values)
+    : values_(
+        std::make_move_iterator(values.begin()),
+        std::make_move_iterator(values.end())
+    ) {
+}
+
+Row Row::from_storage(RowStorage values) {
+    Row result;
+    result.values_ = std::move(values);
+    return result;
+}
+
+Row Row::clone(MemoryBudget& budget) const {
+    RowStorage values{BudgetAllocator<Value>{budget}};
+    values.reserve(values_.size());
+
+    for (const auto& value : values_) {
+        values.push_back(value.clone(budget));
+    }
+
+    return Row::from_storage(std::move(values));
 }
 
 std::size_t Row::column_count() const noexcept {

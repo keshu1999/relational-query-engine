@@ -48,8 +48,8 @@ struct SingleKeyFixture {
 void check_ascending_sequence(DataType type, const std::vector<Value>& values) {
     for (auto direction : {SortDirection::Ascending, SortDirection::Descending}) {
         SingleKeyFixture fixture{type, direction};
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            for (std::size_t j = 0; j < values.size(); ++j) {
+        for (std::size_t i = 0; i < values.size(); i++) {
+            for (std::size_t j = 0; j < values.size(); j++) {
                 int expected = i < j ? -1 : (i > j ? 1 : 0);
                 if (direction == SortDirection::Descending) {
                     expected = -expected;

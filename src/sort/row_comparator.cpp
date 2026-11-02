@@ -95,7 +95,7 @@ int RowComparator::compare(const Row& left, const Row& right) const {
         throw std::invalid_argument("Compared row width does not match schema");
     }
 
-    ++stats_.row_comparisons;
+    stats_.row_comparisons++;
 
     // Iterate through the sort key columns in a priority order
     for (const auto& key_column : key_) {
@@ -120,7 +120,7 @@ int RowComparator::compare(const Row& left, const Row& right) const {
             );
         }
 
-        ++stats_.key_column_comparisons;
+        stats_.key_column_comparisons++;
 
         if (lhs_null || rhs_null) {
             if (lhs_null && rhs_null) {

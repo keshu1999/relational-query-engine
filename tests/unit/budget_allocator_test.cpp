@@ -53,11 +53,11 @@ void test_exact_limit_and_metadata() {
     auto* storage = allocator.allocate(4);
     require(exact.used_bytes() == charge && exact.remaining_bytes() == 0,
             "exact-fit allocation was not charged correctly");
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 4; i++) {
         std::construct_at(storage + i, i + 10);
     }
     require(storage[0] == 10 && storage[3] == 13, "allocated storage is not writable");
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 4; i++) {
         std::destroy_at(storage + i);
     }
     allocator.deallocate(storage, 4);
@@ -320,7 +320,7 @@ struct ThrowingElement {
     int value;
 
     ThrowingElement(CopyProbe& state, int number) : probe(&state), value(number) {
-        ++probe->live;
+        probe->live++;
     }
 
     ThrowingElement(const ThrowingElement& other) : probe(other.probe), value(other.value) {
@@ -330,7 +330,7 @@ struct ThrowingElement {
         if (probe->copies_before_failure > 0) {
             --probe->copies_before_failure;
         }
-        ++probe->live;
+        probe->live++;
     }
 
     ~ThrowingElement() {

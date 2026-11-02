@@ -121,7 +121,7 @@ void test_mutable_and_const_statistics() {
     require(view.key_column_comparisons == 7, "key_column_comparisons update was lost");
     require(view.bytes_read == 128, "bytes_read update was lost");
     require(view.bytes_written == 256, "bytes_written update was lost");
-    ++context.stats().rows_scanned;
+    context.stats().rows_scanned++;
     require(view.rows_scanned == 4, "statistics access must not reset accumulated counters");
 }
 

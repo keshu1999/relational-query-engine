@@ -66,11 +66,11 @@ void verify_rows(const std::vector<rqe::Row>& actual,
     if (actual.size() != expected.size()) {
         throw std::runtime_error("Demo returned an incorrect row count");
     }
-    for (std::size_t i = 0; i < actual.size(); ++i) {
+    for (std::size_t i = 0; i < actual.size(); i++) {
         if (actual[i].column_count() != expected[i].column_count()) {
             throw std::runtime_error("Demo returned an incorrect row width");
         }
-        for (std::size_t j = 0; j < actual[i].column_count(); ++j) {
+        for (std::size_t j = 0; j < actual[i].column_count(); j++) {
             if (actual[i].value(j).type() != expected[i].value(j).type() ||
                 actual[i].value(j).storage() != expected[i].value(j).storage()) {
                 throw std::runtime_error("Demo output differs from the expected rows");

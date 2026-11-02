@@ -24,27 +24,27 @@ void merge_ranges(
     while (left < middle && right < end) {
         if (comparator.compare(rows[left], rows[right]) <= 0) {
             scratch[output] = std::move(rows[left]);
-            ++left;
+            left++;
         } else {
             scratch[output] = std::move(rows[right]);
-            ++right;
+            right++;
         }
-        ++output;
+        output++;
     }
 
     while (left < middle) {
         scratch[output] = std::move(rows[left]);
-        ++left;
-        ++output;
+        left++;
+        output++;
     }
 
     while (right < end) {
         scratch[output] = std::move(rows[right]);
-        ++right;
-        ++output;
+        right++;
+        output++;
     }
 
-    for (std::size_t index = begin; index < end; ++index) {
+    for (std::size_t index = begin; index < end; index++) {
         rows[index] = std::move(scratch[index]);
     }
 }

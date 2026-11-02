@@ -9,9 +9,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
-#include <string>
 #include <utility>
-#include <vector>
 
 // Generates synthetic input data for testing and benchmarking
 // Pseudorandom values which are repeated from same seed.
@@ -79,7 +77,7 @@ Value GeneratedScanIterator::generate_value(const Column& column) {
             std::uniform_int_distribution<int> letter_distribution{0, 25};
 
             const int length = length_distribution(random_);
-            std::string text;
+            ValueString text{BudgetAllocator<char>{context_.memory()}};
             text.reserve(static_cast<std::size_t>(length));
 
             for (int i = 0; i < length; i++) {
@@ -110,14 +108,21 @@ bool GeneratedScanIterator::next(Row& output) {
         return false;
     }
 
-    std::vector<Value> values;
+    RowStorage values{BudgetAllocator<Value>{context_.memory()}};
     values.reserve(schema_.column_count());
 
-    for (std::size_t i = 0; i < schema_.column_count(); i++) {
-        values.push_back(generate_value(schema_.column(i)));
-    }
+    const auto saved_random = random_;
 
-    output = Row{std::move(values)};
+    try {
+        for (std::size_t i = 0; i < schema_.column_count(); i++) {
+            values.push_back(generate_value(schema_.column(i)));
+        }
+
+        output = Row::from_storage(std::move(values));
+    } catch (...) {
+        random_ = saved_random;
+        throw;
+    }
     position_++;
     context_.stats().rows_scanned++;
 

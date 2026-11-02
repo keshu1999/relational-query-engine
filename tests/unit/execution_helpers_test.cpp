@@ -40,17 +40,17 @@ struct Probe {
 class ProbeIterator final : public rqe::Iterator {
 public:
     explicit ProbeIterator(Probe& probe) : probe_(probe) {}
-    ~ProbeIterator() override { ++probe_.destructions; }
+    ~ProbeIterator() override { probe_.destructions++; }
 
     void open() override {
-        ++probe_.opens;
+        probe_.opens++;
         if (probe_.fail_open) {
             throw OpenError{};
         }
     }
 
     bool next(rqe::Row& output) override {
-        ++probe_.nexts;
+        probe_.nexts++;
         if (probe_.nexts == 1) {
             output = rqe::Row{std::vector<rqe::Value>{
                 rqe::Value{7}
@@ -64,7 +64,7 @@ public:
     }
 
     void close() override {
-        ++probe_.closes;
+        probe_.closes++;
         if (probe_.fail_close) {
             throw CloseError{};
         }

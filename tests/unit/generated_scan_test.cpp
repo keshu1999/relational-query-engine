@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -33,7 +34,7 @@ rqe::Schema generated_schema(bool nullable = false) {
 
 struct Fixture {
     rqe::ExecutionContext context{rqe::ExecutionOptions{
-        1024,
+        1048576,
         ".",
         42,
         false
@@ -56,7 +57,7 @@ void test_zero_rows() {
     const auto sentinel = fixture.output;
     iterator->open();
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3; i++) {
         require(!iterator->next(fixture.output), "zero-row plan emitted output");
         check_row(fixture.output, sentinel);
     }
@@ -75,7 +76,7 @@ void test_single_row_and_schema() {
     const auto expected_schema = generated_schema();
 
     require(base.schema().column_count() == 4, "generated plan lost schema columns");
-    for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < 4; i++) {
         const auto& actual = base.schema().column(i);
         const auto& expected = expected_schema.column(i);
         require(actual.name == expected.name && actual.type == expected.type &&
@@ -127,7 +128,7 @@ void test_typed_null_generation() {
     std::array<bool, 4> saw_value{};
     for (const auto& row : rows) {
         plan.schema().validate(row);
-        for (std::size_t i = 0; i < 4; ++i) {
+        for (std::size_t i = 0; i < 4; i++) {
             const auto& value = row.value(i);
             if (value.is_null()) {
                 require(std::holds_alternative<std::monostate>(value.storage()), "NULL lost its storage tag");
@@ -137,7 +138,7 @@ void test_typed_null_generation() {
             }
         }
     }
-    for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < 4; i++) {
         require(saw_null[i] && saw_value[i], "sample must exercise NULL and non-NULL for each type");
     }
 }
@@ -178,7 +179,7 @@ void test_same_seed_reproduces_rows() {
     Fixture fixture;
     rqe::ExecutionContext other{
         rqe::ExecutionOptions{
-            1024,
+            1048576,
             ".",
             42,
             false
@@ -195,7 +196,7 @@ void test_seed_affects_generated_data() {
     Fixture fixture;
     rqe::ExecutionContext other{
         rqe::ExecutionOptions{
-            1024,
+            1048576,
             ".",
             99,
             false
@@ -205,8 +206,8 @@ void test_seed_affects_generated_data() {
     const auto second = execute(fixture.plan, other);
     require(first.size() == second.size(), "seed changed requested row count");
     bool differs = false;
-    for (std::size_t i = 0; i < first.size(); ++i) {
-        for (std::size_t j = 0; j < first[i].column_count(); ++j) {
+    for (std::size_t i = 0; i < first.size(); i++) {
+        for (std::size_t j = 0; j < first[i].column_count(); j++) {
             differs = differs || first[i].value(j).storage() != second[i].value(j).storage();
         }
     }
@@ -259,11 +260,11 @@ void test_double_open_preserves_generator_state() {
 void test_exhaustion_preserves_output() {
     Fixture fixture;
     fixture.iterator->open();
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 32; i++) {
         require(fixture.iterator->next(fixture.output), "scan ended too early");
     }
     const auto saved = fixture.output;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3; i++) {
         require(!fixture.iterator->next(fixture.output), "scan emitted excess rows");
         check_row(fixture.output, saved);
     }
@@ -293,7 +294,7 @@ void test_reopen_after_partial_scan() {
     Fixture fixture;
     const auto expected = execute(fixture.plan, fixture.context);
     fixture.iterator->open();
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3; i++) {
         require(fixture.iterator->next(fixture.output), "partial scan ended early");
     }
     fixture.iterator->close();
@@ -375,7 +376,7 @@ void test_large_requested_count_is_streamed() {
     };
     auto iterator = plan.make_iterator(fixture.context);
     iterator->open();
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3; i++) {
         require(iterator->next(fixture.output), "large scan ended before its requested prefix");
         plan.schema().validate(fixture.output);
     }
@@ -401,6 +402,39 @@ void test_unrelated_statistics_unchanged() {
             "generation changed unrelated statistics");
 }
 
+void test_budget_failure_retry_preserves_sequence() {
+    const rqe::test::GeneratedScanPlan plan{generated_schema(), 2};
+    rqe::ExecutionContext context{rqe::ExecutionOptions{65536, ".", 42, false}};
+    rqe::ExecutionContext reference{rqe::ExecutionOptions{65536, ".", 42, false}};
+    auto iterator = plan.make_iterator(context);
+    auto expected = plan.make_iterator(reference);
+    rqe::Row output{{rqe::Value{7}}};
+    const rqe::Row sentinel = output;
+    rqe::Row expected_row;
+    iterator->open();
+    expected->open();
+    auto blocker = context.memory().reserve(context.memory().remaining_bytes());
+    require_throws<std::bad_alloc>([&] { (void)iterator->next(output); },
+                                  "generated scan ignored the memory limit");
+    check_row(output, sentinel);
+    require(context.stats().rows_scanned == 0, "failed generation changed the row count");
+    blocker.reset();
+    require(context.memory().used_bytes() == 0, "failed generation leaked storage");
+    require(iterator->next(output) && expected->next(expected_row), "retry lost the first row");
+    check_row(output, expected_row);
+    require(context.memory().used_bytes() > 0, "generated row was not charged");
+    const auto& text = std::get<rqe::ValueString>(output.value(3).storage());
+    require(text.get_allocator() == rqe::BudgetAllocator<char>{context.memory()},
+            "generated string uses the wrong allocator");
+    require(iterator->next(output) && expected->next(expected_row), "retry lost the second row");
+    check_row(output, expected_row);
+    iterator->close();
+    expected->close();
+    require(context.memory().used_bytes() > 0, "closing scan released retained output");
+    output = rqe::Row{};
+    require(context.memory().used_bytes() == 0, "generated output leaked its charge");
+}
+
 }
 
 int main() {
@@ -424,5 +458,6 @@ int main() {
         {"schema ownership and iterator lifetime", test_schema_ownership_and_iterator_lifetime},
         {"large requested count is streamed", test_large_requested_count_is_streamed},
         {"unrelated statistics unchanged", test_unrelated_statistics_unchanged},
+        {"budget failure retry preserves sequence", test_budget_failure_retry_preserves_sequence},
     });
 }

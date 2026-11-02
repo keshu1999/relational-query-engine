@@ -55,10 +55,10 @@ void check_ids(const std::vector<Row>& rows, std::initializer_list<std::int64_t>
 void check_output(const std::vector<Row>& actual, const std::vector<Row>& expected) {
     require(actual.size() == expected.size(), "sort changed row count");
 
-    for (std::size_t i = 0; i < actual.size(); ++i) {
+    for (std::size_t i = 0; i < actual.size(); i++) {
         require(actual[i].column_count() == expected[i].column_count(), "sort changed row width");
 
-        for (std::size_t j = 0; j < actual[i].column_count(); ++j) {
+        for (std::size_t j = 0; j < actual[i].column_count(); j++) {
             const auto& lhs = actual[i].value(j);
             const auto& rhs = expected[i].value(j);
             require(lhs.type() == rhs.type(), "sort changed declared value type");
@@ -322,7 +322,7 @@ void test_seeded_sizes_and_comparison_bound() {
     };
     for (std::size_t count : counts) {
         std::vector<Row> input;
-        for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t i = 0; i < count; i++) {
             const auto key = static_cast<std::int64_t>(generator() % 41) - 20;
             input.push_back(Row{{
                 Value{key},
@@ -340,7 +340,7 @@ void test_seeded_sizes_and_comparison_bound() {
             std::size_t levels = 0;
 
             for (std::size_t width = 1; width < count; width *= 2)
-                ++levels;
+                levels++;
             require(stats.row_comparisons <= count * levels,
                     "comparison count exceeds n * ceil(log2(n))");
             require(stats.row_comparisons == stats.key_column_comparisons,
