@@ -4,9 +4,11 @@
 #include "rqe/execution/execution_context.hpp"
 #include "common/test_helpers.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -119,30 +121,106 @@ void test_plan_validation_and_lifetime() {
 }
 
 void test_failure_after_input_releases_buffers() {
-    const std::vector<Row> input{Row{{Value{3}, Value{0}}}, Row{{Value{2}, Value{1}}},
-                                 Row{{Value{1}, Value{2}}}, Row{{Value{0}, Value{3}}}};
-    SortPlan plan{scan(input), SortKey{KeyColumn{0}}};
-    ExecutionContext reference{ExecutionOptions{65536, ".", 42, false}};
-    auto reference_iterator = plan.make_iterator(reference);
-    reference_iterator->open();
-    const auto required_peak = reference.memory().peak_bytes();
-    reference_iterator->close();
-    require(required_peak > 1 && reference.memory().used_bytes() == 0, "invalid calibration");
-
-    ExecutionContext context{ExecutionOptions{required_peak, ".", 42, false}};
+    const std::vector<Row> input{
+        Row{{Value{3}, Value{std::string(100, 'x')}}}, 
+        Row{{Value{2}, Value{std::string(100, 'y')}}}
+    };
+    Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
+    SortPlan plan{std::make_unique<ScanPlan>(schema, input), SortKey{KeyColumn{0}}};
+    
+    ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
     auto iterator = plan.make_iterator(context);
-    auto occupied = context.memory().reserve(1);
+    
+    // Reserve most of the budget so that the first row can be cloned by the child, but the sort iterator's headroom check fails.
+    // This guarantees rows_scanned > 0.
+    auto occupied = context.memory().reserve(7000);
+    
     require_throws<std::bad_alloc>([&] { iterator->open(); }, "sort exceeded its budget");
     require(context.stats().rows_scanned > 0, "failure did not occur after consuming input");
-    require(context.memory().used_bytes() == 1, "failure leaked buffered rows or scratch");
+    require(context.memory().used_bytes() == occupied.bytes(), "failure leaked buffered rows or scratch");
+    
     occupied.reset();
     iterator->open();
     Row output;
     require(iterator->next(output), "retry after partial input failed");
-    require(std::get<std::int64_t>(output.value(0).storage()) == 0, "retry output is incorrect");
+    require(std::get<std::int64_t>(output.value(0).storage()) == 2, "retry output is incorrect");
     iterator->close();
     output = Row{};
     require(context.memory().used_bytes() == 0, "retry leaked buffered memory");
+}
+
+void test_external_sort_spills_merges_and_reopens() {
+    Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
+    constexpr std::int64_t count = 150;
+    std::vector<Row> input;
+    std::vector<std::pair<std::int64_t, std::string>> expected;
+    for (std::int64_t i = 0; i < count; i++) {
+        const std::int64_t key = (i * 37) % 11;
+        std::string payload(200, static_cast<char>('a' + i % 26));
+        payload += std::to_string(i);
+        expected.emplace_back(key, payload);
+        input.push_back(Row{{Value{key}, Value{payload}}});
+    }
+    std::stable_sort(expected.begin(), expected.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    // The budget holds roughly a third of the input, forcing several spilled runs, an intermediate merge past the final fan-in, and a streamed merge.
+    SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(input)), SortKey{KeyColumn{0}}};
+    ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    require(context.stats().bytes_written > 0, "external sort did not spill runs");
+
+    Row output;
+    for (const auto& [key, payload] : expected) {
+        require(iterator->next(output), "external sort ended early");
+        require(std::get<std::int64_t>(output.value(0).storage()) == key,
+                "external sort order is incorrect");
+        const auto* stored = std::get_if<ValueString>(&output.value(1).storage());
+        require(stored != nullptr &&
+                std::string_view{stored->data(), stored->size()} == payload,
+                "external sort lost stability or corrupted a payload");
+    }
+    require(!iterator->next(output) && !iterator->next(output), "external sort emitted extra rows");
+    require(context.memory().peak_bytes() <= 8192, "external sort exceeded its budget");
+    iterator->close();
+    output = Row{};
+    require(context.memory().used_bytes() == 0, "external sort leaked memory");
+
+    iterator->open();
+    require(iterator->next(output), "reopened external sort did not emit rows");
+    require(std::get<std::int64_t>(output.value(0).storage()) == expected.front().first,
+            "reopened external sort did not restart");
+    iterator->close();
+    output = Row{};
+    require(context.memory().used_bytes() == 0, "reopened external sort leaked memory");
+}
+
+void test_external_sort_duplicate_and_constant_keys() {
+    Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
+    std::vector<Row> input;
+    for (std::int64_t i = 0; i < 40; i++) {
+        input.push_back(Row{{Value{std::int64_t{7}},
+                             Value{std::string(220, 'k') + std::to_string(i)}}});
+    }
+    SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(input)), SortKey{KeyColumn{0}}};
+    ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    require(context.stats().bytes_written > 0, "constant-key input did not spill");
+    Row output;
+    for (std::int64_t i = 0; i < 40; i++) {
+        require(iterator->next(output), "constant-key sort ended early");
+        const auto* stored = std::get_if<ValueString>(&output.value(1).storage());
+        const std::string payload = std::string(220, 'k') + std::to_string(i);
+        require(stored != nullptr &&
+                std::string_view{stored->data(), stored->size()} == payload,
+                "constant keys lost their input order across runs");
+    }
+    require(!iterator->next(output), "constant-key sort emitted extra rows");
+    iterator->close();
+    output = Row{};
+    require(context.memory().used_bytes() == 0, "constant-key sort leaked memory");
 }
 
 struct Probe { int closes = 0; bool fail_close = false; bool fail_open = false; };
@@ -194,6 +272,8 @@ int main() {
         {"empty and retained output", test_empty_and_retained_output},
         {"budget failure cleanup and retry", test_budget_failure_cleanup_and_retry},
         {"failure after input releases buffers", test_failure_after_input_releases_buffers},
+        {"external sort spills, merges and reopens", test_external_sort_spills_merges_and_reopens},
+        {"external sort duplicate and constant keys", test_external_sort_duplicate_and_constant_keys},
         {"plan validation and lifetime", test_plan_validation_and_lifetime},
         {"child failure cleanup", test_child_failure_cleanup},
     });

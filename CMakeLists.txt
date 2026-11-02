@@ -36,6 +36,7 @@ add_library(rqe
     src/operator/witness.cpp
     src/sort/row_comparator.cpp
     src/sort/merge_sort.cpp
+    src/sort/loser_tree.cpp
     src/storage/row_codec.cpp
     src/storage/temp_run_file.cpp
     src/storage/run_file.cpp
