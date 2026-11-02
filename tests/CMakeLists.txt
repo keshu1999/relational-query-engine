@@ -105,6 +105,18 @@ add_executable(rqe_temp_run_file_test unit/temp_run_file_test.cpp)
 target_link_libraries(rqe_temp_run_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME temp_run_file COMMAND rqe_temp_run_file_test)
 
+add_executable(rqe_run_file_test unit/run_file_test.cpp)
+target_link_libraries(rqe_run_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME run_file COMMAND rqe_run_file_test)
+
+add_executable(rqe_file_scan_test unit/file_scan_test.cpp)
+target_link_libraries(rqe_file_scan_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME file_scan COMMAND rqe_file_scan_test)
+
+add_executable(rqe_result_writer_test unit/result_writer_test.cpp)
+target_link_libraries(rqe_result_writer_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME result_writer COMMAND rqe_result_writer_test)
+
 add_executable(rqe_generated_scan_test unit/generated_scan_test.cpp)
 
 target_link_libraries(rqe_generated_scan_test
@@ -185,10 +197,11 @@ add_test(NAME execution_context_explicit_options
 set_tests_properties(
     value column schema row row_comparator merge_sort scan sort_operator witness_operator generated_scan
     execution_helpers execution_context execution_context_explicit_options
-    project_execution_options memory_budget budget_allocator row_codec temp_run_file
+    project_execution_options memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
     PROPERTIES LABELS "unit"
 )
 set_tests_properties(row_comparator merge_sort sort_operator PROPERTIES LABELS "unit;sort")
+set_tests_properties(row_codec temp_run_file run_file file_scan result_writer PROPERTIES LABELS "unit;storage")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)
     add_test(NAME driver_${driver_case}
@@ -220,3 +233,11 @@ add_test(NAME driver_comparison_counter_checks
     COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_counter_test.cmake"
 )
 set_tests_properties(driver_comparison_counter_checks PROPERTIES LABELS "driver")
+
+add_test(NAME driver_file_pipeline
+    COMMAND ${CMAKE_COMMAND}
+        "-DDRIVER=$<TARGET_FILE:rqe_driver>"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/driver-files"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_file_test.cmake"
+)
+set_tests_properties(driver_file_pipeline PROPERTIES LABELS "driver;storage")

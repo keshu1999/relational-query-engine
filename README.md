@@ -7,11 +7,13 @@ optimization planned for later development.
 ## Capabilities
 
 - Typed rows and schemas supporting integers, doubles, booleans, strings, and NULLs.
-- In-memory scans.
+- In-memory and file-backed scans.
 - Budget-aware binary row encoding and decoding.
+- Buffered temporary-run I/O with record integrity checks.
 - Compound sort keys with per-column ascending/descending order and NULL placement.
 - Stable in-memory merge sort, available as an iterator operator.
 - Input/output witnesses for sort ordering and probabilistic row preservation.
+- Persistent binary results with checked completion and no-overwrite publication.
 
 The engine is under development. The sort iterator currently requires its input
 to fit in memory. External sorting, joins, aggregation, and SQL parsing are not
@@ -59,6 +61,24 @@ input/output fingerprints; fingerprints are probabilistic. Both sort examples
 preserve input order among equal keys.
 Queries are currently assembled in C++; the executable does not accept SQL.
 
+Run the file pipeline with new output paths:
+
+```sh
+./build/Test.exe file-demo example.run
+./build/Test.exe file-sort example.run sorted.run
+```
+
+`file-demo` creates a small input fixture, sorts it with input/output witnesses,
+and saves the result. `file-sort` reads and writes the engine's binary run format
+using the example schema `(key INT64, label STRING)` and sorts by key. These
+commands require the sorting working set to fit in memory. Output parent
+directories must exist; output files must be new. Publication requires filesystem
+hard-link support.
+
+`make demo-file-sort` writes `build/file-sort-demo.run` with the default build
+directory; subsequent runs require a new output path through the CLI.
+
+Use `make test-storage` for codec, run-file, scan, and result-writing tests.
 Use `make help` for additional build and test commands.
 
 ## Configuration
@@ -68,9 +88,9 @@ Use `make help` for additional build and test commands.
 options helper, which defaults to and caps project budgets at `MEMORY_SIZE`
 (100 MB). Smaller budgets can be supplied through the C++ options API.
 
-`MemHierarchy.h` also records cache and SSD/HDD parameters for planned storage
-support. Device page sizes are unset (`0`) until buffered I/O is implemented;
-these settings do not enable storage tiers yet.
+`MemHierarchy.h` also records cache and SSD/HDD parameters. Modeled I/O buffers
+are 256 KiB for SSD and 4 MiB for HDD; the file examples use the SSD buffer size.
+These settings do not enable automatic storage tiers or enforce device capacity.
 
 ## Project layout
 

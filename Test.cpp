@@ -6,6 +6,11 @@
 #include "rqe/execution/execution_context.hpp"
 #include "rqe/execution/plan.hpp"
 #include "rqe/operator/scan.hpp"
+#include "rqe/operator/file_scan.hpp"
+#include "rqe/storage/result_writer.hpp"
+#include "rqe/storage/run_file.hpp"
+#include "rqe/storage/temp_run_file.hpp"
+#include "MemHierarchy.h"
 #include "rqe/operator/sort.hpp"
 #include "rqe/operator/witness.hpp"
 #include "rqe/project/execution_options.hpp"
@@ -13,10 +18,12 @@
 #include "rqe/sort/row_comparator.hpp"
 #include "rqe/sort/sort_key.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -29,6 +36,9 @@ namespace {
 
 void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
+           << "       Test.exe file-demo OUTPUT\n"
+           << "       Test.exe file-sort INPUT OUTPUT\n"
+           << "File commands use (key INT64, label STRING); OUTPUT must not exist.\n"
            << "Default: sort. Demos use four fixed rows and verify their output.\n"
            << "sort calls the standalone helper; witness uses the Sort iterator.\n"
            << "These are small in-memory demos, not budget or external-sort tests.\n";
@@ -43,7 +53,7 @@ std::vector<rqe::Row> demo_rows() {
     };
 }
 
-// Bounded demo collector only. Large inputs will use a streaming result sink.
+// Collector for small demo fixtures.
 std::vector<rqe::Row> collect_rows(
     const rqe::Plan& plan, rqe::ExecutionContext& context
 ) {
@@ -65,28 +75,90 @@ std::vector<rqe::Row> collect_rows(
     return rows;
 }
 
+rqe::Schema demo_schema() {
+    return rqe::Schema{{{"key", rqe::DataType::Int64}, {"label", rqe::DataType::String}}};
+}
+
+void verify_row(const rqe::Row& actual, const rqe::Row& expected) {
+    if (actual.column_count() != expected.column_count()) {
+        throw std::runtime_error("Demo returned an incorrect row width");
+    }
+    for (std::size_t i = 0; i < actual.column_count(); i++) {
+        if (actual.value(i).type() != expected.value(i).type() ||
+            actual.value(i).storage() != expected.value(i).storage()) {
+            throw std::runtime_error("Demo output differs from the expected rows");
+        }
+    }
+}
+
 void verify_rows(const std::vector<rqe::Row>& actual,
                  const std::vector<rqe::Row>& expected) {
     if (actual.size() != expected.size()) {
         throw std::runtime_error("Demo returned an incorrect row count");
     }
     for (std::size_t i = 0; i < actual.size(); i++) {
-        if (actual[i].column_count() != expected[i].column_count()) {
-            throw std::runtime_error("Demo returned an incorrect row width");
-        }
-        for (std::size_t j = 0; j < actual[i].column_count(); j++) {
-            if (actual[i].value(j).type() != expected[i].value(j).type() ||
-                actual[i].value(j).storage() != expected[i].value(j).storage()) {
-                throw std::runtime_error("Demo output differs from the expected rows");
-            }
-        }
+        verify_row(actual[i], expected[i]);
     }
 }
 
+rqe::RunFileInfo file_sort(const std::filesystem::path& input, const std::filesystem::path& output,
+                           rqe::ExecutionContext& context) {
+    auto state = std::make_shared<rqe::WitnessState>();
+    const rqe::SortKey key{rqe::KeyColumn{0}};
+    auto scan = std::make_unique<rqe::FileScanPlan>(demo_schema(), input, SSD_PAGE_SIZE);
+    auto input_witness = std::make_unique<rqe::WitnessPlan>(
+        std::move(scan), state, rqe::WitnessRole::Input);
+    auto sort = std::make_unique<rqe::SortPlan>(std::move(input_witness), key);
+    const rqe::WitnessPlan output_witness{
+        std::move(sort), state, rqe::WitnessRole::Output, key, true};
+    return rqe::write_result(output_witness, output, context, SSD_PAGE_SIZE);
+}
+
+void print_file_summary(std::string_view mode, const std::filesystem::path& output,
+                        const rqe::RunFileInfo& info, const rqe::ExecutionStats& stats) {
+    std::cout << "mode=" << mode << '\n'
+              << "output=" << output.string() << '\n'
+              << "rows_scanned=" << stats.rows_scanned << '\n'
+              << "rows_output=" << info.row_count << '\n'
+              << "row_comparisons=" << stats.row_comparisons << '\n'
+              << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+              << "bytes_read=" << stats.bytes_read << '\n'
+              << "bytes_written=" << stats.bytes_written << '\n'
+              << "PASS: " << mode << '\n';
+}
+
+void run_file_demo(const std::filesystem::path& output) {
+    const auto rows = demo_rows();
+    const auto schema = demo_schema();
+    rqe::ExecutionContext setup{rqe::project::make_execution_options()};
+    auto input = rqe::TempRunFile::create(setup.options().temporary_directory);
+    {
+        rqe::RunWriter writer{input, schema, setup, SSD_PAGE_SIZE};
+        for (const auto& row : rows) {
+            writer.append(row);
+        }
+        (void)writer.finish();
+    }
+    rqe::ExecutionContext context{rqe::project::make_execution_options()};
+    const auto info = file_sort(input.path(), output, context);
+    // Keep verification I/O separate from query counters.
+    rqe::ExecutionContext verification{rqe::project::make_execution_options()};
+    rqe::RunReader reader{output, schema, verification, SSD_PAGE_SIZE};
+    rqe::Row row;
+    for (std::size_t index : std::array<std::size_t, 4>{1, 2, 3, 0}) {
+        if (!reader.next(row)) {
+            throw std::runtime_error("File demo result ended early");
+        }
+        verify_row(row, rows[index]);
+    }
+    if (reader.next(row) || info.row_count != rows.size() || context.stats().rows_scanned != rows.size()) {
+        throw std::runtime_error("File demo returned an incorrect row count");
+    }
+    print_file_summary("file-demo", output, info, context.stats());
+}
+
 void run_demo(std::string_view mode) {
-    const rqe::Schema schema{std::vector<rqe::Column>{
-        {"key", rqe::DataType::Int64}, {"label", rqe::DataType::String},
-    }};
+    const auto schema = demo_schema();
     const auto input = demo_rows();
     rqe::ExecutionContext context{rqe::project::make_execution_options()};
     std::unique_ptr<rqe::Plan> plan;
@@ -135,23 +207,34 @@ void run_demo(std::string_view mode) {
 }
 
 int main(int argc, char* argv[]) {
-    if (argc > 2) {
-        std::cerr << "Expected at most one command\n";
+    const std::string_view mode = argc >= 2 ? argv[1] : "sort";
+    const bool valid_arguments = mode == "file-demo" ? argc == 3 :
+                                 mode == "file-sort" ? argc == 4 : argc <= 2;
+    if (!valid_arguments) {
+        std::cerr << "Incorrect number of arguments\n";
         print_usage(std::cerr);
         return 2;
     }
-    const std::string_view mode = argc == 2 ? argv[1] : "sort";
     if (mode == "--help") {
         print_usage(std::cout);
         return 0;
     }
-    if (mode != "scan" && mode != "sort" && mode != "witness") {
+    if (mode != "scan" && mode != "sort" && mode != "witness" &&
+        mode != "file-demo" && mode != "file-sort") {
         std::cerr << "Unknown command: " << mode << '\n';
         print_usage(std::cerr);
         return 2;
     }
     try {
-        run_demo(mode);
+        if (mode == "file-demo") {
+            run_file_demo(argv[2]);
+        } else if (mode == "file-sort") {
+            rqe::ExecutionContext context{rqe::project::make_execution_options()};
+            const auto info = file_sort(argv[2], argv[3], context);
+            print_file_summary(mode, argv[3], info, context.stats());
+        } else {
+            run_demo(mode);
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERROR: " << error.what() << '\n';
