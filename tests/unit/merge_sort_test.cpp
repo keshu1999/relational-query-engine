@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -416,6 +417,84 @@ void test_empty_key_still_validates_rows() {
     });
 }
 
+std::size_t budgeted_vector_charge(std::size_t count) {
+    MemoryBudget budget{65536};
+    std::size_t charge;
+    {
+        BudgetedRows rows{BudgetAllocator<Row>{budget}};
+        rows.reserve(count);
+        charge = budget.used_bytes();
+    }
+    require(budget.used_bytes() == 0, "calibration leaked its allocation");
+    return charge;
+}
+
+void test_budgeted_sort_exact_fit_and_stability() {
+    const auto charge = budgeted_vector_charge(4);
+    MemoryBudget budget{2 * charge};
+    {
+        BudgetedRows rows{BudgetAllocator<Row>{budget}};
+        rows.reserve(4);
+        for (auto& row : integer_rows({2, 1, 2, 1})) {
+            rows.push_back(std::move(row));
+        }
+        ExecutionStats stats{};
+        const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
+        stable_merge_sort(rows, comparator);
+        require(budget.used_bytes() == charge && budget.peak_bytes() == 2 * charge,
+                "scratch accounting or release is incorrect");
+        const std::int64_t expected[]{1, 3, 0, 2};
+        for (std::size_t i = 0; i < rows.size(); i++) {
+            require(std::get<std::int64_t>(rows[i].value(1).storage()) == expected[i],
+                    "budgeted sort lost rows or stable ordering");
+        }
+        require(stats.row_comparisons > 0, "budgeted sort did not count comparisons");
+    }
+    require(budget.used_bytes() == 0, "budgeted sort leaked storage");
+}
+
+void test_budgeted_sort_scratch_failure_preserves_input() {
+    const auto charge = budgeted_vector_charge(4);
+    MemoryBudget budget{2 * charge - 1};
+    {
+        BudgetedRows rows{BudgetAllocator<Row>{budget}};
+        rows.reserve(4);
+        const auto expected = integer_rows({2, 1, 2, 1});
+        for (const auto& row : expected) {
+            rows.push_back(row);
+        }
+        ExecutionStats stats{};
+        const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
+        require_throws<std::bad_alloc>([&] { stable_merge_sort(rows, comparator); },
+                                      "scratch allocation bypassed the budget");
+        require(budget.used_bytes() == charge && budget.peak_bytes() == charge,
+                "failed scratch allocation changed accounting");
+        require(stats.row_comparisons == 0, "failed allocation compared rows");
+        for (std::size_t i = 0; i < rows.size(); i++) {
+            rqe::test::check_row(rows[i], expected[i]);
+        }
+    }
+    require(budget.used_bytes() == 0, "failed sort leaked storage");
+}
+
+void test_budgeted_sort_validates_before_scratch_allocation() {
+    MemoryBudget budget{65536};
+    BudgetedRows rows{BudgetAllocator<Row>{budget}};
+    rows.push_back(Row{{Value{1}, Value{0}}});
+    rows.push_back(Row{{Value{2}, Value{"bad"}}});
+    const auto charge = budget.used_bytes();
+    const auto peak = budget.peak_bytes();
+    ExecutionStats stats{};
+    const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
+    require_throws<std::invalid_argument>([&] { stable_merge_sort(rows, comparator); },
+                                          "malformed budgeted row was accepted");
+    require(budget.used_bytes() == charge && budget.peak_bytes() == peak,
+            "invalid input caused a scratch allocation");
+    require(std::get<std::int64_t>(rows[0].value(0).storage()) == 1
+                && std::get<std::int64_t>(rows[1].value(0).storage()) == 2,
+            "validation changed input order");
+}
+
 }
 
 int main() {
@@ -440,5 +519,8 @@ int main() {
         {"invalid NULLs preserve rows", test_invalid_nulls_preserve_rows},
         {"invalid singleton rejected", test_invalid_singleton_rejected},
         {"empty key still validates rows", test_empty_key_still_validates_rows},
+        {"budgeted sort exact fit and stability", test_budgeted_sort_exact_fit_and_stability},
+        {"budgeted scratch failure preserves input", test_budgeted_sort_scratch_failure_preserves_input},
+        {"budgeted sort validates before scratch allocation", test_budgeted_sort_validates_before_scratch_allocation},
     });
 }

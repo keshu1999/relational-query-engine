@@ -9,9 +9,10 @@ namespace rqe {
 namespace {
 
 // Merges [begin, middle) and [middle, end).
+template <typename RowVector>
 void merge_ranges(
-    std::vector<Row>& rows,
-    std::vector<Row>& scratch,
+    RowVector& rows,
+    RowVector& scratch,
     std::size_t begin,
     std::size_t middle,
     std::size_t end,
@@ -49,9 +50,10 @@ void merge_ranges(
     }
 }
 
+template <typename RowVector>
 void sort_range(
-    std::vector<Row>& rows,
-    std::vector<Row>& scratch,
+    RowVector& rows,
+    RowVector& scratch,
     std::size_t begin,
     std::size_t end,
     const RowComparator& comparator
@@ -68,9 +70,8 @@ void sort_range(
     merge_ranges(rows, scratch, begin, middle, end, comparator);
 }
 
-}
-
-void stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator) {
+template <typename RowVector>
+void stable_merge_sort_impl(RowVector& rows, const RowComparator& comparator) {
     // Validate before any row moves
     // Late comparison failure could discard rows already moved into scratch.
     for (const auto& row : rows) {
@@ -81,9 +82,19 @@ void stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator) 
         return;
     }
 
-    std::vector<Row> scratch(rows.size());
+    RowVector scratch(rows.size(), rows.get_allocator());
 
     sort_range(rows, scratch, 0, rows.size(), comparator);
+}
+
+}
+
+void stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator) {
+    stable_merge_sort_impl(rows, comparator);
+}
+
+void stable_merge_sort(BudgetedRows& rows, const RowComparator& comparator) {
+    stable_merge_sort_impl(rows, comparator);
 }
 
 }

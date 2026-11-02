@@ -89,6 +89,10 @@ target_link_libraries(rqe_scan_test
 
 add_test(NAME scan COMMAND rqe_scan_test)
 
+add_executable(rqe_sort_test unit/sort_test.cpp)
+target_link_libraries(rqe_sort_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME sort_operator COMMAND rqe_sort_test)
+
 add_executable(rqe_generated_scan_test unit/generated_scan_test.cpp)
 
 target_link_libraries(rqe_generated_scan_test
@@ -167,12 +171,12 @@ add_test(NAME execution_context_explicit_options
 )
 
 set_tests_properties(
-    value column schema row row_comparator merge_sort scan generated_scan
+    value column schema row row_comparator merge_sort scan sort_operator generated_scan
     execution_helpers execution_context execution_context_explicit_options
     project_execution_options memory_budget budget_allocator
     PROPERTIES LABELS "unit"
 )
-set_tests_properties(row_comparator merge_sort PROPERTIES LABELS "unit;sort")
+set_tests_properties(row_comparator merge_sort sort_operator PROPERTIES LABELS "unit;sort")
 
 foreach(driver_case IN ITEMS default scan sort help unknown extra)
     add_test(NAME driver_${driver_case}

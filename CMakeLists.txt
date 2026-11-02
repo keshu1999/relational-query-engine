@@ -31,6 +31,7 @@ add_library(rqe
     src/execution/memory_budget.cpp
     src/project/execution_options.cpp
     src/operator/scan.cpp
+    src/operator/sort.cpp
     src/sort/row_comparator.cpp
     src/sort/merge_sort.cpp
 )

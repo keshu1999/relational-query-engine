@@ -9,13 +9,12 @@ optimization planned for later development.
 - Typed rows and schemas supporting integers, doubles, booleans, strings, and NULLs.
 - In-memory scans.
 - Compound sort keys with per-column ascending/descending order and NULL placement.
-- Stable in-memory merge sort.
+- Stable in-memory merge sort, available as an iterator operator.
 
-The engine is under development. Sorting is currently available as a standalone
-algorithm; integration into the iterator pipeline is in progress. External
-sorting, joins, aggregation, and SQL parsing are not yet available. Memory
-budgets are enforced for explicitly budgeted allocations and strings; row and
-sort-buffer integration is still in progress.
+The engine is under development. The sort iterator currently requires its input
+to fit in memory. External sorting, joins, aggregation, and SQL parsing are not
+yet available. Execution budgets cover participating row and sort-buffer
+allocations; complete query-wide memory accounting is still in progress.
 
 ## Build
 

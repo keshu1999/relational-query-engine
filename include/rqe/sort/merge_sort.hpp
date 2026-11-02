@@ -8,10 +8,13 @@
 
 namespace rqe {
 
+using BudgetedRows = std::vector<Row, BudgetAllocator<Row>>;
+
 // Preserves input order among rows whose sort keys compare equal.
 // Validates all rows against the comparator's schema before sorting, including
 // singleton input and empty sort keys. Schema validation throws
 // invalid_argument without changing input rows or execution statistics.
+void stable_merge_sort(BudgetedRows& rows, const RowComparator& comparator);
 void stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator);
 
 }
