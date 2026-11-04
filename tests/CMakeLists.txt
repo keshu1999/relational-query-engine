@@ -89,6 +89,10 @@ target_link_libraries(rqe_scan_test
 
 add_test(NAME scan COMMAND rqe_scan_test)
 
+add_executable(rqe_sort_metrics_test unit/sort_metrics_test.cpp)
+target_link_libraries(rqe_sort_metrics_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME sort_metrics COMMAND rqe_sort_metrics_test)
+
 add_executable(rqe_loser_tree_test unit/loser_tree_test.cpp)
 target_link_libraries(rqe_loser_tree_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME loser_tree COMMAND rqe_loser_tree_test)
@@ -96,6 +100,10 @@ add_test(NAME loser_tree COMMAND rqe_loser_tree_test)
 add_executable(rqe_sort_test unit/sort_test.cpp)
 target_link_libraries(rqe_sort_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME sort_operator COMMAND rqe_sort_test)
+
+add_executable(rqe_filter_test unit/filter_test.cpp)
+target_link_libraries(rqe_filter_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME filter_operator COMMAND rqe_filter_test)
 
 add_executable(rqe_witness_test unit/witness_test.cpp)
 target_link_libraries(rqe_witness_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
@@ -199,12 +207,12 @@ add_test(NAME execution_context_explicit_options
 )
 
 set_tests_properties(
-    value column schema row row_comparator merge_sort loser_tree scan sort_operator witness_operator generated_scan
+    value column schema row row_comparator merge_sort loser_tree sort_metrics scan sort_operator filter_operator witness_operator generated_scan
     execution_helpers execution_context execution_context_explicit_options
     project_execution_options memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
     PROPERTIES LABELS "unit"
 )
-set_tests_properties(row_comparator merge_sort loser_tree sort_operator PROPERTIES LABELS "unit;sort")
+set_tests_properties(row_comparator merge_sort loser_tree sort_metrics sort_operator PROPERTIES LABELS "unit;sort")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer PROPERTIES LABELS "unit;storage")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)

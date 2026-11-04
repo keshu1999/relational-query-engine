@@ -94,7 +94,7 @@ void check_against_standard(const Schema& schema, const SortKey& key, std::vecto
 void check_invalid_input_unchanged(
     const Schema& schema, const SortKey& key, std::vector<Row> rows) {
     const auto original = rows;
-    ExecutionStats stats{11, 13, 17, 19, 23};
+    ExecutionStats stats{11, 13, 17, 19, 23, {}};
     const RowComparator comparator{schema, key, stats};
     require_throws<std::invalid_argument>([&] {
         stable_merge_sort(rows, comparator);
@@ -295,7 +295,7 @@ void test_nulls_and_special_doubles() {
 }
 
 void test_comparison_statistics() {
-    ExecutionStats stats{11, 13, 17, 19, 23};
+    ExecutionStats stats{11, 13, 17, 19, 23, {}};
     const auto initial = stats;
     const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
     auto rows = integer_rows({4, 1, 3, 2});

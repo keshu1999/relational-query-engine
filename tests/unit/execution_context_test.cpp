@@ -139,7 +139,8 @@ void test_independent_context_statistics() {
         4,
         7,
         128,
-        256
+        256,
+        {}
     };
 
     require(&first.stats() != &second.stats(), "contexts must not share statistics storage");

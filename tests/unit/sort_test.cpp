@@ -2,10 +2,12 @@
 #include "rqe/operator/scan.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "common/file_helpers.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <new>
 #include <string_view>
@@ -59,6 +61,13 @@ void test_order_stability_and_lifecycle() {
     require(std::get<std::int64_t>(output.value(1).storage()) == 1, "reopen did not restart sort");
     iterator->close();
     require(context.stats().rows_scanned == 8, "reopen reset scan statistics");
+    require(context.stats().sort_metrics.size() == 2, "each open must register sort metrics");
+    const auto& metrics = context.stats().sort_metrics.front();
+    require(metrics.input_rows == 4 && metrics.output_rows == 4,
+            "in-memory metrics row counts are incorrect");
+    require(metrics.in_memory_rows == 4 && metrics.initial_runs.empty() &&
+            metrics.final_fan_in == 0,
+            "in-memory sort metrics are incorrect");
 }
 
 void test_empty_and_retained_output() {
@@ -183,6 +192,25 @@ void test_external_sort_spills_merges_and_reopens() {
     }
     require(!iterator->next(output) && !iterator->next(output), "external sort emitted extra rows");
     require(context.memory().peak_bytes() <= 8192, "external sort exceeded its budget");
+
+    require(context.stats().sort_metrics.size() == 1, "external sort did not register metrics");
+    const auto& metrics = context.stats().sort_metrics.back();
+    require(metrics.input_rows == 150 && metrics.output_rows == 150,
+            "metrics row counts are incorrect");
+    require(metrics.in_memory_rows == 0 && metrics.initial_runs.size() >= 2,
+            "external sort did not record its initial runs");
+    std::uint64_t run_rows = 0;
+    for (const auto& run : metrics.initial_runs) {
+        require(run.rows > 0 && run.bytes > 0, "an initial run reported an empty size");
+        run_rows += run.rows;
+    }
+    require(run_rows == 150, "initial run sizes do not sum to the input");
+    require(metrics.final_fan_in >= 2 && metrics.merge_buffer_bytes > 0,
+            "final merge metrics are missing");
+    for (const auto& merge : metrics.intermediate_merges) {
+        require(merge.fan_in >= 2 && merge.produced.rows <= 150 && merge.produced.rows > 0,
+                "intermediate merge metrics are invalid");
+    }
     iterator->close();
     output = Row{};
     require(context.memory().used_bytes() == 0, "external sort leaked memory");
@@ -191,6 +219,7 @@ void test_external_sort_spills_merges_and_reopens() {
     require(iterator->next(output), "reopened external sort did not emit rows");
     require(std::get<std::int64_t>(output.value(0).storage()) == expected.front().first,
             "reopened external sort did not restart");
+    require(context.stats().sort_metrics.size() == 2, "reopen did not register fresh metrics");
     iterator->close();
     output = Row{};
     require(context.memory().used_bytes() == 0, "reopened external sort leaked memory");
@@ -221,6 +250,84 @@ void test_external_sort_duplicate_and_constant_keys() {
     iterator->close();
     output = Row{};
     require(context.memory().used_bytes() == 0, "constant-key sort leaked memory");
+}
+
+using ExpectedRows = std::vector<std::pair<std::int64_t, std::string>>;
+
+// Rare large rows make the average row size understate the largest one.
+// Each payload starts with its input index without changing its length, so output order also proves stability.
+std::unique_ptr<Plan> skewed_scan(int count, std::size_t small, std::size_t large, int large_every,
+                                  ExpectedRows& expected) {
+    Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
+    std::vector<Row> rows;
+    for (int i = 0; i < count; i++) {
+        std::string payload(i % large_every == large_every - 1 ? large : small, 'x');
+        const auto digits = std::to_string(i);
+        payload.replace(0, digits.size(), digits);
+        const std::int64_t key = (i * 37) % 101;
+        expected.emplace_back(key, payload);
+        rows.push_back(Row{{Value{key}, Value{payload}}});
+    }
+    std::stable_sort(expected.begin(), expected.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    return std::make_unique<ScanPlan>(schema, std::move(rows));
+}
+
+void require_output(Iterator& iterator, const ExpectedRows& expected) {
+    Row output;
+    for (const auto& [key, payload] : expected) {
+        require(iterator.next(output), "skewed sort ended early");
+        require(std::get<std::int64_t>(output.value(0).storage()) == key, "skewed sort order is incorrect");
+        const auto* stored = std::get_if<ValueString>(&output.value(1).storage());
+        require(stored != nullptr && std::string_view{stored->data(), stored->size()} == payload,
+                "skewed sort lost stability or corrupted a payload");
+    }
+    require(!iterator.next(output), "skewed sort emitted extra rows");
+}
+
+void test_external_sort_skewed_row_sizes() {
+    // The first case stresses decoding a large row mid-merge, and the second encoding one during a spill.
+    struct Case { std::size_t budget; int count; std::size_t small; std::size_t large; int every; };
+    for (const auto& c : {Case{16384, 600, 40, 2500, 30}, Case{65536, 3000, 60, 9000, 50}}) {
+        rqe::test::TemporaryDirectory directory;
+        ExpectedRows expected;
+        SortPlan plan{skewed_scan(c.count, c.small, c.large, c.every, expected), SortKey{KeyColumn{0}}};
+        ExecutionContext context{ExecutionOptions{c.budget, directory.path(), 42, false}};
+        auto iterator = plan.make_iterator(context);
+        iterator->open();
+        require_output(*iterator, expected);
+        require(context.memory().peak_bytes() <= c.budget, "skewed sort exceeded its budget");
+        const auto& metrics = context.stats().sort_metrics.back();
+        require(metrics.initial_runs.size() >= 2 && !metrics.intermediate_merges.empty(),
+                "skewed input did not exercise spilling and intermediate merging");
+        iterator->close();
+        require(context.memory().used_bytes() == 0, "skewed sort leaked memory");
+        require(std::filesystem::is_empty(directory.path()), "skewed sort left run files behind");
+    }
+}
+
+void test_oversized_rows_fail_before_merging() {
+    // Rows near a fifth of the budget leave no guaranteed two-way merge, so planning rejects them before any merge starts.
+    rqe::test::TemporaryDirectory directory;
+    ExpectedRows expected;
+    SortPlan plan{skewed_scan(300, 40, 1400, 25, expected), SortKey{KeyColumn{0}}};
+    ExecutionContext context{ExecutionOptions{8192, directory.path(), 42, false}};
+    auto iterator = plan.make_iterator(context);
+    require_throws<std::bad_alloc>([&] { iterator->open(); }, "oversized rows were not rejected");
+    require(context.stats().bytes_written > 0, "rejection did not happen after spilling runs");
+    require(context.memory().used_bytes() == 0, "rejected sort leaked memory");
+    require(std::filesystem::is_empty(directory.path()), "rejected sort left run files behind");
+    Row output;
+    require_throws<std::logic_error>([&] { (void)iterator->next(output); }, "rejected sort stayed open");
+    iterator->close();
+
+    ExecutionContext larger{ExecutionOptions{32768, directory.path(), 42, false}};
+    iterator = plan.make_iterator(larger);
+    iterator->open();
+    require_output(*iterator, expected);
+    require(larger.memory().peak_bytes() <= 32768, "larger budget run exceeded its budget");
+    iterator->close();
+    require(std::filesystem::is_empty(directory.path()), "larger budget run left run files behind");
 }
 
 struct Probe { int closes = 0; bool fail_close = false; bool fail_open = false; };
@@ -274,6 +381,8 @@ int main() {
         {"failure after input releases buffers", test_failure_after_input_releases_buffers},
         {"external sort spills, merges and reopens", test_external_sort_spills_merges_and_reopens},
         {"external sort duplicate and constant keys", test_external_sort_duplicate_and_constant_keys},
+        {"external sort skewed row sizes", test_external_sort_skewed_row_sizes},
+        {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"plan validation and lifetime", test_plan_validation_and_lifetime},
         {"child failure cleanup", test_child_failure_cleanup},
     });

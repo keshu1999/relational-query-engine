@@ -4,6 +4,8 @@
 #include "rqe/sort/loser_tree.hpp"
 #include "rqe/sort/merge_sort.hpp"
 #include "rqe/sort/run.hpp"
+#include "rqe/sort/sort_metrics.hpp"
+#include "rqe/storage/row_codec.hpp"
 #include "rqe/storage/run_file.hpp"
 
 #include <algorithm>
@@ -20,6 +22,10 @@
 namespace rqe {
 
 namespace {
+
+// Covers the budget's per-allocation header (24 bytes on this platform) with margin.
+constexpr std::size_t allocation_slack_bytes = 64;
+constexpr std::size_t minimum_buffer_bytes = 64;
 
 class RunReaderSource final : public MergeSource {
 public:
@@ -48,6 +54,9 @@ public:
             throw std::logic_error("Sort iterator is already open");
         }
 
+        metrics_ = {};
+        batch_largest_ = 0;
+        largest_encoded_ = 0;
         try {
             child_->open();
 
@@ -65,7 +74,12 @@ public:
                 }
                 const std::size_t capacity_growth = (next_capacity - rows_.capacity()) * sizeof(Row);
                 const std::size_t scratch_bytes = (rows_.size() + 1) * sizeof(Row);
-                const std::size_t required = scratch_bytes + io_buffer_bytes + safe_headroom_bytes + capacity_growth;
+                const std::size_t encoded = RowCodec::encoded_size(row, schema_);
+                const std::size_t batch_largest = std::max(batch_largest_, encoded);
+                // A lone row only needs the smallest writer buffer, because a spill shrinks the buffer to fit.
+                const std::size_t writer_bytes = rows_.empty() ? minimum_buffer_bytes : io_buffer_bytes;
+                const std::size_t required = scratch_bytes + capacity_growth + writer_bytes + safe_headroom_bytes +
+                                             staging_bytes(batch_largest) + 2 * allocation_slack_bytes;
 
                 if (context_.memory().remaining_bytes() < required) {
                     if (rows_.empty()) {
@@ -76,6 +90,9 @@ public:
                 }
 
                 rows_.push_back(std::move(row));
+                batch_largest_ = batch_largest;
+                largest_encoded_ = std::max(largest_encoded_, encoded);
+                metrics_.input_rows++;
                 has_next = child_->next(row);
             }
 
@@ -83,6 +100,7 @@ public:
 
             if (runs_.empty()) {
                 stable_merge_sort(rows_, comparator_);
+                metrics_.in_memory_rows = rows_.size();
             } else {
                 if (!rows_.empty()) {
                     spill_current_batch(io_buffer_bytes);
@@ -90,6 +108,8 @@ public:
                 start_merge(io_buffer_bytes, safe_headroom_bytes);
             }
 
+            context_.stats().sort_metrics.push_back(metrics_);
+            metrics_index_ = context_.stats().sort_metrics.size() - 1;
             position_ = 0;
             is_open_ = true;
         } catch (...) {
@@ -109,13 +129,18 @@ public:
             throw std::logic_error("Sort iterator is not open");
         }
         if (merge_) {
-            return merge_->next(output);
+            if (!merge_->next(output)) {
+                return false;
+            }
+            context_.stats().sort_metrics[metrics_index_].output_rows++;
+            return true;
         }
         if (position_ == rows_.size()) {
             return false;
         }
         output = std::move(rows_[position_]);
         position_++;
+        context_.stats().sort_metrics[metrics_index_].output_rows++;
         return true;
     }
 
@@ -130,43 +155,56 @@ private:
     void spill_current_batch(std::size_t io_buffer_bytes) {
         stable_merge_sort(rows_, comparator_);
 
+        // The incoming row is allocated before admission can check it, so a large one may occupy part of the writer's reserved buffer.
+        // Shrinking the buffer then keeps the spill within budget instead of failing it.
+        const std::size_t needed = staging_bytes(batch_largest_) + allocation_slack_bytes;
+        std::size_t buffer = io_buffer_bytes;
+        while (buffer > minimum_buffer_bytes && context_.memory().remaining_bytes() < buffer + needed) {
+            buffer /= 2;
+        }
+
         auto file = TempRunFile::create(context_.options().temporary_directory);
-        RunWriter writer(file, schema_, context_, io_buffer_bytes);
+        RunWriter writer(file, schema_, context_, buffer);
 
         for (const auto& r : rows_) {
             writer.append(r);
         }
 
         runs_.emplace_back(std::move(file), writer.finish());
+        const auto& info = runs_.back().info;
+        metrics_.initial_runs.push_back({info.row_count, info.encoded_bytes});
+        batch_largest_ = 0;
         release_rows();
     }
 
-    // Average encoded row size across runs; a planning estimate, not a bound.
-    [[nodiscard]] std::size_t estimated_row_bytes() const {
-        std::uint64_t estimate = 0;
-        for (const auto& run : runs_) {
-            if (run.info.row_count > 0) {
-                estimate = std::max(
-                    estimate,
-                    (run.info.encoded_bytes + run.info.row_count - 1) / run.info.row_count);
-            }
-        }
-        return static_cast<std::size_t>(estimate);
+    // Budget charge of the buffer that encodes or decodes one row of this wire size.
+    [[nodiscard]] static std::size_t staging_bytes(std::size_t encoded_bytes) {
+        return encoded_bytes + allocation_slack_bytes;
+    }
+
+    // Upper bound on the budget charge of one decoded row of this wire size: its value array plus at most one allocation per column.
+    [[nodiscard]] std::size_t decoded_row_bound(std::size_t encoded_bytes) const {
+        return encoded_bytes + allocation_slack_bytes +
+               schema_.column_count() * (sizeof(Value) + allocation_slack_bytes);
     }
 
     // Largest number of simultaneous run readers the remaining budget allows.
-    // Each reader costs its buffer plus one live decoded row; the fixed part covers headroom, decode staging and an optional intermediate-run writer.
+    // Sizes use the largest input row, not the average, so a planned merge cannot run out of memory partway through.
+    // Each reader costs its buffer, its current row and its tree slot; the consumer's output row is one of those rows.
+    // The fixed part covers headroom, decoding the next row, and the writer when the merge produces an intermediate run.
     [[nodiscard]] std::size_t permitted_fan_in(std::size_t buffer_bytes,
                                                std::size_t headroom_bytes,
                                                bool with_writer) const {
-        const std::size_t row_estimate = estimated_row_bytes();
+        const std::size_t row_bound = decoded_row_bound(largest_encoded_);
+        const std::size_t per_reader =
+            buffer_bytes + allocation_slack_bytes + row_bound + LoserTree::bookkeeping_bytes(1);
+        const std::size_t fixed = headroom_bytes + row_bound + staging_bytes(largest_encoded_) +
+                                  (with_writer ? buffer_bytes + allocation_slack_bytes : 0);
         const std::size_t remaining = context_.memory().remaining_bytes();
-        const std::size_t fixed =
-            headroom_bytes + 2 * row_estimate + (with_writer ? buffer_bytes : 0);
         if (remaining <= fixed) {
             return 0;
         }
-        return (remaining - fixed) / (buffer_bytes + 2 * row_estimate);
+        return (remaining - fixed) / per_reader;
     }
 
     // Merges as few runs as possible first so later merges use full fan-in, choosing the contiguous window with the fewest bytes to limit rewrites.
@@ -212,6 +250,8 @@ private:
             }
         }
         RunDescriptor merged{std::move(file), writer.finish()};
+        metrics_.intermediate_merges.push_back(
+            {width, {merged.info.row_count, merged.info.encoded_bytes}});
 
         const auto first = runs_.begin() + static_cast<std::ptrdiff_t>(begin);
         runs_.erase(first, first + static_cast<std::ptrdiff_t>(width));
@@ -221,7 +261,7 @@ private:
     void start_merge(std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
         // Degrade gracefully: shrink merge I/O buffers instead of failing when the default buffer size cannot support the required fan-in.
         std::size_t buffer = io_buffer_bytes;
-        while (buffer > 64 && permitted_fan_in(buffer, headroom_bytes, false) < 2) {
+        while (buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, false) < 2) {
             buffer /= 2;
         }
         std::size_t final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
@@ -230,7 +270,7 @@ private:
         }
 
         if (runs_.size() > final_fan_in) {
-            while (buffer > 64 && permitted_fan_in(buffer, headroom_bytes, true) < 2) {
+            while (buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, true) < 2) {
                 buffer /= 2;
             }
             const std::size_t intermediate_fan_in =
@@ -245,6 +285,8 @@ private:
             }
         }
 
+        metrics_.final_fan_in = runs_.size();
+        metrics_.merge_buffer_bytes = buffer;
         std::vector<std::unique_ptr<MergeSource>> sources;
         sources.reserve(runs_.size());
         for (const auto& run : runs_) {
@@ -267,6 +309,10 @@ private:
     BudgetedRows rows_;
     std::vector<RunDescriptor> runs_;
     std::unique_ptr<LoserTree> merge_;
+    SortMetrics metrics_;
+    std::size_t metrics_index_ = 0;
+    std::size_t batch_largest_ = 0;
+    std::size_t largest_encoded_ = 0;
     std::size_t position_ = 0;
     bool is_open_ = false;
 };

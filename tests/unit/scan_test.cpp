@@ -313,7 +313,7 @@ void test_independent_contexts_and_unrelated_counters() {
     ScanFixture fixture;
     rqe::ExecutionContext other_context{rqe::ExecutionOptions{1024, ".", 42, false}};
     auto other = fixture.plan.make_iterator(other_context);
-    fixture.context.stats() = rqe::ExecutionStats{5, 7, 11, 13, 17};
+    fixture.context.stats() = rqe::ExecutionStats{5, 7, 11, 13, 17, {}};
     fixture.iterator->open();
     require(fixture.iterator->next(fixture.output), "missing first-context row");
     other->open();
@@ -472,7 +472,7 @@ void test_partial_string_failure_preserves_position_and_counters() {
     const auto occupied_bytes = occupied.bytes();
     const rqe::Row sentinel{{rqe::Value{7}}};
     rqe::Row output = sentinel;
-    context.stats() = rqe::ExecutionStats{5, 7, 11, 13, 17};
+    context.stats() = rqe::ExecutionStats{5, 7, 11, 13, 17, {}};
     iterator->open();
     require_throws<std::bad_alloc>([&] { (void)iterator->next(output); },
                                   "scan should fail while cloning the second string");

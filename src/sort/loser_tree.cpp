@@ -15,9 +15,7 @@ LoserTree::LoserTree(std::vector<std::unique_ptr<MergeSource>> sources,
     }
 
     const std::size_t count = sources.size();
-    bookkeeping_ = memory.reserve(
-        count * (sizeof(Row) + sizeof(std::size_t) + sizeof(unsigned char) +
-                 sizeof(std::unique_ptr<MergeSource>)));
+    bookkeeping_ = memory.reserve(bookkeeping_bytes(count));
     sources_ = std::move(sources);
     current_.resize(count);
     exhausted_.assign(count, 0);
@@ -29,6 +27,11 @@ LoserTree::LoserTree(std::vector<std::unique_ptr<MergeSource>> sources,
         }
         winner_ = build(1);
     }
+}
+
+std::size_t LoserTree::bookkeeping_bytes(std::size_t sources) noexcept {
+    return sources * (sizeof(Row) + sizeof(std::size_t) + sizeof(unsigned char) +
+                      sizeof(std::unique_ptr<MergeSource>));
 }
 
 bool LoserTree::next(Row& output) {

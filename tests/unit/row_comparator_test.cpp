@@ -71,7 +71,7 @@ void test_key_column_defaults() {
 
 void test_invalid_key_indexes() {
     const Schema schema{std::vector<Column>{{"id", DataType::Int64}}};
-    ExecutionStats stats{3, 5, 7, 11, 13};
+    ExecutionStats stats{3, 5, 7, 11, 13, {}};
     for (auto index : {std::size_t{1}, std::numeric_limits<std::size_t>::max()}) {
         require_throws<std::invalid_argument>([&] {
             const RowComparator comparator{schema, SortKey{KeyColumn{0}, KeyColumn{index}}, stats};
@@ -303,7 +303,7 @@ void test_nonnullable_null_rejected() {
 
 void test_boolean_wrapper_and_counters() {
     SingleKeyFixture fixture{DataType::Int64};
-    fixture.stats = ExecutionStats{3, 5, 7, 11, 13};
+    fixture.stats = ExecutionStats{3, 5, 7, 11, 13, {}};
     const Row low{{Value{1}}};
     const Row high{{Value{2}}};
     require(fixture.comparator(low, high), "Boolean wrapper must return true for left-before-right");

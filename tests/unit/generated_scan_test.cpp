@@ -391,7 +391,8 @@ void test_unrelated_statistics_unchanged() {
         7,
         11,
         13,
-        17
+        17,
+        {}
     };
     const auto rows = execute(fixture.plan, fixture.context);
     require(rows.size() == 32, "unexpected row count");

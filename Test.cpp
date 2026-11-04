@@ -17,6 +17,7 @@
 #include "rqe/sort/merge_sort.hpp"
 #include "rqe/sort/row_comparator.hpp"
 #include "rqe/sort/sort_key.hpp"
+#include "rqe/sort/sort_metrics.hpp"
 
 #include <array>
 #include <cstddef>
@@ -114,14 +115,56 @@ rqe::RunFileInfo file_sort(const std::filesystem::path& input, const std::filesy
     return rqe::write_result(output_witness, output, context, SSD_PAGE_SIZE);
 }
 
+// Reports the rubric's sort measurements for the most recent Sort pass.
+// List values are comma-separated and empty when the sort never spilled.
+void print_sort_metrics(const rqe::ExecutionStats& stats) {
+    if (stats.sort_metrics.empty()) {
+        return;
+    }
+    const auto& metrics = stats.sort_metrics.back();
+    std::cout << "sort_input_rows=" << metrics.input_rows << '\n'
+              << "sort_output_rows=" << metrics.output_rows << '\n'
+              << "log2_input_factorial=" << rqe::log2_factorial(metrics.input_rows) << '\n'
+              << "in_memory_rows=" << metrics.in_memory_rows << '\n'
+              << "initial_runs=" << metrics.initial_runs.size() << '\n';
+    std::uint64_t summed_rows = 0;
+    std::uint64_t summed_bytes = 0;
+    std::cout << "initial_run_rows=";
+    for (std::size_t i = 0; i < metrics.initial_runs.size(); i++) {
+        std::cout << (i == 0 ? "" : ",") << metrics.initial_runs[i].rows;
+        summed_rows += metrics.initial_runs[i].rows;
+    }
+    std::cout << "\ninitial_run_bytes=";
+    for (std::size_t i = 0; i < metrics.initial_runs.size(); i++) {
+        std::cout << (i == 0 ? "" : ",") << metrics.initial_runs[i].bytes;
+        summed_bytes += metrics.initial_runs[i].bytes;
+    }
+    std::cout << "\nsummed_run_rows=" << summed_rows << '\n'
+              << "summed_run_bytes=" << summed_bytes << '\n'
+              << "intermediate_merges=" << metrics.intermediate_merges.size() << '\n';
+    std::cout << "intermediate_fan_ins=";
+    for (std::size_t i = 0; i < metrics.intermediate_merges.size(); i++) {
+        std::cout << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].fan_in;
+    }
+    std::cout << "\nintermediate_run_rows=";
+    for (std::size_t i = 0; i < metrics.intermediate_merges.size(); i++) {
+        std::cout << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].produced.rows;
+    }
+    std::cout << "\nfinal_fan_in=" << metrics.final_fan_in << '\n'
+              << "merge_buffer_bytes=" << metrics.merge_buffer_bytes << '\n';
+}
+
 void print_file_summary(std::string_view mode, const std::filesystem::path& output,
-                        const rqe::RunFileInfo& info, const rqe::ExecutionStats& stats) {
+                        const rqe::RunFileInfo& info, const rqe::ExecutionContext& context) {
+    const auto& stats = context.stats();
     std::cout << "mode=" << mode << '\n'
               << "output=" << output.string() << '\n'
               << "rows_scanned=" << stats.rows_scanned << '\n'
               << "rows_output=" << info.row_count << '\n'
               << "row_comparisons=" << stats.row_comparisons << '\n'
-              << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+              << "key_column_comparisons=" << stats.key_column_comparisons << '\n';
+    print_sort_metrics(stats);
+    std::cout << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
               << "bytes_read=" << stats.bytes_read << '\n'
               << "bytes_written=" << stats.bytes_written << '\n'
               << "PASS: " << mode << '\n';
@@ -154,7 +197,7 @@ void run_file_demo(const std::filesystem::path& output) {
     if (reader.next(row) || info.row_count != rows.size() || context.stats().rows_scanned != rows.size()) {
         throw std::runtime_error("File demo returned an incorrect row count");
     }
-    print_file_summary("file-demo", output, info, context.stats());
+    print_file_summary("file-demo", output, info, context);
 }
 
 void run_demo(std::string_view mode) {
@@ -231,7 +274,7 @@ int main(int argc, char* argv[]) {
         } else if (mode == "file-sort") {
             rqe::ExecutionContext context{rqe::project::make_execution_options()};
             const auto info = file_sort(argv[2], argv[3], context);
-            print_file_summary(mode, argv[3], info, context.stats());
+            print_file_summary(mode, argv[3], info, context);
         } else {
             run_demo(mode);
         }
