@@ -14,10 +14,9 @@ namespace rqe {
 
 using EncodedRow = std::vector<std::byte, BudgetAllocator<std::byte>>;
 
-// Version 1: "RQER", version:u8, column_count:u64, then tagged fields.
+// Version 1, with all multi-byte numbers little-endian: "RQER", version:u8, column_count:u64, then tagged fields.
 // Tags: Int64=1, Double=2, Boolean=3, String=4; present is 0 or 1.
-// Present scalars use 8/8/1 bytes; strings use length:u64 followed by bytes.
-// NULL fields have no payload. All multi-byte numbers are little-endian.
+// Present scalars use 8/8/1 bytes, strings use length:u64 followed by bytes, and NULL fields have no payload.
 // Column names are excluded; schema checks count, types and NULL constraints.
 class RowCodec {
 public:

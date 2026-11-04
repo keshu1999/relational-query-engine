@@ -32,7 +32,7 @@ public:
 
     // A failed append/finish makes this writer terminal and releases its buffers.
     void append(const Row& row);
-    // Writes the required footer, flushes and closes. Idempotent after success.
+    // Writes the required footer, flushes and closes, and is idempotent after success.
     // This is checked completion, not an fsync/durability guarantee.
     [[nodiscard]] RunFileInfo finish();
 
@@ -51,12 +51,12 @@ public:
     RunReader(const RunReader&) = delete;
     RunReader& operator=(const RunReader&) = delete;
 
-    // Preserves output on EOF/failure. Repeated normal EOF returns false.
-    // EOF verifies footer/counts/trailing bytes and releases file/buffers.
-    // A failure is terminal. Explicit close also makes next() invalid.
+    // Preserves output on EOF or failure, and repeated normal EOF returns false.
+    // EOF verifies the footer, counts and trailing bytes, then releases the file and buffers.
+    // A failure is terminal, and an explicit close() also makes next() invalid.
     [[nodiscard]] bool next(Row& output);
     void close();
-    // Running totals; file_bytes is the size at open. Fully verified only at EOF.
+    // Running totals, fully verified only at EOF; file_bytes is the size at open.
     [[nodiscard]] const RunFileInfo& info() const noexcept;
 
 private:

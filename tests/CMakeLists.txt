@@ -195,8 +195,8 @@ target_link_libraries(rqe_budget_allocator_test
 )
 add_test(NAME budget_allocator COMMAND rqe_budget_allocator_test)
 
-# An existing regular file cannot serve as a temporary directory. Override the
-# platform temp settings only in this child process; no filesystem changes occur.
+# An existing regular file cannot serve as a temporary directory.
+# The platform temp settings are overridden only in this child process, so no filesystem changes occur.
 add_test(NAME execution_context_explicit_options
     COMMAND ${CMAKE_COMMAND} -E env
         "TMPDIR=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"

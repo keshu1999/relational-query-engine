@@ -40,7 +40,7 @@ private:
     std::size_t bytes_ = 0;
 };
 
-// Single-threaded accounting. reserve() alone does not allocate storage.
+// Single-threaded accounting, where reserve() alone does not allocate storage.
 class MemoryBudget {
 public:
     explicit MemoryBudget(std::size_t limit_bytes);

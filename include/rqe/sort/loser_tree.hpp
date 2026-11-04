@@ -21,8 +21,7 @@ public:
     [[nodiscard]] virtual bool next(Row& output) = 0;
 };
 
-// Stable multiway merge of pre-sorted sources.
-// Tied keys resolve to the lower source index, so callers must pass sources in original input order.
+// Stable multiway merge of pre-sorted sources, where tied keys resolve to the lower source index, so callers must pass sources in original input order.
 // Tree bookkeeping is reserved against the budget; each source's current row carries its own storage charges.
 // The comparator must outlive the tree.
 // A source or allocation failure is terminal and leaves output unspecified.

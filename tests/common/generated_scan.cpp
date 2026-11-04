@@ -11,8 +11,8 @@
 #include <stdexcept>
 #include <utility>
 
-// Generates synthetic input data for testing and benchmarking
-// Pseudorandom values which are repeated from same seed.
+// Generates synthetic input data for testing and benchmarking.
+// Values are pseudorandom and repeat exactly for the same seed.
 
 namespace rqe::test {
 
@@ -36,7 +36,7 @@ private:
     Schema schema_;
     std::size_t row_count_;
     ExecutionContext& context_;
-    std::mt19937_64 random_;        // produces a repeatable pseudorandom sequence from a seed.
+    std::mt19937_64 random_;
     std::size_t position_ = 0;
     bool is_open_ = false;
 };
@@ -52,8 +52,9 @@ Value GeneratedScanIterator::generate_value(const Column& column) {
     if (column.nullable) {
         std::bernoulli_distribution null_distribution(0.1);
 
-        if (null_distribution(random_))
+        if (null_distribution(random_)) {
             return Value::null(column.type);
+        }
     }
 
     switch (column.type) {
@@ -136,9 +137,8 @@ void GeneratedScanIterator::close() {
 
 }
 
-GeneratedScanPlan::GeneratedScanPlan(Schema schema, std::size_t row_count):
-    schema_(std::move(schema)), row_count_(row_count) {}
-
+GeneratedScanPlan::GeneratedScanPlan(Schema schema, std::size_t row_count)
+    : schema_(std::move(schema)), row_count_(row_count) {}
 
 const Schema& GeneratedScanPlan::schema() const noexcept {
     return schema_;

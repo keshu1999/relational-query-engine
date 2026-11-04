@@ -24,8 +24,7 @@ public:
 
     // Returns -1, 0, or 1 for left-before-right, tied keys, or left-after-right.
     // Ties concern only sort keys, not whole-row equality or SQL equality.
-    // Checks row widths and visited key columns, stopping at the first differing key.
-    // Use validate_row() for full schema validation before sorting.
+    // Checks row widths and visited key columns only, so use validate_row() for full schema validation before sorting.
     // Updates the borrowed statistics even though this method is const.
     [[nodiscard]] int compare(const Row& left, const Row& right) const;
 

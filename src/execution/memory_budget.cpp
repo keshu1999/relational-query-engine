@@ -32,7 +32,7 @@ std::size_t allocation_header_size(std::size_t alignment) noexcept {
 MemoryReservation::MemoryReservation(
     std::shared_ptr<MemoryBudgetState> state,
     std::size_t bytes
-) noexcept : state_(std::move(state)), bytes_(bytes) { }
+) noexcept : state_(std::move(state)), bytes_(bytes) {}
 
 MemoryReservation::~MemoryReservation() {
     reset();
@@ -40,7 +40,7 @@ MemoryReservation::~MemoryReservation() {
 
 MemoryReservation::MemoryReservation(MemoryReservation&& other) noexcept
     : state_(std::move(other.state_)),
-      bytes_(std::exchange(other.bytes_, 0)) { }
+      bytes_(std::exchange(other.bytes_, 0)) {}
 
 MemoryReservation& MemoryReservation::operator=(MemoryReservation&& other) noexcept {
     if (this != &other) {

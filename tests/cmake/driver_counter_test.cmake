@@ -1,7 +1,7 @@
 include("${CMAKE_CURRENT_LIST_DIR}/check_sort_counters.cmake")
 
-# Child invocations deliberately feed good/bad reports to the same checker used
-# by the driver tests. The parent verifies failure reasons, not just exit codes.
+# Child invocations deliberately feed good and bad reports to the same checker the driver tests use.
+# The parent verifies failure reasons, not just exit codes.
 if(DEFINED CASE)
     if(CASE STREQUAL "equal")
         check_sort_counters("row_comparisons=7\nkey_column_comparisons=7\n")

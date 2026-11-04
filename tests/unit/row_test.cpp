@@ -222,8 +222,7 @@ void test_clone_array_failure_preserves_output() {
 
 void test_clone_partial_string_failure_releases_storage() {
     const std::string text(1024, 'x');
-    // Calibrate enough space for the two-value array and exactly one string,
-    // without hardcoding allocator headers or a library-specific string capacity.
+    // Calibrate enough space for the two-value array and exactly one string, without hardcoding allocator headers or a library-specific string capacity.
     rqe::MemoryBudget calibration{65536};
     std::size_t partial_charge;
     {

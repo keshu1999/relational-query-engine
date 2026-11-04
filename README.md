@@ -7,18 +7,23 @@ optimization planned for later development.
 ## Capabilities
 
 - Typed rows and schemas supporting integers, doubles, booleans, strings, and NULLs.
-- In-memory and file-backed scans.
+- In-memory and file-backed scans, and a filter operator with SQL NULL semantics.
 - Budget-aware binary row encoding and decoding.
 - Buffered temporary-run I/O with record integrity checks.
 - Compound sort keys with per-column ascending/descending order and NULL placement.
-- Stable in-memory merge sort, available as an iterator operator.
+- Stable external merge sort: input that fits is sorted in memory; larger input
+  spills sorted runs and merges them with a stable loser tree, adding
+  intermediate merges and shrinking merge buffers when the budget is tight.
+- Sort measurements: input/output rows, run counts and sizes, merge fan-ins, and
+  comparison counts with a log2(N!) reference.
 - Input/output witnesses for sort ordering and probabilistic row preservation.
 - Persistent binary results with checked completion and no-overwrite publication.
 
-The engine is under development. The sort iterator currently requires its input
-to fit in memory. External sorting, joins, aggregation, and SQL parsing are not
-yet available. Execution budgets cover participating row and sort-buffer
-allocations; complete query-wide memory accounting is still in progress.
+The engine is under development. Duplicate removal, aggregation, joins, and SQL
+parsing are not yet available. Execution budgets cover row, sort, and run-file
+buffer allocations; complete query-wide memory accounting is still in progress.
+Each row must be much smaller than the memory budget: at small budgets, rows of
+about a fifth of the budget or more are rejected before merging begins.
 
 ## Build
 
@@ -70,10 +75,10 @@ Run the file pipeline with new output paths:
 
 `file-demo` creates a small input fixture, sorts it with input/output witnesses,
 and saves the result. `file-sort` reads and writes the engine's binary run format
-using the example schema `(key INT64, label STRING)` and sorts by key. These
-commands require the sorting working set to fit in memory. Output parent
-directories must exist; output files must be new. Publication requires filesystem
-hard-link support.
+using the example schema `(key INT64, label STRING)` and sorts by key, spilling
+to temporary runs when the input exceeds the memory budget. Both commands print
+the sort measurements. Output parent directories must exist; output files must
+be new. Publication requires filesystem hard-link support.
 
 `make demo-file-sort` writes `build/file-sort-demo.run` with the default build
 directory; subsequent runs require a new output path through the CLI.

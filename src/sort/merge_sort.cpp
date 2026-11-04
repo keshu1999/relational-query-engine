@@ -72,8 +72,7 @@ void sort_range(
 
 template <typename RowVector>
 void stable_merge_sort_impl(RowVector& rows, const RowComparator& comparator) {
-    // Validate before any row moves
-    // Late comparison failure could discard rows already moved into scratch.
+    // Validate before any row moves, because a late comparison failure could discard rows already moved into scratch.
     for (const auto& row : rows) {
         comparator.validate_row(row);
     }

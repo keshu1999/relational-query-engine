@@ -47,7 +47,7 @@ public:
           schema_(std::move(schema)),
           comparator_(schema_, std::move(key), context.stats()),
           context_(context),
-          rows_(BudgetAllocator<Row>{context.memory()}) { }
+          rows_(BudgetAllocator<Row>{context.memory()}) {}
 
     void open() override {
         if (is_open_) {
@@ -55,14 +55,15 @@ public:
         }
 
         metrics_ = {};
-        batch_largest_ = 0;
+        batch_largest_encoded_ = 0;
         largest_encoded_ = 0;
         try {
             child_->open();
 
             const std::size_t limit = context_.memory().limit_bytes();
-            const std::size_t io_buffer_bytes = (limit >= 1024 * 1024) ? 256 * 1024 : (limit / 4 > 0 ? limit / 4 : 1);
-            const std::size_t safe_headroom_bytes = (limit >= 1024 * 1024) ? 16384 : (limit / 8 > 0 ? limit / 8 : 1);
+            const bool large_budget = limit >= 1024 * 1024;
+            const std::size_t io_buffer_bytes = large_budget ? 256 * 1024 : std::max<std::size_t>(limit / 4, 1);
+            const std::size_t headroom_bytes = large_budget ? 16384 : std::max<std::size_t>(limit / 8, 1);
 
             Row row;
             bool has_next = child_->next(row);
@@ -75,11 +76,11 @@ public:
                 const std::size_t capacity_growth = (next_capacity - rows_.capacity()) * sizeof(Row);
                 const std::size_t scratch_bytes = (rows_.size() + 1) * sizeof(Row);
                 const std::size_t encoded = RowCodec::encoded_size(row, schema_);
-                const std::size_t batch_largest = std::max(batch_largest_, encoded);
+                const std::size_t batch_largest_encoded = std::max(batch_largest_encoded_, encoded);
                 // A lone row only needs the smallest writer buffer, because a spill shrinks the buffer to fit.
                 const std::size_t writer_bytes = rows_.empty() ? minimum_buffer_bytes : io_buffer_bytes;
-                const std::size_t required = scratch_bytes + capacity_growth + writer_bytes + safe_headroom_bytes +
-                                             staging_bytes(batch_largest) + 2 * allocation_slack_bytes;
+                const std::size_t required = scratch_bytes + capacity_growth + writer_bytes + headroom_bytes +
+                                             staging_bytes(batch_largest_encoded) + 2 * allocation_slack_bytes;
 
                 if (context_.memory().remaining_bytes() < required) {
                     if (rows_.empty()) {
@@ -90,7 +91,7 @@ public:
                 }
 
                 rows_.push_back(std::move(row));
-                batch_largest_ = batch_largest;
+                batch_largest_encoded_ = batch_largest_encoded;
                 largest_encoded_ = std::max(largest_encoded_, encoded);
                 metrics_.input_rows++;
                 has_next = child_->next(row);
@@ -105,7 +106,7 @@ public:
                 if (!rows_.empty()) {
                     spill_current_batch(io_buffer_bytes);
                 }
-                start_merge(io_buffer_bytes, safe_headroom_bytes);
+                start_merge(io_buffer_bytes, headroom_bytes);
             }
 
             context_.stats().sort_metrics.push_back(metrics_);
@@ -157,7 +158,7 @@ private:
 
         // The incoming row is allocated before admission can check it, so a large one may occupy part of the writer's reserved buffer.
         // Shrinking the buffer then keeps the spill within budget instead of failing it.
-        const std::size_t needed = staging_bytes(batch_largest_) + allocation_slack_bytes;
+        const std::size_t needed = staging_bytes(batch_largest_encoded_) + allocation_slack_bytes;
         std::size_t buffer = io_buffer_bytes;
         while (buffer > minimum_buffer_bytes && context_.memory().remaining_bytes() < buffer + needed) {
             buffer /= 2;
@@ -166,14 +167,14 @@ private:
         auto file = TempRunFile::create(context_.options().temporary_directory);
         RunWriter writer(file, schema_, context_, buffer);
 
-        for (const auto& r : rows_) {
-            writer.append(r);
+        for (const auto& row : rows_) {
+            writer.append(row);
         }
 
         runs_.emplace_back(std::move(file), writer.finish());
         const auto& info = runs_.back().info;
         metrics_.initial_runs.push_back({info.row_count, info.encoded_bytes});
-        batch_largest_ = 0;
+        batch_largest_encoded_ = 0;
         release_rows();
     }
 
@@ -207,8 +208,9 @@ private:
         return (remaining - fixed) / per_reader;
     }
 
-    // Merges as few runs as possible first so later merges use full fan-in, choosing the contiguous window with the fewest bytes to limit rewrites.
-    // Only adjacent runs may merge: tie order across runs is their position.
+    // Picks the next intermediate merge, whose width lets every later merge use the full fan-in.
+    // Among windows of that width it takes the one with the fewest bytes, which limits rewriting.
+    // Only adjacent runs may merge, because tie order across runs is their position.
     [[nodiscard]] std::pair<std::size_t, std::size_t> choose_window(
         std::size_t intermediate_fan_in, std::size_t final_fan_in) const {
         const std::size_t excess = runs_.size() - final_fan_in;
@@ -311,7 +313,7 @@ private:
     std::unique_ptr<LoserTree> merge_;
     SortMetrics metrics_;
     std::size_t metrics_index_ = 0;
-    std::size_t batch_largest_ = 0;
+    std::size_t batch_largest_encoded_ = 0;
     std::size_t largest_encoded_ = 0;
     std::size_t position_ = 0;
     bool is_open_ = false;
@@ -321,7 +323,6 @@ private:
 
 SortPlan::SortPlan(std::unique_ptr<Plan> child, SortKey key)
     : child_(std::move(child)), key_(std::move(key)) {
-
     if (!child_) {
         throw std::invalid_argument("SortPlan requires a child plan");
     }

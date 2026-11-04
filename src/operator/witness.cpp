@@ -17,8 +17,8 @@ namespace rqe {
 
 namespace {
 
-// Fixed encoding: little-endian 64-bit lengths and scalar payloads, plus type
-// and NULL tags. Preserve floating-point bits, including NaNs and signed zero.
+// Fixed encoding of little-endian 64-bit lengths and scalar payloads, plus type and NULL tags.
+// Floating-point bits are preserved, including NaNs and signed zero.
 std::uint64_t fingerprint(const Row& row) {
     std::uint64_t hash = 14695981039346656037ULL;
     const auto byte = [&hash](std::uint8_t value) {
@@ -75,9 +75,11 @@ public:
     }
     ChildCallGuard(const ChildCallGuard&) = delete;
     ChildCallGuard& operator=(const ChildCallGuard&) = delete;
+
 private:
     bool* flag_;
 };
+
 }
 
 class WitnessIterator final : public Iterator {

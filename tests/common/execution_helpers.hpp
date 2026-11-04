@@ -30,7 +30,7 @@ inline std::vector<Row> execute(const Plan& plan, ExecutionContext& context)
         // A cleanup failure must not replace the original execution exception.
         try {
             iterator->close();
-        } catch (...) { }
+        } catch (...) {}
         throw;
     }
 

@@ -9,10 +9,10 @@ class Iterator {
 public:
     virtual ~Iterator() = default;
 
-    // Starts execution from the beginning. Call before next().
+    // Starts execution from the beginning and must precede next().
     // Opening an already-open iterator throws std::logic_error without restarting it.
     // Exhaustion does not implicitly close the iterator.
-    // After close(), open() starts a new pass. Statistics remain cumulative.
+    // After close(), open() starts a new pass while statistics remain cumulative.
     virtual void open() = 0;
 
     // Returns true and replaces output with an independently owned row.

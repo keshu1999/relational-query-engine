@@ -10,9 +10,9 @@
 #include <filesystem>
 #include <memory>
 #include <new>
-#include <string_view>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -131,23 +131,22 @@ void test_plan_validation_and_lifetime() {
 
 void test_failure_after_input_releases_buffers() {
     const std::vector<Row> input{
-        Row{{Value{3}, Value{std::string(100, 'x')}}}, 
+        Row{{Value{3}, Value{std::string(100, 'x')}}},
         Row{{Value{2}, Value{std::string(100, 'y')}}}
     };
     Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
     SortPlan plan{std::make_unique<ScanPlan>(schema, input), SortKey{KeyColumn{0}}};
-    
+
     ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
     auto iterator = plan.make_iterator(context);
-    
-    // Reserve most of the budget so that the first row can be cloned by the child, but the sort iterator's headroom check fails.
-    // This guarantees rows_scanned > 0.
+
+    // Reserve most of the budget so the child can still clone the first row but the sort's admission check fails, which guarantees rows_scanned > 0.
     auto occupied = context.memory().reserve(7000);
-    
+
     require_throws<std::bad_alloc>([&] { iterator->open(); }, "sort exceeded its budget");
     require(context.stats().rows_scanned > 0, "failure did not occur after consuming input");
     require(context.memory().used_bytes() == occupied.bytes(), "failure leaked buffered rows or scratch");
-    
+
     occupied.reset();
     iterator->open();
     Row output;
@@ -173,7 +172,7 @@ void test_external_sort_spills_merges_and_reopens() {
     std::stable_sort(expected.begin(), expected.end(),
                      [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    // The budget holds roughly a third of the input, forcing several spilled runs, an intermediate merge past the final fan-in, and a streamed merge.
+    // The input is several times larger than the budget, forcing several spilled runs, intermediate merges past the final fan-in, and a streamed merge.
     SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(input)), SortKey{KeyColumn{0}}};
     ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
     auto iterator = plan.make_iterator(context);
@@ -207,6 +206,7 @@ void test_external_sort_spills_merges_and_reopens() {
     require(run_rows == 150, "initial run sizes do not sum to the input");
     require(metrics.final_fan_in >= 2 && metrics.merge_buffer_bytes > 0,
             "final merge metrics are missing");
+    require(!metrics.intermediate_merges.empty(), "input did not need an intermediate merge");
     for (const auto& merge : metrics.intermediate_merges) {
         require(merge.fan_in >= 2 && merge.produced.rows <= 150 && merge.produced.rows > 0,
                 "intermediate merge metrics are invalid");
@@ -287,16 +287,17 @@ void require_output(Iterator& iterator, const ExpectedRows& expected) {
 
 void test_external_sort_skewed_row_sizes() {
     // The first case stresses decoding a large row mid-merge, and the second encoding one during a spill.
-    struct Case { std::size_t budget; int count; std::size_t small; std::size_t large; int every; };
-    for (const auto& c : {Case{16384, 600, 40, 2500, 30}, Case{65536, 3000, 60, 9000, 50}}) {
+    struct Scenario { std::size_t budget; int count; std::size_t small; std::size_t large; int large_every; };
+    for (const auto& scenario : {Scenario{16384, 600, 40, 2500, 30}, Scenario{65536, 3000, 60, 9000, 50}}) {
         rqe::test::TemporaryDirectory directory;
         ExpectedRows expected;
-        SortPlan plan{skewed_scan(c.count, c.small, c.large, c.every, expected), SortKey{KeyColumn{0}}};
-        ExecutionContext context{ExecutionOptions{c.budget, directory.path(), 42, false}};
+        SortPlan plan{skewed_scan(scenario.count, scenario.small, scenario.large, scenario.large_every, expected),
+                      SortKey{KeyColumn{0}}};
+        ExecutionContext context{ExecutionOptions{scenario.budget, directory.path(), 42, false}};
         auto iterator = plan.make_iterator(context);
         iterator->open();
         require_output(*iterator, expected);
-        require(context.memory().peak_bytes() <= c.budget, "skewed sort exceeded its budget");
+        require(context.memory().peak_bytes() <= scenario.budget, "skewed sort exceeded its budget");
         const auto& metrics = context.stats().sort_metrics.back();
         require(metrics.initial_runs.size() >= 2 && !metrics.intermediate_merges.empty(),
                 "skewed input did not exercise spilling and intermediate merging");

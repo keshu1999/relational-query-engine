@@ -2,9 +2,9 @@ if(NOT DEFINED SOURCE_DIR OR NOT DEFINED TEST_ROOT)
     message(FATAL_ERROR "SOURCE_DIR and TEST_ROOT are required")
 endif()
 
-# The guard must run before project() or source inclusion. Copy only its inputs
-# so a build nested under a source directory cannot recursively copy itself.
-# Random directories keep repeated/concurrent test runs independent.
+# The guard must run before project() or source inclusion.
+# Only its inputs are copied, so a build nested under a source directory cannot recursively copy itself.
+# Random directories keep repeated or concurrent test runs independent.
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef fixture_id)
 foreach(path_case IN ITEMS relative absolute normalized)
     set(fixture "${TEST_ROOT}/in-source-${fixture_id}-${path_case}")

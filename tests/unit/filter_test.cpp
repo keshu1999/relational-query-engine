@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
-#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -58,7 +57,7 @@ void test_validation() {
         (void)column_equals(0, Value::null(DataType::Int64), schema);
     }, "NULL literal accepted");
     require_throws<std::invalid_argument>([&] {
-        (void)column_equals(0, Value{std::string{"junior"}}, schema);
+        (void)column_equals(0, Value{"1"}, schema);
     }, "mismatched literal type accepted");
 }
 

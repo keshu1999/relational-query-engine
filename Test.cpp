@@ -1,3 +1,4 @@
+#include "MemHierarchy.h"
 #include "rqe/data/column.hpp"
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/row.hpp"
@@ -5,12 +6,8 @@
 #include "rqe/data/value.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "rqe/execution/plan.hpp"
-#include "rqe/operator/scan.hpp"
 #include "rqe/operator/file_scan.hpp"
-#include "rqe/storage/result_writer.hpp"
-#include "rqe/storage/run_file.hpp"
-#include "rqe/storage/temp_run_file.hpp"
-#include "MemHierarchy.h"
+#include "rqe/operator/scan.hpp"
 #include "rqe/operator/sort.hpp"
 #include "rqe/operator/witness.hpp"
 #include "rqe/project/execution_options.hpp"
@@ -18,13 +15,16 @@
 #include "rqe/sort/row_comparator.hpp"
 #include "rqe/sort/sort_key.hpp"
 #include "rqe/sort/sort_metrics.hpp"
+#include "rqe/storage/result_writer.hpp"
+#include "rqe/storage/run_file.hpp"
+#include "rqe/storage/temp_run_file.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <iostream>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -69,7 +69,7 @@ std::vector<rqe::Row> collect_rows(
     } catch (...) {
         try {
             iterator->close();
-        } catch (...) { }
+        } catch (...) {}
         throw;
     }
     iterator->close();
@@ -116,7 +116,7 @@ rqe::RunFileInfo file_sort(const std::filesystem::path& input, const std::filesy
 }
 
 // Reports the rubric's sort measurements for the most recent Sort pass.
-// List values are comma-separated and empty when the sort never spilled.
+// List values are comma-separated, and a list is empty when its phase did not occur.
 void print_sort_metrics(const rqe::ExecutionStats& stats) {
     if (stats.sort_metrics.empty()) {
         return;

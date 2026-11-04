@@ -82,7 +82,7 @@ public:
         if (writing && size_ != 0) {
             throw std::invalid_argument("RunWriter requires an empty temporary file");
         }
-        // Reserve memory before touching the file.
+        // Reserve memory before opening the file.
         buffer_.resize(buffer_bytes);
         errno = 0;
 #ifdef _WIN32

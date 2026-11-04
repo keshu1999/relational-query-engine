@@ -105,7 +105,6 @@ void check_invalid_input_unchanged(
             stats.bytes_written == 23, "validation failure changed statistics");
 }
 
-
 void test_empty() {
     ExecutionStats stats{};
     const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
@@ -280,15 +279,17 @@ void test_nulls_and_special_doubles() {
             const RowComparator comparator{schema, key, stats};
             stable_merge_sort(rows, comparator);
             if (direction == SortDirection::Ascending) {
-                if (null_order == NullOrder::First)
+                if (null_order == NullOrder::First) {
                     check_ids(rows, {1, 7, 3, 8, 2, 4, 6, 0, 5});
-                else
+                } else {
                     check_ids(rows, {3, 8, 2, 4, 6, 0, 5, 1, 7});
+                }
             } else {
-                if (null_order == NullOrder::First)
+                if (null_order == NullOrder::First) {
                     check_ids(rows, {1, 7, 0, 5, 6, 2, 4, 8, 3});
-                else
+                } else {
                     check_ids(rows, {0, 5, 6, 2, 4, 8, 3, 1, 7});
+                }
             }
         }
     }
@@ -339,9 +340,9 @@ void test_seeded_sizes_and_comparison_bound() {
             const RowComparator comparator{integer_schema(), key, stats};
             stable_merge_sort(rows, comparator);
             std::size_t levels = 0;
-
-            for (std::size_t width = 1; width < count; width *= 2)
+            for (std::size_t width = 1; width < count; width *= 2) {
                 levels++;
+            }
             require(stats.row_comparisons <= count * levels,
                     "comparison count exceeds n * ceil(log2(n))");
             require(stats.row_comparisons == stats.key_column_comparisons,

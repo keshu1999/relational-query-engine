@@ -20,12 +20,7 @@ const Column& Schema::column(std::size_t index) const {
     return columns_.at(index);
 }
 
-/**
-    Validates the following:
-    1. The number of values = number of columns
-    2. Each value's type matches the column's declared type
-    3. NULL appearing only in nullable columns
-*/
+// Checks the value count, each value's declared type, and that NULL appears only in nullable columns.
 void Schema::validate(const Row& row) const {
     if (row.column_count() != column_count()) {
         throw std::invalid_argument("Row column count does not match schema");

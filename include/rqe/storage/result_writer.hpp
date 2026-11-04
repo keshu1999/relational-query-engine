@@ -9,10 +9,9 @@
 
 namespace rqe {
 
-// Streams to staging.
-// Publishes after successful EOF, close and finish.
+// Streams to a staging file and publishes it only after successful EOF, close and finish.
 // Requires an existing parent, a new destination and hard-link support.
-// Cleanup is best-effort. Publication does not guarantee crash durability.
+// Cleanup is best-effort, and publication does not guarantee crash durability.
 [[nodiscard]] RunFileInfo write_result(
     const Plan& plan,
     const std::filesystem::path& destination,

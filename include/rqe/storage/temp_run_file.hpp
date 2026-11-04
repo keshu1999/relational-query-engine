@@ -10,10 +10,9 @@ namespace rqe {
 // Paths must not be externally renamed/replaced while owned.
 class TempRunFile {
 public:
-    // Creates an empty file exclusively in an existing directory. The returned
-    // absolute path is independent of subsequent working-directory changes.
-    // Empty/NUL-containing paths throw invalid_argument; filesystem failures
-    // throw filesystem_error. Does not create missing parent directories.
+    // Creates an empty file exclusively in an existing directory, without creating missing parents.
+    // The returned absolute path is independent of subsequent working-directory changes.
+    // Empty or NUL-containing paths throw invalid_argument, and filesystem failures throw filesystem_error.
     [[nodiscard]] static TempRunFile create(const std::filesystem::path& directory);
 
     TempRunFile(const TempRunFile&) = delete;
@@ -23,13 +22,13 @@ public:
     // Removes the current file first; failure leaves both owners unchanged.
     TempRunFile& operator=(TempRunFile&& other);
 
-    // Best-effort cleanup. Use remove() when deletion errors must be reported.
+    // Best-effort cleanup; use remove() when deletion errors must be reported.
     ~TempRunFile() noexcept;
 
     // Empty after a successful remove or move from this object.
     [[nodiscard]] const std::filesystem::path& path() const noexcept;
 
-    // Idempotent, including when the file is already absent. Non-recursive.
+    // Idempotent even when the file is already absent, and never recursive.
     // A deletion failure throws filesystem_error and preserves the owned path.
     void remove();
 

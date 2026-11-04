@@ -16,7 +16,7 @@ namespace rqe {
 // Caller keeps the input immutable and present while each iterator reads it.
 class FileScanPlan final : public Plan {
 public:
-    // A limit of zero emits no rows -> nullopt means unlimited.
+    // A nullopt limit means unlimited, and a limit of zero emits no rows.
     // Limited scans stop without draining the rest of the file or verifying its footer.
     FileScanPlan(
         Schema schema,

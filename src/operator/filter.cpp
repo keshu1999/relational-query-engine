@@ -52,7 +52,7 @@ RowPredicate column_equals(std::size_t column, Value literal, const Schema& sche
         throw std::invalid_argument("Filter column index out of range");
     }
     if (literal.is_null()) {
-        throw std::invalid_argument("SQL equality with a NULL literal never matches any row");
+        throw std::invalid_argument("Filter literal must not be NULL, because SQL equality with NULL never matches");
     }
     if (literal.type() != schema.column(column).type) {
         throw std::invalid_argument("Filter literal type differs from the column type");

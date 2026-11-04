@@ -6,13 +6,13 @@ Storage hierarchy:
     sizes in bytes
     latency in seconds
     bandwidth in bytes/second
-*/  
+*/
 // These are project parameters, not detected hardware characteristics.
 
-// CPU cache: 1 MB. Cache-sized run formation is not implemented yet.
+// CPU cache of 1 MB; cache-sized run formation is not implemented yet.
 #define CACHE_SIZE 1000000UL
 
-// Main memory: 100 MB. Project execution budgets cannot exceed this cap.
+// Main memory of 100 MB, which caps every project execution budget.
 #define MEMORY_SIZE 100000000UL
 
 // SSD: 1 GB.

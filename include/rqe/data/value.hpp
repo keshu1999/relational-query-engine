@@ -40,7 +40,7 @@ public:
     explicit Value(int value);
     explicit Value(const char* value);
 
-    // Accept only bool. Prevent pointers from converting to Boolean values.
+    // Accepts only bool, so pointers cannot convert to Boolean values.
     template <typename T> requires std::same_as<T, bool>
     explicit Value(T value)
         : Value(DataType::Boolean, ValueStorage{value}) {

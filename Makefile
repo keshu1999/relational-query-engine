@@ -50,8 +50,8 @@ help:
 	  'make demo-file-sort Write a witnessed file-sort demo (destination must be new)' \
 	  'make test         Run all tests' \
 	  'make test-unit    Run unit tests' \
-	  'make test-sort    Run comparator and merge-sort tests' \
+	  'make test-sort    Run comparator, merge-sort, loser-tree, and Sort tests' \
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
 	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2' \
-	  'External sorting, query plans, and SQL parsing are not ready yet.'
+	  'Aggregation, joins, query plans, and SQL parsing are not ready yet.'

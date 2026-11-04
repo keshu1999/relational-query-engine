@@ -136,8 +136,8 @@ std::size_t measured_row_charge(const Row& row) {
 void test_order_witness_memory_boundaries() {
     const Row expected{{Value{std::string(4096, 'x')}}};
     const auto row_charge = measured_row_charge(expected);
-    // Previous row + caller output + next child row coexist. After comparison,
-    // the previous row must be freed before retaining the new one.
+    // The previous row, the caller's output and the next child row coexist.
+    // After comparison, the previous row must be freed before the new one is retained.
     const auto exact_fit = 3 * row_charge;
     for (const auto limit : {exact_fit - 1, exact_fit, exact_fit + 1}) {
         ExecutionContext context{ExecutionOptions{limit, ".", 42, false}};

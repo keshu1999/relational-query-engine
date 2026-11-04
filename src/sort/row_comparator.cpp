@@ -64,12 +64,10 @@ int compare_non_null(const Value& left, const Value& right) {
 
 }
 
-
 RowComparator::RowComparator(Schema schema, SortKey key, ExecutionStats& stats)
     : schema_(std::move(schema)),
-    key_(std::move(key)),
-    stats_(stats) {
-
+      key_(std::move(key)),
+      stats_(stats) {
     for (const auto& column : key_) {
         if (column.index >= schema_.column_count()) {
             throw std::invalid_argument(
@@ -83,10 +81,6 @@ void RowComparator::validate_row(const Row& row) const {
     schema_.validate(row);
 }
 
-// Returns the ordering of left and right Row depending on Sort key
-//  -1 if the left row comes first
-//  0 if the sort keys tie
-//  1 if the right row comes first
 int RowComparator::compare(const Row& left, const Row& right) const {
     if (
         left.column_count() != schema_.column_count() ||
@@ -97,7 +91,7 @@ int RowComparator::compare(const Row& left, const Row& right) const {
 
     stats_.row_comparisons++;
 
-    // Iterate through the sort key columns in a priority order
+    // Key columns are compared in priority order, and the first difference decides.
     for (const auto& key_column : key_) {
         const auto& column = schema_.column(key_column.index);
         const auto& lhs = left.value(key_column.index);

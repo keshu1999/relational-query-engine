@@ -11,7 +11,7 @@
 
 namespace rqe {
 
-// Unnamed since this is the implementation of the source file
+// The unnamed namespace gives ScanIterator internal linkage, so only this file can name it.
 namespace {
 
 class ScanIterator final : public Iterator {
@@ -38,18 +38,21 @@ ScanIterator::ScanIterator(
 ) : rows_(std::move(rows)), context_(context) {}
 
 void ScanIterator::open() {
-    if (is_open_)
+    if (is_open_) {
         throw std::logic_error("Scan iterator is already open");
+    }
     position_ = 0;
     is_open_ = true;
 }
 
 bool ScanIterator::next(Row& output) {
-    if (!is_open_)
+    if (!is_open_) {
         throw std::logic_error("Scan iterator is not open");
+    }
 
-    if (position_ == rows_->size())
+    if (position_ == rows_->size()) {
         return false;
+    }
 
     output = (*rows_)[position_].clone(context_.memory());
     position_++;
@@ -67,7 +70,7 @@ void ScanIterator::close() {
 
 ScanPlan::ScanPlan(Schema schema, std::vector<Row> rows)
     : schema_(std::move(schema)),
-    rows_(std::make_shared<const std::vector<Row>>(std::move(rows))) {
+      rows_(std::make_shared<const std::vector<Row>>(std::move(rows))) {
     for (const auto& row : *rows_) {
         schema_.validate(row);
     }

@@ -139,10 +139,10 @@ void test_comparison_bound() {
     // Four sources with 64 distinct interleaved keys each.
     constexpr std::int64_t per_source = 64;
     std::vector<std::unique_ptr<MergeSource>> sources;
-    for (std::int64_t s = 0; s < 4; s++) {
+    for (std::int64_t segment = 0; segment < 4; segment++) {
         std::vector<Row> rows;
         for (std::int64_t i = 0; i < per_source; i++) {
-            rows.push_back(row(i * 4 + s, s * per_source + i));
+            rows.push_back(row(i * 4 + segment, segment * per_source + i));
         }
         sources.push_back(source(std::move(rows)));
     }
