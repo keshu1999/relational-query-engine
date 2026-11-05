@@ -25,6 +25,12 @@ public:
     [[nodiscard]] std::size_t column_count() const noexcept;
     [[nodiscard]] const Value& value(std::size_t index) const;
 
+    // Replaces one value; the caller keeps the row valid for its schema.
+    void set_value(std::size_t index, Value value);
+
+    // Moves every value out, leaving this row without columns.
+    [[nodiscard]] RowStorage take_values() noexcept;
+
 private:
     RowStorage values_;
 };

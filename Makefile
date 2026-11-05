@@ -6,7 +6,7 @@ BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
 
-.PHONY: all configure test test-unit test-sort test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort help
+.PHONY: all configure test test-unit test-sort test-grouping test-queries test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort query-5 query-6 help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -22,6 +22,12 @@ test-unit: all
 
 test-sort: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L sort --output-on-failure
+
+test-grouping: all
+	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L grouping --output-on-failure
+
+test-queries: all
+	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L queries --output-on-failure
 
 test-storage: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L storage --output-on-failure
@@ -41,6 +47,12 @@ demo-witness: configure
 demo-file-sort: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-file-sort --parallel "$(JOBS)"
 
+query-5: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-5 --parallel "$(JOBS)"
+
+query-6: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-6 --parallel "$(JOBS)"
+
 help:
 	@printf '%s\n' \
 	  'make              Build the library, Test.exe driver, and tests' \
@@ -48,10 +60,14 @@ help:
 	  'make demo-sort    Run and verify Scan + standalone stable merge sort' \
 	  'make demo-witness Run Scan + Sort with input/output witnesses' \
 	  'make demo-file-sort Write a witnessed file-sort demo (destination must be new)' \
+	  'make query-5      Run count(A) group by B, in-stream and in-sort' \
+	  'make query-6      Run count(distinct A) group by B, in-stream and in-sort' \
 	  'make test         Run all tests' \
 	  'make test-unit    Run unit tests' \
 	  'make test-sort    Run comparator, merge-sort, loser-tree, and Sort tests' \
+	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
+	  'make test-queries Run the query plan tests' \
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
 	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2' \
-	  'Aggregation, joins, query plans, and SQL parsing are not ready yet.'
+	  'Joins, queries 1-4, and SQL parsing are not ready yet.'

@@ -105,6 +105,32 @@ add_executable(rqe_filter_test unit/filter_test.cpp)
 target_link_libraries(rqe_filter_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME filter_operator COMMAND rqe_filter_test)
 
+add_executable(rqe_group_reducer_test unit/group_reducer_test.cpp)
+target_link_libraries(rqe_group_reducer_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME group_reducer COMMAND rqe_group_reducer_test)
+
+add_executable(rqe_in_stream_test unit/in_stream_test.cpp)
+target_link_libraries(rqe_in_stream_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME in_stream_operator COMMAND rqe_in_stream_test)
+
+add_executable(rqe_sort_grouping_test unit/sort_grouping_test.cpp)
+target_link_libraries(rqe_sort_grouping_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME sort_grouping COMMAND rqe_sort_grouping_test)
+
+add_executable(rqe_witness_grouping_test unit/witness_grouping_test.cpp)
+target_link_libraries(rqe_witness_grouping_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME witness_grouping COMMAND rqe_witness_grouping_test)
+
+foreach(query IN ITEMS 5 6)
+    add_executable(rqe_query_${query}_test plans/query_${query}_test.cpp)
+    target_include_directories(rqe_query_${query}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/plans)
+    target_link_libraries(rqe_query_${query}_test
+        PRIVATE rqe_test_support rqe_query_plans rqe_project_options rqe_project_warnings
+    )
+    add_test(NAME query_${query} COMMAND rqe_query_${query}_test)
+    set_tests_properties(query_${query} PROPERTIES LABELS "queries;grouping")
+endforeach()
+
 add_executable(rqe_witness_test unit/witness_test.cpp)
 target_link_libraries(rqe_witness_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME witness_operator COMMAND rqe_witness_test)
@@ -210,9 +236,12 @@ set_tests_properties(
     value column schema row row_comparator merge_sort loser_tree sort_metrics scan sort_operator filter_operator witness_operator generated_scan
     execution_helpers execution_context execution_context_explicit_options
     project_execution_options memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
+    group_reducer in_stream_operator sort_grouping witness_grouping
     PROPERTIES LABELS "unit"
 )
 set_tests_properties(row_comparator merge_sort loser_tree sort_metrics sort_operator PROPERTIES LABELS "unit;sort")
+set_tests_properties(group_reducer in_stream_operator witness_grouping PROPERTIES LABELS "unit;grouping")
+set_tests_properties(sort_grouping PROPERTIES LABELS "unit;sort;grouping")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer PROPERTIES LABELS "unit;storage")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)
@@ -253,3 +282,11 @@ add_test(NAME driver_file_pipeline
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_file_test.cmake"
 )
 set_tests_properties(driver_file_pipeline PROPERTIES LABELS "driver;storage")
+
+add_test(NAME driver_queries
+    COMMAND ${CMAKE_COMMAND}
+        "-DDRIVER=$<TARGET_FILE:rqe_driver>"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/driver-queries"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_query_test.cmake"
+)
+set_tests_properties(driver_queries PROPERTIES LABELS "driver;queries")

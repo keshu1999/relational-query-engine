@@ -8,6 +8,10 @@
 
 namespace rqe {
 
+// Orders two non-NULL values of one type exactly as an ascending sort key does, without counting a comparison.
+// Returns -1, 0, or 1, and throws invalid_argument for NULL or mismatched values.
+[[nodiscard]] int compare_values(const Value& left, const Value& right);
+
 class RowComparator {
 public:
     // Owns schema and key, but borrows stats.

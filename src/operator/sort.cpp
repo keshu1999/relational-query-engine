@@ -1,6 +1,7 @@
 #include "rqe/operator/sort.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/grouping/group_reducer.hpp"
 #include "rqe/sort/loser_tree.hpp"
 #include "rqe/sort/merge_sort.hpp"
 #include "rqe/sort/run.hpp"
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -39,11 +41,13 @@ private:
     RunReader reader_;
 };
 
+// With a reducer, every stored row is an intermediate row: the sort keeps, spills and merges intermediate rows and finalizes each group on output.
 class SortIterator final : public Iterator {
 public:
-    SortIterator(std::unique_ptr<Iterator> child, Schema schema, SortKey key,
-                 ExecutionContext& context)
+    SortIterator(std::unique_ptr<Iterator> child, std::shared_ptr<const GroupReducer> reducer,
+                 Schema schema, SortKey key, ExecutionContext& context)
         : child_(std::move(child)),
+          reducer_(std::move(reducer)),
           schema_(std::move(schema)),
           comparator_(schema_, std::move(key), context.stats()),
           context_(context),
@@ -57,16 +61,18 @@ public:
         metrics_ = {};
         batch_largest_encoded_ = 0;
         largest_encoded_ = 0;
+        batch_sorted_ = false;
         try {
             child_->open();
 
             const std::size_t limit = context_.memory().limit_bytes();
             const bool large_budget = limit >= 1024 * 1024;
-            const std::size_t io_buffer_bytes = large_budget ? 256 * 1024 : std::max<std::size_t>(limit / 4, 1);
+            // I/O buffers take a sixteenth of the budget, capped at the 256 KiB SSD page, so most memory holds rows and merge inputs.
+            const std::size_t io_buffer_bytes = std::clamp<std::size_t>(limit / 16, minimum_buffer_bytes, 256 * 1024);
             const std::size_t headroom_bytes = large_budget ? 16384 : std::max<std::size_t>(limit / 8, 1);
 
             Row row;
-            bool has_next = child_->next(row);
+            bool has_next = pull(row);
 
             while (has_next) {
                 std::size_t next_capacity = rows_.capacity();
@@ -86,21 +92,26 @@ public:
                     if (rows_.empty()) {
                         throw std::bad_alloc();
                     }
+                    // Collapsing tied keys in memory lets the batch keep growing, so a grouping whose result fits in memory never spills.
+                    if (reducer_ && collapse_in_memory()) {
+                        continue;
+                    }
                     spill_current_batch(io_buffer_bytes);
                     continue;
                 }
 
                 rows_.push_back(std::move(row));
+                batch_sorted_ = false;
                 batch_largest_encoded_ = batch_largest_encoded;
                 largest_encoded_ = std::max(largest_encoded_, encoded);
                 metrics_.input_rows++;
-                has_next = child_->next(row);
+                has_next = pull(row);
             }
 
             child_->close();
 
             if (runs_.empty()) {
-                stable_merge_sort(rows_, comparator_);
+                sort_batch();
                 metrics_.in_memory_rows = rows_.size();
             } else {
                 if (!rows_.empty()) {
@@ -119,6 +130,7 @@ public:
             } catch (...) {
             }
             merge_.reset();
+            pending_.reset();
             release_rows();
             runs_.clear();
             throw;
@@ -129,32 +141,127 @@ public:
         if (!is_open_) {
             throw std::logic_error("Sort iterator is not open");
         }
+        if (merge_ && reducer_) {
+            return next_group(output);
+        }
         if (merge_) {
             if (!merge_->next(output)) {
                 return false;
             }
-            context_.stats().sort_metrics[metrics_index_].output_rows++;
+            live_metrics().output_rows++;
             return true;
         }
         if (position_ == rows_.size()) {
             return false;
         }
-        output = std::move(rows_[position_]);
+        emit(output, std::move(rows_[position_]));
         position_++;
-        context_.stats().sort_metrics[metrics_index_].output_rows++;
         return true;
     }
 
     void close() override {
         merge_.reset();
+        pending_.reset();
         release_rows();
         runs_.clear();
         is_open_ = false;
     }
 
 private:
-    void spill_current_batch(std::size_t io_buffer_bytes) {
+    bool pull(Row& row) {
+        if (!child_->next(row)) {
+            return false;
+        }
+        if (reducer_) {
+            row = reducer_->initialize(std::move(row), context_.memory());
+        }
+        return true;
+    }
+
+    // The metrics entry registered by a successful open(), which next() keeps updating.
+    SortMetrics& live_metrics() {
+        return context_.stats().sort_metrics[metrics_index_];
+    }
+
+    void emit(Row& output, Row row) {
+        output = reducer_ ? reducer_->finalize(std::move(row), context_.memory()) : std::move(row);
+        live_metrics().output_rows++;
+    }
+
+    // Streams the final merge one group at a time, holding the group being combined until a different key arrives.
+    bool next_group(Row& output) {
+        Row row;
+        while (merge_->next(row)) {
+            if (!pending_) {
+                pending_ = std::move(row);
+                continue;
+            }
+            if (comparator_.compare(*pending_, row) == 0) {
+                reducer_->combine(*pending_, std::move(row));
+                live_metrics().collapsed_rows++;
+                continue;
+            }
+            emit(output, std::exchange(*pending_, std::move(row)));
+            return true;
+        }
+        if (!pending_) {
+            return false;
+        }
+        Row group = std::move(*pending_);
+        pending_.reset();
+        emit(output, std::move(group));
+        return true;
+    }
+
+    // Sorts the batch and, with a reducer, collapses its tied keys; a batch left sorted with nothing admitted since is skipped.
+    void sort_batch() {
+        if (batch_sorted_) {
+            return;
+        }
         stable_merge_sort(rows_, comparator_);
+        if (reducer_) {
+            collapse_sorted_batch();
+        }
+        batch_sorted_ = true;
+    }
+
+    // Absorbs each row into the earlier row it ties with, so Distinct keeps the first occurrence.
+    void collapse_sorted_batch() {
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < rows_.size(); i++) {
+            if (kept > 0 && comparator_.compare(rows_[kept - 1], rows_[i]) == 0) {
+                reducer_->combine(rows_[kept - 1], std::move(rows_[i]));
+                metrics_.collapsed_rows++;
+            } else {
+                if (kept != i) {
+                    rows_[kept] = std::move(rows_[i]);
+                }
+                kept++;
+            }
+        }
+        rows_.erase(rows_.begin() + static_cast<std::ptrdiff_t>(kept), rows_.end());
+        if (reducer_->mode() == Grouping::Mode::Aggregate) {
+            // Combining can grow a row, for example when a NULL sum takes a value or MIN and MAX keep values from different rows.
+            batch_largest_encoded_ = 0;
+            for (const auto& row : rows_) {
+                batch_largest_encoded_ = std::max(batch_largest_encoded_, RowCodec::encoded_size(row, schema_));
+            }
+            largest_encoded_ = std::max(largest_encoded_, batch_largest_encoded_);
+        }
+    }
+
+    // True when collapsing freed at least a quarter of the batch, which keeps the repeated sorting within a constant factor of one sort.
+    bool collapse_in_memory() {
+        if (batch_sorted_) {
+            return false;
+        }
+        const std::size_t before = rows_.size();
+        sort_batch();
+        return rows_.size() <= before - before / 4;
+    }
+
+    void spill_current_batch(std::size_t io_buffer_bytes) {
+        sort_batch();
 
         // The incoming row is allocated before admission can check it, so a large one may occupy part of the writer's reserved buffer.
         // Shrinking the buffer then keeps the spill within budget instead of failing it.
@@ -175,6 +282,7 @@ private:
         const auto& info = runs_.back().info;
         metrics_.initial_runs.push_back({info.row_count, info.encoded_bytes});
         batch_largest_encoded_ = 0;
+        batch_sorted_ = false;
         release_rows();
     }
 
@@ -192,15 +300,17 @@ private:
     // Largest number of simultaneous run readers the remaining budget allows.
     // Sizes use the largest input row, not the average, so a planned merge cannot run out of memory partway through.
     // Each reader costs its buffer, its current row and its tree slot; the consumer's output row is one of those rows.
-    // The fixed part covers headroom, decoding the next row, and the writer when the merge produces an intermediate run.
+    // The fixed part covers headroom, decoding the next row, the writer of an intermediate run, and with a reducer the group being combined, plus the consumer's previous row and the finalized row in the final merge.
     [[nodiscard]] std::size_t permitted_fan_in(std::size_t buffer_bytes,
                                                std::size_t headroom_bytes,
                                                bool with_writer) const {
         const std::size_t row_bound = decoded_row_bound(largest_encoded_);
         const std::size_t per_reader =
             buffer_bytes + allocation_slack_bytes + row_bound + LoserTree::bookkeeping_bytes(1);
+        const std::size_t grouping_rows = reducer_ ? (with_writer ? 1 : 3) : 0;
         const std::size_t fixed = headroom_bytes + row_bound + staging_bytes(largest_encoded_) +
-                                  (with_writer ? buffer_bytes + allocation_slack_bytes : 0);
+                                  (with_writer ? buffer_bytes + allocation_slack_bytes : 0) +
+                                  grouping_rows * row_bound;
         const std::size_t remaining = context_.memory().remaining_bytes();
         if (remaining <= fixed) {
             return 0;
@@ -247,8 +357,24 @@ private:
             }
             LoserTree tree{std::move(sources), comparator_, context_.memory()};
             Row row;
+            std::optional<Row> pending;
             while (tree.next(row)) {
-                writer.append(row);
+                if (!reducer_) {
+                    writer.append(row);
+                    continue;
+                }
+                if (pending && comparator_.compare(*pending, row) == 0) {
+                    reducer_->combine(*pending, std::move(row));
+                    metrics_.collapsed_rows++;
+                    continue;
+                }
+                if (pending) {
+                    append_merged(writer, *pending);
+                }
+                pending = std::move(row);
+            }
+            if (pending) {
+                append_merged(writer, *pending);
             }
         }
         RunDescriptor merged{std::move(file), writer.finish()};
@@ -260,9 +386,23 @@ private:
         runs_.insert(runs_.begin() + static_cast<std::ptrdiff_t>(begin), std::move(merged));
     }
 
+    // A combined group can outgrow every input row, so later merge planning must see its size.
+    void append_merged(RunWriter& writer, const Row& row) {
+        if (reducer_->mode() == Grouping::Mode::Aggregate) {
+            largest_encoded_ = std::max(largest_encoded_, RowCodec::encoded_size(row, schema_));
+        }
+        writer.append(row);
+    }
+
     void start_merge(std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
-        // Degrade gracefully: shrink merge I/O buffers instead of failing when the default buffer size cannot support the required fan-in.
+        // Smaller buffers raise the fan-in, so they shrink toward a 16 KiB floor while that can save merge passes.
+        // The floor is near the modeled SSD's latency-bandwidth product of 20,000 bytes, below which latency dominates each transfer.
+        // Below it they shrink only as far as a two-way merge needs, instead of failing.
         std::size_t buffer = io_buffer_bytes;
+        const std::size_t page_floor = std::min<std::size_t>(io_buffer_bytes, 16 * 1024);
+        while (buffer / 2 >= page_floor && permitted_fan_in(buffer, headroom_bytes, false) < runs_.size()) {
+            buffer /= 2;
+        }
         while (buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, false) < 2) {
             buffer /= 2;
         }
@@ -275,13 +415,16 @@ private:
             while (buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, true) < 2) {
                 buffer /= 2;
             }
-            const std::size_t intermediate_fan_in =
-                permitted_fan_in(buffer, headroom_bytes, true);
-            if (intermediate_fan_in < 2) {
-                throw std::bad_alloc();
-            }
-            final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
-            while (runs_.size() > final_fan_in) {
+            // Fan-ins are recomputed after every merge, because combined groups can raise the largest row size.
+            while (true) {
+                const std::size_t intermediate_fan_in = permitted_fan_in(buffer, headroom_bytes, true);
+                if (intermediate_fan_in < 2) {
+                    throw std::bad_alloc();
+                }
+                final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
+                if (runs_.size() <= final_fan_in) {
+                    break;
+                }
                 const auto [begin, width] = choose_window(intermediate_fan_in, final_fan_in);
                 merge_window(begin, width, buffer);
             }
@@ -305,17 +448,21 @@ private:
     }
 
     std::unique_ptr<Iterator> child_;
+    std::shared_ptr<const GroupReducer> reducer_;
     Schema schema_;
     RowComparator comparator_;
     ExecutionContext& context_;
     BudgetedRows rows_;
     std::vector<RunDescriptor> runs_;
     std::unique_ptr<LoserTree> merge_;
+    // The group the final merge is combining, in intermediate form.
+    std::optional<Row> pending_;
     SortMetrics metrics_;
     std::size_t metrics_index_ = 0;
     std::size_t batch_largest_encoded_ = 0;
     std::size_t largest_encoded_ = 0;
     std::size_t position_ = 0;
+    bool batch_sorted_ = false;
     bool is_open_ = false;
 };
 
@@ -336,8 +483,13 @@ SortPlan::SortPlan(std::unique_ptr<Plan> child, SortKey key)
     }
 }
 
+SortPlan::SortPlan(std::unique_ptr<Plan> child, SortKey key, Grouping grouping)
+    : SortPlan(std::move(child), std::move(key)) {
+    reducer_ = std::make_shared<const GroupReducer>(child_->schema(), key_, std::move(grouping));
+}
+
 const Schema& SortPlan::schema() const noexcept {
-    return child_->schema();
+    return reducer_ ? reducer_->output_schema() : child_->schema();
 }
 
 std::unique_ptr<Iterator> SortPlan::make_iterator(ExecutionContext& context) const {
@@ -345,7 +497,11 @@ std::unique_ptr<Iterator> SortPlan::make_iterator(ExecutionContext& context) con
     if (!child) {
         throw std::logic_error("Sort child plan returned a null iterator");
     }
-    return std::make_unique<SortIterator>(std::move(child), child_->schema(), key_, context);
+    if (reducer_) {
+        return std::make_unique<SortIterator>(std::move(child), reducer_, reducer_->intermediate_schema(),
+                                              reducer_->intermediate_key(), context);
+    }
+    return std::make_unique<SortIterator>(std::move(child), nullptr, child_->schema(), key_, context);
 }
 
 }

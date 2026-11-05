@@ -1,0 +1,65 @@
+if(NOT DEFINED DRIVER OR NOT DEFINED TEST_ROOT)
+    message(FATAL_ERROR "DRIVER and TEST_ROOT are required")
+endif()
+
+# Spilled runs go to the platform temporary directory, so each case runs with its own.
+string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef suffix)
+set(work "${TEST_ROOT}/queries-${suffix}")
+file(MAKE_DIRECTORY "${work}")
+
+function(run_query expected)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "TMPDIR=${work}" "${DRIVER}" ${ARGN}
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 120)
+    if(NOT "${result}" STREQUAL "${expected}")
+        message(FATAL_ERROR "${ARGN}: expected exit ${expected}, got ${result}\n${output}\n${error}")
+    endif()
+    if(expected EQUAL 0 AND NOT error STREQUAL "")
+        message(FATAL_ERROR "${ARGN}: unexpected stderr\n${error}")
+    endif()
+    if(NOT expected EQUAL 0 AND NOT output STREQUAL "")
+        message(FATAL_ERROR "${ARGN}: a failed query printed results\n${output}")
+    endif()
+    string(REPLACE "\r\n" "\n" output "${output}")
+    set(last_output "${output}" PARENT_SCOPE)
+    set(last_error "${error}" PARENT_SCOPE)
+endfunction()
+
+set(query_5_rows "w\t3\nx\t3\ny\t0\nz\t1\nNULL\t2\nrows_scanned=13\nrows_output=5\n")
+set(query_6_rows "w\t1\nx\t2\ny\t0\nz\t1\nNULL\t1\nrows_scanned=13\nrows_output=5\n")
+foreach(arguments IN ITEMS "query-5" "query-5;in-stream" "query-5;in-sort"
+                           "query-6" "query-6;in-sort" "query-6;in-stream")
+    list(GET arguments 0 query)
+    run_query(0 ${arguments})
+    if(query STREQUAL "query-5")
+        set(expected_rows "${query_5_rows}")
+    else()
+        set(expected_rows "${query_6_rows}")
+    endif()
+    string(FIND "${last_output}" "${expected_rows}" position)
+    if(position EQUAL -1 OR NOT last_output MATCHES "PASS: ${query}\n$")
+        message(FATAL_ERROR "${arguments}: incorrect fixture result\n${last_output}")
+    endif()
+endforeach()
+
+# A generated input far larger than a 64 KiB budget must spill and still verify through its witnesses.
+foreach(query IN ITEMS query-5 query-6)
+    run_query(0 ${query} in-sort 20000 65536)
+    if(NOT last_output MATCHES "initial_runs=([2-9]|[1-9][0-9]+)\n" OR
+       NOT last_output MATCHES "PASS: ${query}\n$")
+        message(FATAL_ERROR "${query}: generated input did not spill and verify\n${last_output}")
+    endif()
+endforeach()
+
+foreach(arguments IN ITEMS "query-5;bogus" "query-5;in-sort;10" "query-5;in-sort;10;0"
+                           "query-6;in-sort;ten;65536" "query-6;in-sort;10;100000001" "query-6;in-sort;10;65536;extra")
+    run_query(2 ${arguments})
+    if(NOT last_error MATCHES "Usage: Test.exe")
+        message(FATAL_ERROR "${arguments}: invalid arguments did not report usage\n${last_error}")
+    endif()
+endforeach()
+
+file(GLOB leftovers "${work}/*")
+if(leftovers)
+    message(FATAL_ERROR "Queries left temporary files behind: ${leftovers}")
+endif()
+file(REMOVE_RECURSE "${work}")

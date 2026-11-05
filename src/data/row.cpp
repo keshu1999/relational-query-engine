@@ -39,4 +39,14 @@ const Value& Row::value(std::size_t index) const {
     return values_.at(index);
 }
 
+void Row::set_value(std::size_t index, Value value) {
+    values_.at(index) = std::move(value);
+}
+
+RowStorage Row::take_values() noexcept {
+    RowStorage values{values_.get_allocator()};
+    values.swap(values_);
+    return values;
+}
+
 }

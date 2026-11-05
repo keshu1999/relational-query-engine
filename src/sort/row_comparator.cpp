@@ -64,6 +64,13 @@ int compare_non_null(const Value& left, const Value& right) {
 
 }
 
+int compare_values(const Value& left, const Value& right) {
+    if (left.is_null() || right.is_null() || left.type() != right.type()) {
+        throw std::invalid_argument("compare_values requires two non-NULL values of one type");
+    }
+    return compare_non_null(left, right);
+}
+
 RowComparator::RowComparator(Schema schema, SortKey key, ExecutionStats& stats)
     : schema_(std::move(schema)),
       key_(std::move(key)),

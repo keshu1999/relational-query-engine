@@ -20,12 +20,14 @@ struct MergeMetrics {
 };
 
 // Measurements of one Sort pass, registered when open() succeeds.
-// output_rows grows while the consumer streams and is final only after exhaustion.
+// output_rows and collapsed_rows grow while the consumer streams and are final only after exhaustion.
 // Initial runs are the spilled batches; a purely in-memory sort has none and reports in_memory_rows instead.
+// With in-sort grouping, collapsed_rows counts rows absorbed into an earlier tied row, so input_rows equals output_rows plus collapsed_rows at exhaustion.
 struct SortMetrics {
     std::uint64_t input_rows = 0;
     std::uint64_t output_rows = 0;
     std::uint64_t in_memory_rows = 0;
+    std::uint64_t collapsed_rows = 0;
     std::vector<RunMetrics> initial_runs;
     std::vector<MergeMetrics> intermediate_merges;
     std::size_t final_fan_in = 0;

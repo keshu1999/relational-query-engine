@@ -16,12 +16,20 @@ optimization planned for later development.
   intermediate merges and shrinking merge buffers when the budget is tight.
 - Sort measurements: input/output rows, run counts and sizes, merge fan-ins, and
   comparison counts with a log2(N!) reference.
-- Input/output witnesses for sort ordering and probabilistic row preservation.
+- Duplicate removal and grouped aggregation (`COUNT(*)`, `COUNT`, `SUM`, `MIN`,
+  `MAX`, `AVG`) in two placements: inside `Sort`, where tied keys collapse during
+  run formation and again while runs merge, and in `InStream` over sorted input.
+- Input/output witnesses: sort order with probabilistic row preservation, and
+  distinct/grouping checks for key uniqueness, key-set bit-vector filters, and
+  reconciled aggregate values.
+- Runnable query plans 5 (`count(A) group by B`) and 6
+  (`count(distinct A) group by B`), each with its own test file.
 - Persistent binary results with checked completion and no-overwrite publication.
 
-The engine is under development. Duplicate removal, aggregation, joins, and SQL
-parsing are not yet available. Execution budgets cover row, sort, and run-file
-buffer allocations; complete query-wide memory accounting is still in progress.
+The engine is under development. Merge joins, set operations, query plans 1-4,
+and SQL parsing are not yet available. Execution budgets cover row, sort,
+run-file, and witness allocations; complete query-wide memory accounting is
+still in progress.
 Each row must be much smaller than the memory budget: at small budgets, rows of
 about a fifth of the budget or more are rejected before merging begins.
 
@@ -83,8 +91,26 @@ be new. Publication requires filesystem hard-link support.
 `make demo-file-sort` writes `build/file-sort-demo.run` with the default build
 directory; subsequent runs require a new output path through the CLI.
 
-Use `make test-storage` for codec, run-file, scan, and result-writing tests.
-Use `make help` for additional build and test commands.
+Run queries 5 and 6 over `T(A INT64, B STRING)`:
+
+```sh
+make query-5
+make query-6
+./build/Test.exe query-5 in-sort 200000 65536
+```
+
+`make query-5` and `make query-6` run each query twice, with grouping in
+`InStream` and inside `Sort`, over a 13-row fixture that covers duplicates,
+NULL A values, a group whose A values are all NULL (reported as count 0), and a
+NULL B group; the driver verifies the printed groups. Every operator in these
+plans runs between input and output witnesses. Supplying `ROWS MEMORY_BYTES`
+instead generates that many rows under the given budget (at most `MEMORY_SIZE`)
+and prints the sort measurements, so small budgets show spilled runs and
+intermediate merges.
+
+Use `make test-grouping` for distinct/grouping tests, `make test-queries` for
+the query plan tests, and `make test-storage` for codec, run-file, scan, and
+result-writing tests. Use `make help` for additional build and test commands.
 
 ## Configuration
 
@@ -100,11 +126,12 @@ These settings do not enable automatic storage tiers or enforce device capacity.
 ## Project layout
 
 ```text
-include/rqe/   Public interfaces
-src/           Implementations
-tests/         Test suites and support code
-cmake/         Build configuration
-Test.cpp       Example driver
+include/rqe/            Public interfaces
+src/                    Implementations
+examples/query_plans/   Query plan builders and their input relations
+tests/                  Test suites, query plan tests, and support code
+cmake/                  Build configuration
+Test.cpp                Example driver
 ```
 
 Seeded synthetic scans live in `tests/common` as reusable test input sources.

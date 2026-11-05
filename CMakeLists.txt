@@ -34,7 +34,10 @@ add_library(rqe
     src/operator/file_scan.cpp
     src/operator/sort.cpp
     src/operator/filter.cpp
+    src/operator/in_stream.cpp
     src/operator/witness.cpp
+    src/grouping/grouping.cpp
+    src/grouping/group_reducer.cpp
     src/sort/row_comparator.cpp
     src/sort/merge_sort.cpp
     src/sort/loser_tree.cpp
@@ -60,9 +63,20 @@ target_link_libraries(
         rqe_project_warnings
 )
 
+add_library(rqe_query_plans
+    examples/query_plans/grouping_relation.cpp
+    examples/query_plans/query_5.cpp
+    examples/query_plans/query_6.cpp
+)
+target_include_directories(rqe_query_plans PUBLIC ${PROJECT_SOURCE_DIR}/examples/query_plans)
+target_link_libraries(rqe_query_plans
+    PUBLIC rqe
+    PRIVATE rqe_project_options rqe_project_warnings
+)
+
 add_executable(rqe_driver Test.cpp)
 target_link_libraries(rqe_driver
-    PRIVATE rqe rqe_project_options rqe_project_warnings
+    PRIVATE rqe_query_plans rqe_project_options rqe_project_warnings
 )
 set_target_properties(rqe_driver PROPERTIES OUTPUT_NAME Test SUFFIX ".exe")
 
@@ -93,6 +107,16 @@ add_custom_target(run-file-sort
     USES_TERMINAL
     VERBATIM
 )
+
+foreach(query IN ITEMS 5 6)
+    add_custom_target(run-query-${query}
+        COMMAND $<TARGET_FILE:rqe_driver> query-${query} in-stream
+        COMMAND $<TARGET_FILE:rqe_driver> query-${query} in-sort
+        DEPENDS rqe_driver
+        USES_TERMINAL
+        VERBATIM
+    )
+endforeach()
 
 enable_testing()
 add_subdirectory(tests)

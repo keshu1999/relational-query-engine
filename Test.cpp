@@ -1,4 +1,5 @@
 #include "MemHierarchy.h"
+#include "query_plans.hpp"
 #include "rqe/data/column.hpp"
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/row.hpp"
@@ -19,13 +20,18 @@
 #include "rqe/storage/run_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -39,10 +45,16 @@ void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
            << "       Test.exe file-demo OUTPUT\n"
            << "       Test.exe file-sort INPUT OUTPUT\n"
+           << "       Test.exe query-5 [in-stream|in-sort] [ROWS MEMORY_BYTES]\n"
+           << "       Test.exe query-6 [in-sort|in-stream] [ROWS MEMORY_BYTES]\n"
            << "File commands use (key INT64, label STRING); OUTPUT must not exist.\n"
            << "Default: sort. Demos use four fixed rows and verify their output.\n"
            << "sort calls the standalone helper; witness uses the Sort iterator.\n"
-           << "These are small in-memory demos, not budget or external-sort tests.\n";
+           << "These are small in-memory demos, not budget or external-sort tests.\n"
+           << "Queries read T(A INT64, B STRING) with witnesses on every operator.\n"
+           << "Without ROWS they run a 13-row fixture and verify the printed groups;\n"
+           << "with ROWS they generate that many rows under MEMORY_BYTES (at most\n"
+           << "MEMORY_SIZE), so small budgets show spilled runs and merges.\n";
 }
 
 std::vector<rqe::Row> demo_rows() {
@@ -117,40 +129,41 @@ rqe::RunFileInfo file_sort(const std::filesystem::path& input, const std::filesy
 
 // Reports the rubric's sort measurements for the most recent Sort pass.
 // List values are comma-separated, and a list is empty when its phase did not occur.
-void print_sort_metrics(const rqe::ExecutionStats& stats) {
+void print_sort_metrics(std::ostream& output, const rqe::ExecutionStats& stats) {
     if (stats.sort_metrics.empty()) {
         return;
     }
     const auto& metrics = stats.sort_metrics.back();
-    std::cout << "sort_input_rows=" << metrics.input_rows << '\n'
+    output << "sort_input_rows=" << metrics.input_rows << '\n'
               << "sort_output_rows=" << metrics.output_rows << '\n'
               << "log2_input_factorial=" << rqe::log2_factorial(metrics.input_rows) << '\n'
               << "in_memory_rows=" << metrics.in_memory_rows << '\n'
+              << "collapsed_rows=" << metrics.collapsed_rows << '\n'
               << "initial_runs=" << metrics.initial_runs.size() << '\n';
     std::uint64_t summed_rows = 0;
     std::uint64_t summed_bytes = 0;
-    std::cout << "initial_run_rows=";
+    output << "initial_run_rows=";
     for (std::size_t i = 0; i < metrics.initial_runs.size(); i++) {
-        std::cout << (i == 0 ? "" : ",") << metrics.initial_runs[i].rows;
+        output << (i == 0 ? "" : ",") << metrics.initial_runs[i].rows;
         summed_rows += metrics.initial_runs[i].rows;
     }
-    std::cout << "\ninitial_run_bytes=";
+    output << "\ninitial_run_bytes=";
     for (std::size_t i = 0; i < metrics.initial_runs.size(); i++) {
-        std::cout << (i == 0 ? "" : ",") << metrics.initial_runs[i].bytes;
+        output << (i == 0 ? "" : ",") << metrics.initial_runs[i].bytes;
         summed_bytes += metrics.initial_runs[i].bytes;
     }
-    std::cout << "\nsummed_run_rows=" << summed_rows << '\n'
+    output << "\nsummed_run_rows=" << summed_rows << '\n'
               << "summed_run_bytes=" << summed_bytes << '\n'
               << "intermediate_merges=" << metrics.intermediate_merges.size() << '\n';
-    std::cout << "intermediate_fan_ins=";
+    output << "intermediate_fan_ins=";
     for (std::size_t i = 0; i < metrics.intermediate_merges.size(); i++) {
-        std::cout << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].fan_in;
+        output << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].fan_in;
     }
-    std::cout << "\nintermediate_run_rows=";
+    output << "\nintermediate_run_rows=";
     for (std::size_t i = 0; i < metrics.intermediate_merges.size(); i++) {
-        std::cout << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].produced.rows;
+        output << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].produced.rows;
     }
-    std::cout << "\nfinal_fan_in=" << metrics.final_fan_in << '\n'
+    output << "\nfinal_fan_in=" << metrics.final_fan_in << '\n'
               << "merge_buffer_bytes=" << metrics.merge_buffer_bytes << '\n';
 }
 
@@ -163,7 +176,7 @@ void print_file_summary(std::string_view mode, const std::filesystem::path& outp
               << "rows_output=" << info.row_count << '\n'
               << "row_comparisons=" << stats.row_comparisons << '\n'
               << "key_column_comparisons=" << stats.key_column_comparisons << '\n';
-    print_sort_metrics(stats);
+    print_sort_metrics(std::cout, stats);
     std::cout << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
               << "bytes_read=" << stats.bytes_read << '\n'
               << "bytes_written=" << stats.bytes_written << '\n'
@@ -247,14 +260,131 @@ void run_demo(std::string_view mode) {
               << "PASS: " << mode << '\n';
 }
 
+struct QueryArguments {
+    std::string_view mode;
+    rqe::queries::Placement placement;
+    std::optional<std::uint64_t> rows;
+    std::size_t memory_bytes = MEMORY_SIZE;
+};
+
+std::optional<std::uint64_t> parse_number(std::string_view text) {
+    std::uint64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size()) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+// Query 5 defaults to InStream grouping and query 6 to its two-operator in-sort distinct plan.
+std::optional<QueryArguments> parse_query_arguments(std::string_view mode, int argc, char* argv[]) {
+    if (argc != 2 && argc != 3 && argc != 5) {
+        return std::nullopt;
+    }
+    QueryArguments arguments{mode, mode == "query-5" ? rqe::queries::Placement::InStream
+                                                     : rqe::queries::Placement::InSort, std::nullopt};
+    if (argc >= 3) {
+        const std::string_view placement = argv[2];
+        if (placement == "in-stream") {
+            arguments.placement = rqe::queries::Placement::InStream;
+        } else if (placement == "in-sort") {
+            arguments.placement = rqe::queries::Placement::InSort;
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (argc == 5) {
+        arguments.rows = parse_number(argv[3]);
+        const auto memory = parse_number(argv[4]);
+        if (!arguments.rows || !memory || *memory == 0 || *memory > MEMORY_SIZE) {
+            return std::nullopt;
+        }
+        arguments.memory_bytes = static_cast<std::size_t>(*memory);
+    }
+    return arguments;
+}
+
+// The fixture's documented groups in output order, with an empty name standing for NULL B.
+std::vector<std::pair<std::string_view, std::int64_t>> expected_fixture_groups(std::string_view mode) {
+    if (mode == "query-5") {
+        return {{"w", 3}, {"x", 3}, {"y", 0}, {"z", 1}, {"", 2}};
+    }
+    return {{"w", 1}, {"x", 2}, {"y", 0}, {"z", 1}, {"", 1}};
+}
+
+void run_query(const QueryArguments& arguments) {
+    rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
+    rqe::queries::QueryOptions options;
+    options.placement = arguments.placement;
+    // Each witness pair charges four filters of filter_bits / 8 bytes, so small budgets get smaller filters.
+    options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
+                                                          std::size_t{1} << 15);
+    auto relation = arguments.rows ?
+        rqe::queries::generated_grouping_relation(*arguments.rows, *arguments.rows / 10 + 1) :
+        std::make_unique<rqe::ScanPlan>(rqe::queries::grouping_relation_schema(),
+                                        rqe::queries::grouping_relation_fixture());
+    const auto plan = arguments.mode == "query-5" ? rqe::queries::make_query_5(std::move(relation), options)
+                                                  : rqe::queries::make_query_6(std::move(relation), options);
+    const auto expected = expected_fixture_groups(arguments.mode);
+
+    // The report prints only after verification succeeds, so a failed run writes nothing to standard output.
+    std::ostringstream report;
+    report << "mode=" << arguments.mode << '\n'
+           << "placement=" << (arguments.placement == rqe::queries::Placement::InSort ? "in-sort" : "in-stream")
+           << '\n';
+    auto iterator = plan->make_iterator(context);
+    std::uint64_t groups = 0;
+    try {
+        iterator->open();
+        rqe::Row row;
+        while (iterator->next(row)) {
+            const auto& b = row.value(0);
+            const std::string_view name = b.is_null() ? std::string_view{} :
+                std::string_view{std::get<rqe::ValueString>(b.storage()).data(),
+                                 std::get<rqe::ValueString>(b.storage()).size()};
+            const auto count = std::get<std::int64_t>(row.value(1).storage());
+            if (!arguments.rows) {
+                if (groups >= expected.size() || expected[groups].first != name || expected[groups].second != count) {
+                    throw std::runtime_error("Query output differs from the fixture's expected groups");
+                }
+                report << (b.is_null() ? std::string_view{"NULL"} : name) << '\t' << count << '\n';
+            }
+            groups++;
+        }
+    } catch (...) {
+        try {
+            iterator->close();
+        } catch (...) {}
+        throw;
+    }
+    iterator->close();
+    if (!arguments.rows && groups != expected.size()) {
+        throw std::runtime_error("Query output has the wrong number of groups");
+    }
+    const auto& stats = context.stats();
+    report << "rows_scanned=" << stats.rows_scanned << '\n'
+           << "rows_output=" << groups << '\n'
+           << "row_comparisons=" << stats.row_comparisons << '\n'
+           << "key_column_comparisons=" << stats.key_column_comparisons << '\n';
+    print_sort_metrics(report, stats);
+    report << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
+           << "bytes_read=" << stats.bytes_read << '\n'
+           << "bytes_written=" << stats.bytes_written << '\n'
+           << "PASS: " << arguments.mode << '\n';
+    std::cout << report.str();
+}
+
 }
 
 int main(int argc, char* argv[]) {
     const std::string_view mode = argc >= 2 ? argv[1] : "sort";
+    const bool query = mode == "query-5" || mode == "query-6";
+    const auto query_arguments = query ? parse_query_arguments(mode, argc, argv) : std::nullopt;
     const bool valid_arguments = mode == "file-demo" ? argc == 3 :
-                                 mode == "file-sort" ? argc == 4 : argc <= 2;
+                                 mode == "file-sort" ? argc == 4 :
+                                 query ? query_arguments.has_value() : argc <= 2;
     if (!valid_arguments) {
-        std::cerr << "Incorrect number of arguments\n";
+        std::cerr << (query ? "Invalid query arguments\n" : "Incorrect number of arguments\n");
         print_usage(std::cerr);
         return 2;
     }
@@ -263,13 +393,15 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     if (mode != "scan" && mode != "sort" && mode != "witness" &&
-        mode != "file-demo" && mode != "file-sort") {
+        mode != "file-demo" && mode != "file-sort" && !query) {
         std::cerr << "Unknown command: " << mode << '\n';
         print_usage(std::cerr);
         return 2;
     }
     try {
-        if (mode == "file-demo") {
+        if (query) {
+            run_query(*query_arguments);
+        } else if (mode == "file-demo") {
             run_file_demo(argv[2]);
         } else if (mode == "file-sort") {
             rqe::ExecutionContext context{rqe::project::make_execution_options()};
