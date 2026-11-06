@@ -173,7 +173,9 @@ public:
                 if (context_.memory().remaining_bytes() < required) {
                     // Rows held below this sort, such as a finished sort feeding a join, move to temporary storage before this sort spills its own.
                     const std::size_t deficit = required - context_.memory().remaining_bytes();
-                    if (child_->release_memory(std::max(deficit, limit / 8)) > 0) {
+                    if (const std::size_t released = child_->release_memory(std::max(deficit, limit / 8)); released > 0) {
+                        // The baseline drops too, so growth beyond it still measures this batch's bytes per row.
+                        opened_used_ -= std::min(opened_used_, released);
                         continue;
                     }
                     if (rows_.empty()) {
@@ -450,7 +452,7 @@ private:
         }
     }
 
-    // Rows still in memory join the final merge unwritten, so input just beyond memory writes about its excess rather than everything.
+    // Rows still in memory join the final merge unwritten, so input just beyond memory writes only part of itself rather than everything.
     // As many of them spill as runs already hold, so a sort far beyond memory keeps none while its consumer and siblings run.
     void finish_run_formation(std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
         sort_batch();
@@ -633,7 +635,7 @@ private:
         return buffer;
     }
 
-    // Resident rows remain only when every run merges with them in one step, so only an all-run merge plans further.
+    // Resident rows remain only when every run merges with them in one step, so intermediate merges arise only without them.
     void start_merge(std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
         std::size_t buffer = final_merge_buffer(io_buffer_bytes, headroom_bytes);
         // Below the floor buffers shrink only as far as a two-way merge needs.

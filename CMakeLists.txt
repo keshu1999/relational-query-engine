@@ -12,7 +12,7 @@ endif()
 project(
     relational-query-engine
     VERSION 0.1.0
-    DESCRIPTION "A relational database query execution engine built with composable iterators, adaptive external sorting, aggregation, and join operators."
+    DESCRIPTION "A relational query execution engine built from composable iterators: external merge sort, grouping, merge joins and verifying witnesses."
     LANGUAGES CXX
 )
 

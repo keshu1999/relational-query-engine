@@ -21,7 +21,7 @@ struct MergeMetrics {
 
 // Measurements of one Sort pass, registered when open() succeeds.
 // output_rows and collapsed_rows grow while the consumer streams and are final only after exhaustion.
-// Initial runs are the spilled parts of batches; in_memory_rows counts rows sorted and merged without ever being written.
+// Initial runs are the spilled parts of batches and of rows held after open(); in_memory_rows counts rows never written.
 // With in-sort grouping, collapsed_rows counts rows absorbed into an earlier tied row, so input_rows equals output_rows plus collapsed_rows at exhaustion.
 struct SortMetrics {
     // The lists keep their first entries; the totals below stay exact.

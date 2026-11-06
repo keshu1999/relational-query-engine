@@ -198,7 +198,7 @@ void require_closed_after_failure(Iterator& iterator, const char* message) {
 }
 
 void test_final_merge_failure_requires_close() {
-    // Key 500's two values sit in the first and last runs, so their SUM overflows only while the final merge streams.
+    // Key 500's two values are the first and last input rows, so they meet, and their SUM overflows, only while the final merge streams.
     rqe::test::TemporaryDirectory directory;
     Schema schema{{{"k", DataType::Int64}, {"v", DataType::Int64}}};
     std::vector<Row> rows{Row{{Value{500}, Value{std::numeric_limits<std::int64_t>::max()}}}};

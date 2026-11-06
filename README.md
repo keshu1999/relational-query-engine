@@ -50,16 +50,13 @@ The engine is under development; SQL parsing and the extra-credit features
 multi-tier sorting) are not yet available.
 
 Memory accounting covers rows, sort buffers, run descriptors and their paths, an
-estimate of each open run file's bookkeeping (about 800 bytes), join groups, and
-witness state. Plan and iterator objects, schemas held by operators, and the
-reported statistics are not charged; per-run statistics lists keep their first
-1,024 entries, with exact totals. A sort rejects rows too large to guarantee a
-two-way merge: measured limits are about 12% of a 16 KiB budget, 14% of 32 KiB,
-and 19-20% from 64 KiB up. Measured over generated inputs of 0 to 1,000 rows in
-steps of 25 and 1,500 to 20,000 rows, queries 5 and 6 run from 16 KiB, queries
-1-3 from 32 KiB, and query 4, with four sorts and two joins live at once, from
-64 KiB. Below those floors some sizes fail with `bad_alloc`, because the merge
-readers of a join's two sorts and the witnesses' retained rows no longer fit.
+estimate of each open run file's bookkeeping, join groups, and witness state.
+Plan and iterator objects, schemas held by operators, and the reported
+statistics are not charged; per-run statistics lists are capped while their
+totals stay exact. A sort rejects rows too large to guarantee a two-way merge,
+and budgets of a few tens of KiB can fail with `bad_alloc` in queries that keep
+several sorts open at once, because their merge readers and the witnesses'
+retained rows no longer fit.
 
 ## Build
 
@@ -124,10 +121,8 @@ counts and sizes, resident rows, merges, fan-ins, peak memory, and bytes moved.
 `sort-sweep MEMORY_BYTES [DISTRIBUTION] [single|compound] [MAX_ROWS]` searches
 for the largest input sorted entirely in memory and the largest merged in one
 step (up to MAX_ROWS, default 200,000), then tabulates sorts on both sides of
-each. At 1 MiB, for example, 2,744 rows sort in memory; one more row writes
-848 rows and merges 1,897 from memory; writes reach the whole input at about
-twice that size, and beyond tiny inputs comparisons stay within about 1.02-1.10
-times log2(N!) for random keys.
+each, so the table shows whether rows written, merges, and comparisons per
+log2(N!) change smoothly across both boundaries.
 
 Run the file pipeline with new output paths:
 
@@ -170,17 +165,31 @@ generates input of that size under the given budget (at most `MEMORY_SIZE`)
 and prints the sort measurements, so small budgets show spilled runs and
 intermediate merges.
 
-Use `make test-grouping` for distinct/grouping tests, `make test-join` for
-merge join and set operation tests, `make test-queries` for the query plan
-tests, and `make test-storage` for codec, run-file, scan, and result-writing
-tests. Use `make help` for additional build and test commands.
+Run the tests by area:
+
+```sh
+make test           # everything
+make test-unit      # unit tests of every component
+make test-sort      # comparator, merge sort, loser tree, Sort, and sort driver
+make test-grouping  # distinct and grouping in Sort and InStream, with witnesses
+make test-join      # MergeJoin joins and set operations, with witnesses
+make test-witness   # input/output witnesses, including tampered results
+make test-queries   # the six query plan tests and the query driver checks
+make test-query-4   # one query's own test file (test-query-1 to test-query-6)
+make test-storage   # row codec, run files, file scan, and result writing
+make test-driver    # Test.exe commands, outputs, and exit codes
+```
+
+`make help` lists every target and the `BUILD_DIR`, `BUILD_TYPE`, and `JOBS`
+options.
 
 ## Configuration
 
 `include/rqe/config/execution_defaults.hpp` sets the generic execution budget
 (64 MiB). The example driver uses `include/MemHierarchy.h` through the project
 options helper, which defaults to and caps project budgets at `MEMORY_SIZE`
-(100 MB). Smaller budgets can be supplied through the C++ options API.
+(100 MB). Smaller budgets come from the driver's `MEMORY_BYTES` argument or the
+C++ options API.
 
 `MemHierarchy.h` also records cache and SSD/HDD parameters. Modeled I/O buffers
 are 256 KiB for SSD and 4 MiB for HDD; the file examples use the SSD buffer size.

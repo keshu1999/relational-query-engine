@@ -250,9 +250,12 @@ set_tests_properties(
     PROPERTIES LABELS "unit"
 )
 set_tests_properties(row_comparator merge_sort loser_tree sort_metrics sort_operator PROPERTIES LABELS "unit;sort")
-set_tests_properties(group_reducer in_stream_operator witness_grouping PROPERTIES LABELS "unit;grouping")
+set_tests_properties(group_reducer in_stream_operator PROPERTIES LABELS "unit;grouping")
+set_tests_properties(witness_operator PROPERTIES LABELS "unit;witness")
+set_tests_properties(witness_grouping PROPERTIES LABELS "unit;grouping;witness")
 set_tests_properties(sort_grouping PROPERTIES LABELS "unit;sort;grouping")
-set_tests_properties(merge_join_operator witness_join PROPERTIES LABELS "unit;join")
+set_tests_properties(merge_join_operator PROPERTIES LABELS "unit;join")
+set_tests_properties(witness_join PROPERTIES LABELS "unit;join;witness")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer PROPERTIES LABELS "unit;storage")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)

@@ -52,7 +52,7 @@ void print_usage(std::ostream& output) {
            << "       Test.exe query-6 [in-sort|in-stream] [ROWS MEMORY_BYTES]\n"
            << "File commands use (key INT64, label STRING); OUTPUT must not exist.\n"
            << "Default: sort. Demos use four fixed rows and verify their output.\n"
-           << "sort calls the standalone helper; witness uses the Sort iterator.\n"
+           << "sort without ROWS calls the standalone helper; witness uses the Sort iterator.\n"
            << "These are small in-memory demos, not budget or external-sort tests.\n"
            << "sort with ROWS generates sort_input(key, seq, payload) and sorts it under\n"
            << "MEMORY_BYTES (at most MEMORY_SIZE); DISTRIBUTION is random (default),\n"
@@ -569,7 +569,7 @@ std::string format_row(const rqe::Row& row) {
     return line;
 }
 
-// Generated runs use three enrollments per student and one course per twenty students.
+// Generated inputs hold three enrollments per student and one course per twenty students, at least ten.
 std::unique_ptr<rqe::Plan> build_query(const QueryArguments& arguments, const rqe::queries::QueryOptions& options) {
     namespace queries = rqe::queries;
     const auto scan = [](rqe::Schema schema, std::vector<rqe::Row> rows) -> std::unique_ptr<rqe::Plan> {

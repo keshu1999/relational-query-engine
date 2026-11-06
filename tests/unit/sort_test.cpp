@@ -480,7 +480,8 @@ void test_join_inputs_share_memory() {
         SortPlan alone{std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{1}}};
         auto iterator = alone.make_iterator(probe);
         iterator->open();
-        require(probe.memory().used_bytes() > budget / 2, "one input does not need most of the budget");
+        require(probe.memory().used_bytes() > budget / 2 && probe.stats().sort_metrics.back().initial_run_count == 0,
+                "one input does not fit in memory while needing most of the budget");
         iterator->close();
     }
     ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};

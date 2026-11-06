@@ -6,7 +6,7 @@ BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-queries test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort sort-spill sort-sweep query-1 query-2 query-3 query-4 query-5 query-6 test-join help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort sort-spill sort-sweep query-1 query-2 query-3 query-4 query-5 query-6 help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -29,8 +29,15 @@ test-grouping: all
 test-join: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L join --output-on-failure
 
+test-witness: all
+	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L witness --output-on-failure
+
 test-queries: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L queries --output-on-failure
+
+# Each query plan's own test file, for example make test-query-4.
+test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6: test-query-%: all
+	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -R "^query_$*$$" --output-on-failure
 
 test-storage: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L storage --output-on-failure
@@ -91,10 +98,12 @@ help:
 	  'make query-6      Run count(distinct A) group by B, in-stream and in-sort' \
 	  'make test         Run all tests' \
 	  'make test-unit    Run unit tests' \
-	  'make test-sort    Run comparator, merge-sort, loser-tree, and Sort tests' \
+	  'make test-sort    Run comparator, merge-sort, loser-tree, Sort, and sort driver tests' \
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
 	  'make test-join    Run MergeJoin, set operation, and join witness tests' \
-	  'make test-queries Run the query plan tests' \
+	  'make test-witness Run the input/output witness tests' \
+	  'make test-queries Run the six query plan tests and the query driver checks' \
+	  'make test-query-N Run query N'"'"'s own test file (N = 1 to 6)' \
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
 	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2' \
