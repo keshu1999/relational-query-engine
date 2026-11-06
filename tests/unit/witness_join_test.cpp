@@ -196,6 +196,81 @@ void test_join_corruptions_are_detected() {
     }
 }
 
+// Both inputs witnessed around one MergeJoin over pre-sorted rows, with an optional rewrite of the join output.
+std::unique_ptr<Plan> witnessed_rows(Schema schema, std::vector<Row> left, std::vector<Row> right, MergeJoinMode mode,
+                                     rqe::test::RewritePlan::Rewrite rewrite = nullptr) {
+    const SortKey key{KeyColumn{0}};
+    auto state = std::make_shared<WitnessState>();
+    std::unique_ptr<Plan> plan = std::make_unique<MergeJoinPlan>(
+        std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, std::move(left)), state, WitnessRole::Input),
+        std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, std::move(right)), state,
+                                      WitnessRole::RightInput),
+        key, key, mode);
+    if (rewrite) {
+        plan = std::make_unique<rqe::test::RewritePlan>(std::move(plan), std::move(rewrite));
+    }
+    return std::make_unique<WitnessPlan>(std::move(plan), state, WitnessCheck::join(mode, key, key));
+}
+
+void test_repairing_within_a_group_is_detected() {
+    // The correct pairs are (a,x), (a,y), (b,x), (b,y); emitting (a,x), (a,x), (b,y), (b,y) keeps every row's frequency.
+    Schema schema{{{"k", DataType::Int64}, {"v", DataType::String}}};
+    const std::vector<Row> left{Row{{Value{1}, Value{"a"}}}, Row{{Value{1}, Value{"b"}}}};
+    const std::vector<Row> right{Row{{Value{1}, Value{"x"}}}, Row{{Value{1}, Value{"y"}}}};
+    for (const auto mode : {MergeJoinMode::Inner, MergeJoinMode::LeftOuter, MergeJoinMode::FullOuter}) {
+        ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+        require(drain(*witnessed_rows(schema, left, right, mode), context) == 4, "correct pairing was rejected");
+        require_detected(*witnessed_rows(schema, left, right, mode, [](std::size_t index, Row& row) {
+            if (index == 1) {
+                row.set_value(3, Value{"x"});
+            } else if (index == 2) {
+                row.set_value(3, Value{"y"});
+            }
+        }), context, "joined pairs");
+    }
+}
+
+void test_full_outer_all_null_rows() {
+    // Entirely NULL rows never match, so each side's appears padded, and the output alone cannot tell which side it came from.
+    Schema single{{{"k", DataType::Int64, true}}};
+    const Row null_row{{Value::null(DataType::Int64)}};
+    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    require(drain(*witnessed_rows(single, {null_row}, {null_row}, MergeJoinMode::FullOuter), context) == 2,
+            "valid full outer join of NULL keys was rejected");
+
+    Schema pair{{{"k", DataType::Int64, true}, {"v", DataType::String, true}}};
+    const Row all_null{{Value::null(DataType::Int64), Value::null(DataType::String)}};
+    const std::vector<Row> left{Row{{Value{1}, Value{"a"}}}, Row{{Value::null(DataType::Int64), Value{"b"}}}, all_null};
+    const std::vector<Row> right{Row{{Value{1}, Value{"x"}}}, all_null, all_null};
+    require(drain(*witnessed_rows(pair, left, right, MergeJoinMode::FullOuter), context) == 5,
+            "valid full outer join with all-NULL rows was rejected");
+    require_detected(*witnessed_rows(pair, left, right, MergeJoinMode::FullOuter, [](std::size_t index, Row& row) {
+        if (index == 4) {
+            row.set_value(2, Value{std::int64_t{7}});
+        }
+    }), context, "unmatched rows");
+}
+
+void test_skewed_keys_keep_the_witness_bounded() {
+    // Two thousand keys below the other side's only key must be settled as unmatched while they stream, not queued.
+    // Single-column rows let the set operations, whose keys must cover every column, share the fixture.
+    Schema schema{{{"k", DataType::Int64}}};
+    std::vector<Row> many;
+    for (int key = 0; key < 2000; key++) {
+        many.push_back(Row{{Value{key}}});
+    }
+    const std::vector<Row> one{Row{{Value{3000}}}};
+    for (const auto mode : {MergeJoinMode::Inner, MergeJoinMode::FullOuter, MergeJoinMode::LeftAnti,
+                            MergeJoinMode::Union}) {
+        for (const bool many_on_left : {true, false}) {
+            ExecutionContext context{ExecutionOptions{16384, ".", 42, false}};
+            auto plan = many_on_left ? witnessed_rows(schema, many, one, mode) : witnessed_rows(schema, one, many, mode);
+            (void)drain(*plan, context);
+            require(context.memory().peak_bytes() <= 4096, "skewed join witness held completed groups in memory");
+        }
+    }
+}
+
 void test_missing_right_witness_is_reported() {
     ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
     require_detected(*witnessed_join(MergeJoinMode::Inner, SortKey{KeyColumn{0}}, std::nullopt, false), context,
@@ -251,6 +326,9 @@ int main() {
         {"correct joins pass", test_correct_joins_pass},
         {"spilled group passes within budget", test_spilled_group_passes_within_budget},
         {"join corruptions are detected", test_join_corruptions_are_detected},
+        {"re-pairing within a group is detected", test_repairing_within_a_group_is_detected},
+        {"full outer all-NULL rows", test_full_outer_all_null_rows},
+        {"skewed keys keep the witness bounded", test_skewed_keys_keep_the_witness_bounded},
         {"missing right witness is reported", test_missing_right_witness_is_reported},
         {"filter witness", test_filter_witness},
         {"validation", test_validation},

@@ -117,6 +117,32 @@ void test_unsorted_input_is_rejected() {
     require(context.memory().used_bytes() == 0, "rejected input leaked memory");
 }
 
+// After a failure the iterator must refuse to continue until it is closed, rather than emit rows from partial state.
+void require_closed_after_failure(Iterator& iterator, const char* message) {
+    Row row;
+    try {
+        (void)iterator.next(row);
+        throw std::runtime_error("a further next() succeeded after a failure");
+    } catch (const std::logic_error& error) {
+        require(std::string{error.what()}.find("must be closed") != std::string::npos, message);
+    }
+}
+
+void test_failure_requires_close() {
+    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    InStreamPlan plan{scan({row(Value{2}, Value{1}, "x"), row(Value{1}, Value{1}, "y"), row(Value{3}, Value{1}, "z")}),
+                      SortKey{KeyColumn{0}}, Grouping::distinct()};
+    auto iterator = plan.make_iterator(context);
+    for (int pass = 0; pass < 2; pass++) {
+        iterator->open();
+        Row row;
+        require_throws<std::logic_error>([&] { (void)iterator->next(row); }, "unsorted input was accepted");
+        require_closed_after_failure(*iterator, "InStream continued after a failure");
+        iterator->close();
+    }
+    require(context.memory().used_bytes() == 0, "failed InStream leaked memory");
+}
+
 void test_lifecycle_and_validation() {
     require_throws<std::invalid_argument>([] {
         InStreamPlan plan{nullptr, SortKey{KeyColumn{0}}, Grouping::distinct()};
@@ -159,6 +185,7 @@ int main() {
         {"empty, single and constant input", test_empty_single_and_constant_input},
         {"compound descending key after sort", test_compound_descending_key_after_sort},
         {"unsorted input is rejected", test_unsorted_input_is_rejected},
+        {"failure requires close", test_failure_requires_close},
         {"lifecycle and validation", test_lifecycle_and_validation},
     });
 }

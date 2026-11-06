@@ -30,8 +30,10 @@ LoserTree::LoserTree(std::vector<std::unique_ptr<MergeSource>> sources,
 }
 
 std::size_t LoserTree::bookkeeping_bytes(std::size_t sources) noexcept {
+    // The tree also owns each source object, estimated at one small allocation apiece.
+    constexpr std::size_t source_object_bytes = 64;
     return sources * (sizeof(Row) + sizeof(std::size_t) + sizeof(unsigned char) +
-                      sizeof(std::unique_ptr<MergeSource>));
+                      sizeof(std::unique_ptr<MergeSource>) + source_object_bytes);
 }
 
 bool LoserTree::next(Row& output) {

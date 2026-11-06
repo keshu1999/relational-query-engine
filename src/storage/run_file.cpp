@@ -62,8 +62,9 @@ std::uint64_t checksum(std::span<const std::byte> bytes) {
 // One explicit budgeted buffer; stdio's data buffering is disabled.
 class BufferedFile {
 public:
+    // The owner's bookkeeping estimate is charged with the buffer and released with it when the file closes.
     BufferedFile(const std::filesystem::path& path, ExecutionContext& context,
-                 std::size_t buffer_bytes, bool writing)
+                 std::size_t buffer_bytes, bool writing, std::size_t metadata_bytes)
         : path_(path), context_(context), buffer_(BudgetAllocator<std::byte>{context.memory()}),
           writing_(writing) {
         if (buffer_bytes == 0 || path.empty() ||
@@ -83,6 +84,7 @@ public:
             throw std::invalid_argument("RunWriter requires an empty temporary file");
         }
         // Reserve memory before opening the file.
+        metadata_ = context.memory().reserve(metadata_bytes);
         buffer_.resize(buffer_bytes);
         errno = 0;
 #ifdef _WIN32
@@ -206,6 +208,7 @@ private:
         EncodedRow empty{buffer_.get_allocator()};
         buffer_.swap(empty);
         begin_ = end_ = 0;
+        metadata_.reset();
     }
 
     void flush() {
@@ -242,6 +245,7 @@ private:
 
     std::filesystem::path path_;
     ExecutionContext& context_;
+    MemoryReservation metadata_;
     EncodedRow buffer_;
     std::FILE* stream_ = nullptr;
     std::size_t begin_ = 0;
@@ -251,6 +255,18 @@ private:
     std::uint64_t transferred_ = 0;
     bool writing_;
 };
+
+// An estimate of what a reader or writer owns outside its data buffer while its file is open, each heap allocation padded for its header.
+std::size_t bookkeeping_bytes(std::size_t state_bytes, const Schema& schema, std::size_t path_length) noexcept {
+    constexpr std::size_t allocation_slack = 32;
+    constexpr std::size_t stdio_stream_bytes = 256;
+    std::size_t bytes = state_bytes + path_length + 1 + stdio_stream_bytes + 4 * allocation_slack +
+                        schema.column_count() * sizeof(Column);
+    for (std::size_t i = 0; i < schema.column_count(); i++) {
+        bytes += schema.column(i).name.size() + 1;
+    }
+    return bytes;
+}
 
 void write_header(BufferedFile& file, const Schema& schema) {
     file.write(magic);
@@ -293,7 +309,8 @@ void read_header(BufferedFile& file, const Schema& schema) {
 
 struct RunWriter::Impl {
     Impl(const TempRunFile& run, const Schema& supplied_schema, ExecutionContext& ctx, std::size_t size)
-        : schema(checked_schema(supplied_schema)), context(ctx), file(run.path(), ctx, size, true) {
+        : schema(checked_schema(supplied_schema)), context(ctx),
+          file(run.path(), ctx, size, true, RunWriter::metadata_bytes(supplied_schema, run.path().native().size())) {
         write_header(file, schema);
     }
     Schema schema;
@@ -303,6 +320,10 @@ struct RunWriter::Impl {
     bool finished = false;
     bool failed = false;
 };
+
+std::size_t RunWriter::metadata_bytes(const Schema& schema, std::size_t path_length) noexcept {
+    return bookkeeping_bytes(sizeof(Impl), schema, path_length);
+}
 
 RunWriter::RunWriter(const TempRunFile& file, const Schema& schema,
                      ExecutionContext& context, std::size_t buffer_bytes)
@@ -353,7 +374,8 @@ RunFileInfo RunWriter::finish() {
 
 struct RunReader::Impl {
     Impl(const std::filesystem::path& path, const Schema& supplied_schema, ExecutionContext& ctx, std::size_t size)
-        : schema(checked_schema(supplied_schema)), context(ctx), file(path, ctx, size, false) {
+        : schema(checked_schema(supplied_schema)), context(ctx),
+          file(path, ctx, size, false, RunReader::metadata_bytes(supplied_schema, path.native().size())) {
         read_header(file, schema);
         info.file_bytes = file.size();
     }
@@ -365,6 +387,10 @@ struct RunReader::Impl {
     bool closed = false;
     bool failed = false;
 };
+
+std::size_t RunReader::metadata_bytes(const Schema& schema, std::size_t path_length) noexcept {
+    return bookkeeping_bytes(sizeof(Impl), schema, path_length);
+}
 
 RunReader::RunReader(const std::filesystem::path& path, const Schema& schema,
                      ExecutionContext& context, std::size_t buffer_bytes)

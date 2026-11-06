@@ -3,11 +3,13 @@
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "common/file_helpers.hpp"
+#include "common/generated_scan.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -174,7 +176,7 @@ void test_external_sort_spills_merges_and_reopens() {
 
     // The input is several times larger than the budget, forcing several spilled runs, intermediate merges past the final fan-in, and a streamed merge.
     SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(input)), SortKey{KeyColumn{0}}};
-    ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
+    ExecutionContext context{ExecutionOptions{16384, ".", 42, false}};
     auto iterator = plan.make_iterator(context);
     iterator->open();
     require(context.stats().bytes_written > 0, "external sort did not spill runs");
@@ -190,7 +192,7 @@ void test_external_sort_spills_merges_and_reopens() {
                 "external sort lost stability or corrupted a payload");
     }
     require(!iterator->next(output) && !iterator->next(output), "external sort emitted extra rows");
-    require(context.memory().peak_bytes() <= 8192, "external sort exceeded its budget");
+    require(context.memory().peak_bytes() <= 16384, "external sort exceeded its budget");
 
     require(context.stats().sort_metrics.size() == 1, "external sort did not register metrics");
     const auto& metrics = context.stats().sort_metrics.back();
@@ -228,17 +230,17 @@ void test_external_sort_spills_merges_and_reopens() {
 void test_external_sort_duplicate_and_constant_keys() {
     Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
     std::vector<Row> input;
-    for (std::int64_t i = 0; i < 40; i++) {
+    for (std::int64_t i = 0; i < 80; i++) {
         input.push_back(Row{{Value{std::int64_t{7}},
                              Value{std::string(220, 'k') + std::to_string(i)}}});
     }
     SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(input)), SortKey{KeyColumn{0}}};
-    ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
+    ExecutionContext context{ExecutionOptions{16384, ".", 42, false}};
     auto iterator = plan.make_iterator(context);
     iterator->open();
     require(context.stats().bytes_written > 0, "constant-key input did not spill");
     Row output;
-    for (std::int64_t i = 0; i < 40; i++) {
+    for (std::int64_t i = 0; i < 80; i++) {
         require(iterator->next(output), "constant-key sort ended early");
         const auto* stored = std::get_if<ValueString>(&output.value(1).storage());
         const std::string payload = std::string(220, 'k') + std::to_string(i);
@@ -288,7 +290,7 @@ void require_output(Iterator& iterator, const ExpectedRows& expected) {
 void test_external_sort_skewed_row_sizes() {
     // The first case stresses decoding a large row mid-merge, and the second encoding one during a spill.
     struct Scenario { std::size_t budget; int count; std::size_t small; std::size_t large; int large_every; };
-    for (const auto& scenario : {Scenario{16384, 600, 40, 2500, 30}, Scenario{65536, 3000, 60, 9000, 50}}) {
+    for (const auto& scenario : {Scenario{16384, 600, 40, 1750, 30}, Scenario{65536, 3000, 60, 9000, 50}}) {
         rqe::test::TemporaryDirectory directory;
         ExpectedRows expected;
         SortPlan plan{skewed_scan(scenario.count, scenario.small, scenario.large, scenario.large_every, expected),
@@ -329,6 +331,37 @@ void test_oversized_rows_fail_before_merging() {
     require(larger.memory().peak_bytes() <= 32768, "larger budget run exceeded its budget");
     iterator->close();
     require(std::filesystem::is_empty(directory.path()), "larger budget run left run files behind");
+}
+
+void test_many_runs_keep_metadata_bounded() {
+    // Hundreds of runs under 16 KiB exceed the run limit, so early merges must keep the charged run list inside the budget.
+    rqe::test::TemporaryDirectory directory;
+    constexpr std::size_t rows = 8000;
+    SortPlan plan{std::make_unique<rqe::test::GeneratedScanPlan>(
+                      Schema{{{"k", DataType::Int64}, {"s", DataType::String}}}, rows),
+                  SortKey{KeyColumn{0}}};
+    ExecutionContext context{ExecutionOptions{16384, directory.path(), 42, false}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row output;
+    std::size_t emitted = 0;
+    std::int64_t previous = std::numeric_limits<std::int64_t>::min();
+    while (iterator->next(output)) {
+        const auto key = std::get<std::int64_t>(output.value(0).storage());
+        require(previous <= key, "many-run sort output is out of order");
+        previous = key;
+        emitted++;
+    }
+    iterator->close();
+    output = Row{};
+    const auto& metrics = context.stats().sort_metrics.back();
+    require(emitted == rows && metrics.initial_run_rows == rows, "many-run sort lost rows");
+    require(metrics.initial_run_count >= 100 && metrics.initial_run_count == metrics.initial_runs.size(),
+            "many-run sort did not write the expected runs");
+    require(metrics.intermediate_merge_count >= metrics.initial_run_count / 4, "run formation never merged early");
+    require(context.memory().peak_bytes() <= 16384, "charged run metadata exceeded the budget");
+    require(context.memory().used_bytes() == 0, "many-run sort leaked memory");
+    require(std::filesystem::is_empty(directory.path()), "many-run sort left run files behind");
 }
 
 struct Probe { int closes = 0; bool fail_close = false; bool fail_open = false; };
@@ -384,6 +417,7 @@ int main() {
         {"external sort duplicate and constant keys", test_external_sort_duplicate_and_constant_keys},
         {"external sort skewed row sizes", test_external_sort_skewed_row_sizes},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
+        {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"plan validation and lifetime", test_plan_validation_and_lifetime},
         {"child failure cleanup", test_child_failure_cleanup},
     });

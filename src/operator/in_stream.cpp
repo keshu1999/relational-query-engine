@@ -31,6 +31,27 @@ public:
         if (!is_open_) {
             throw std::logic_error("InStream iterator is not open");
         }
+        if (failed_) {
+            throw std::logic_error("InStream iterator must be closed after a failure");
+        }
+        // A failure can leave a half-combined group or a consumed row behind, so continuing would emit wrong groups.
+        try {
+            return next_group(output);
+        } catch (...) {
+            failed_ = true;
+            throw;
+        }
+    }
+
+    void close() override {
+        pending_.reset();
+        is_open_ = false;
+        failed_ = false;
+        child_->close();
+    }
+
+private:
+    bool next_group(Row& output) {
         Row row;
         while (child_->next(row)) {
             Row incoming = reducer_->initialize(std::move(row), context_.memory());
@@ -59,13 +80,6 @@ public:
         return true;
     }
 
-    void close() override {
-        pending_.reset();
-        is_open_ = false;
-        child_->close();
-    }
-
-private:
     std::unique_ptr<Iterator> child_;
     std::shared_ptr<const GroupReducer> reducer_;
     RowComparator comparator_;
@@ -73,6 +87,7 @@ private:
     // The group currently being combined, in intermediate form.
     std::optional<Row> pending_;
     bool is_open_ = false;
+    bool failed_ = false;
 };
 
 }

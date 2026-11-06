@@ -21,7 +21,7 @@ struct RunFileInfo {
 
 // Requires an empty temporary file; its owner and context must outlive the writer.
 // External file mutation is unsupported.
-// Buffers/encoded rows use the context budget; schema/path/stdio metadata do not.
+// Buffers, encoded rows and an estimate of the writer's own bookkeeping use the context budget.
 class RunWriter {
 public:
     RunWriter(const TempRunFile& file, const Schema& schema,
@@ -29,6 +29,9 @@ public:
     ~RunWriter();
     RunWriter(const RunWriter&) = delete;
     RunWriter& operator=(const RunWriter&) = delete;
+
+    // Bytes a writer charges for its state, schema copy, path and C stream, for memory planning.
+    [[nodiscard]] static std::size_t metadata_bytes(const Schema& schema, std::size_t path_length) noexcept;
 
     // A failed append/finish makes this writer terminal and releases its buffers.
     void append(const Row& row);
@@ -43,6 +46,7 @@ private:
 
 // Caller keeps the file immutable/alive and context alive throughout reading.
 // Errors: invalid_argument (format), filesystem_error (I/O), bad_alloc (budget).
+// Buffers, decoded rows and an estimate of the reader's own bookkeeping use the context budget.
 class RunReader {
 public:
     RunReader(const std::filesystem::path& path, const Schema& schema,
@@ -50,6 +54,9 @@ public:
     ~RunReader();
     RunReader(const RunReader&) = delete;
     RunReader& operator=(const RunReader&) = delete;
+
+    // Bytes a reader charges for its state, schema copy, path and C stream, for memory planning.
+    [[nodiscard]] static std::size_t metadata_bytes(const Schema& schema, std::size_t path_length) noexcept;
 
     // Preserves output on EOF or failure, and repeated normal EOF returns false.
     // EOF verifies the footer, counts and trailing bytes, then releases the file and buffers.

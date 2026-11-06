@@ -30,7 +30,7 @@ public:
     LoserTree(std::vector<std::unique_ptr<MergeSource>> sources,
               const RowComparator& comparator, MemoryBudget& memory);
 
-    // Bytes the constructor reserves for this many sources, for merge planning.
+    // Bytes the constructor reserves for this many sources and their source objects, for merge planning.
     [[nodiscard]] static std::size_t bookkeeping_bytes(std::size_t sources) noexcept;
 
     // Streams the merged order.

@@ -23,21 +23,32 @@ optimization planned for later development.
   outer; left/right semi and anti joins; and intersection, union, and
   difference with DISTINCT semantics. Joins never match NULL keys, and a
   many-to-many key group that outgrows memory is replayed from a run file.
-- Input/output witnesses that verify each operator's result at end of input:
-  sort order with probabilistic row preservation; distinct/grouping key
-  uniqueness, key-set bit-vector filters, and reconciled aggregates; filter
-  output against qualifying input rows; and join pairs, unmatched rows,
-  semi/anti rows, and set rows predicted from both inputs' key groups.
+- Input/output witnesses that verify each operator's result at end of input,
+  using fingerprints, so a mismatch proves an error and a match is strong
+  probabilistic evidence:
+  - Sort: key order and preservation of every input row.
+  - Distinct and grouping: strictly increasing keys, equal input and output key
+    sets, `COUNT(*)`, `COUNT`, and integer `SUM` per group, and `MIN`/`MAX`
+    values that occur in their group. Floating-point `SUM` and `AVG`, and
+    whether `MIN`/`MAX` are the extremes, are left to the oracle tests.
+  - Filter: output equal to the input rows that satisfy the predicate.
+  - MergeJoin: joined pairs (including which rows pair with which), unmatched
+    rows, semi/anti rows, and set rows, predicted from both inputs' key groups.
 - Runnable query plans 1-6, each with its own test file.
 - Persistent binary results with checked completion and no-overwrite publication.
 
 The engine is under development; SQL parsing and the extra-credit features
 (read-ahead, offset-value coding, cache-sized runs, adaptive sorting, hash join,
-multi-tier sorting) are not yet available. Execution budgets cover row, sort,
-run-file, join-group, and witness allocations; complete query-wide memory
-accounting is still in progress.
-Each row must be much smaller than the memory budget: at small budgets, rows of
-about a fifth of the budget or more are rejected before merging begins.
+multi-tier sorting) are not yet available.
+
+Memory accounting covers rows, sort buffers, run descriptors and their paths, an
+estimate of each open run file's bookkeeping (about 800 bytes), join groups, and
+witness state. Plan and iterator objects, schemas held by operators, and the
+reported statistics are not charged; per-run statistics lists keep their first
+1,024 entries, with exact totals. A sort rejects rows too large to guarantee a
+two-way merge: measured limits are about 12% of a 16 KiB budget, 14% of 32 KiB,
+and 19-20% from 64 KiB up. Queries 1-3, 5, and 6 run from 16 KiB and query 4,
+with four sorts and two joins live at once, from 64 KiB, whatever the input size.
 
 ## Build
 

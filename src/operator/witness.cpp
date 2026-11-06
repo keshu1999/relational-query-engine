@@ -188,16 +188,34 @@ struct WitnessState::JoinFacts {
         bool null_key = false;
         std::uint64_t key_hash = 0;
         Summary rows{};
+        // Sum of the rows' pair factors, whose product across two matched groups predicts every pairing at once.
+        std::uint64_t factor_sum = 0;
+        std::uint64_t all_null_rows = 0;
     };
 
-    // Count of joined pairs and modular sums of their key hashes and of their left and right halves' fingerprints.
+    // Count of joined pairs and modular sums of their key hashes, their halves' fingerprints, and the products of their halves' pair factors.
+    // The product sum ties each left row to its partners, so re-pairing rows within a group changes it even when every row keeps its frequency.
     struct Pairs {
         std::uint64_t count = 0;
         std::uint64_t key_sum = 0;
         std::uint64_t left_sum = 0;
         std::uint64_t right_sum = 0;
+        std::uint64_t product_sum = 0;
         bool operator==(const Pairs&) const = default;
     };
+
+    // A side-specific odd remix of a row fingerprint, so pair products stay invertible and the two halves cannot trade places.
+    static std::uint64_t pair_factor(int side, std::uint64_t row_fingerprint) noexcept {
+        return mix(row_fingerprint + (side == 0 ? 0x9e3779b97f4a7c15ULL : 0xc2b2ae3d27d4eb4fULL)) | 1;
+    }
+
+    // Removes rows that all share one fingerprint from a summary.
+    static Summary without(Summary summary, std::uint64_t rows, std::uint64_t row_fingerprint) noexcept {
+        summary.count -= rows;
+        summary.sum -= rows * row_fingerprint;
+        summary.sum_of_squares -= rows * row_fingerprint * row_fingerprint;
+        return summary;
+    }
 
     explicit JoinFacts(std::shared_ptr<const WitnessCheck> join_check) : check(std::move(join_check)) {}
 
@@ -219,18 +237,23 @@ struct WitnessState::JoinFacts {
 
     // Adds one input row, completing that side's previous group when the key changes.
     void add_input(int side, const Row& row, const RowComparator& order, MemoryBudget& budget) {
-        if (open[side] && order.compare(open[side]->first, row) == 0) {
-            add(open[side]->rows, fingerprint(row));
-            return;
-        }
-        if (open[side]) {
-            completed[side].push_back(std::move(*open[side]));
-            open[side].reset();
+        if (!open[side] || order.compare(open[side]->first, row) != 0) {
+            if (open[side]) {
+                completed[side].push_back(std::move(*open[side]));
+                open[side].reset();
+            }
+            open[side] = Group{row.clone(budget), key_has_null(row, key(side), 0),
+                               normalized_key_hash(row, key(side), 0)};
             resolve();
         }
-        Group group{row.clone(budget), key_has_null(row, key(side), 0), normalized_key_hash(row, key(side), 0), {}};
-        add(group.rows, fingerprint(row));
-        open[side] = std::move(group);
+        const auto row_fingerprint = fingerprint(row);
+        auto& group = *open[side];
+        add(group.rows, row_fingerprint);
+        group.factor_sum += pair_factor(side, row_fingerprint);
+        if (columns_all_null(row, 0, row.column_count())) {
+            group.all_null_rows++;
+            all_null_fingerprint[side] = row_fingerprint;
+        }
     }
 
     void end_input(int side) {
@@ -242,7 +265,21 @@ struct WitnessState::JoinFacts {
         resolve();
     }
 
-    // Groups resolve in key order: a group is unmatched once the other side has moved past its key or ended.
+    // True when the other side can no longer produce a group matching this completed one.
+    // That holds once the other side has ended or its open group's key is beyond this group's, and immediately for a NULL join key, so completed groups never pile up waiting.
+    [[nodiscard]] bool settled_unmatched(int side, const Group& group) const {
+        const int other = 1 - side;
+        if (ended[other] || (!is_set_operation(check->join_mode) && group.null_key)) {
+            return true;
+        }
+        if (!open[other] || !cross) {
+            return false;
+        }
+        return side == 0 ? cross->compare(group.first, open[other]->first) < 0
+                         : cross->compare(open[other]->first, group.first) > 0;
+    }
+
+    // Groups resolve in key order, as the operator merges them, and as early as each outcome is certain.
     void resolve() {
         if (!cross && schemas[0] && schemas[1]) {
             cross.emplace(*schemas[0], key(0), *schemas[1], key(1), stats);
@@ -252,6 +289,9 @@ struct WitnessState::JoinFacts {
             auto& left = completed[0];
             auto& right = completed[1];
             if (!left.empty() && !right.empty()) {
+                if (!cross) {
+                    throw std::logic_error("Join witness inputs did not both register their schemas");
+                }
                 int order = cross->compare(left.front().first, right.front().first);
                 if (order == 0 && sql_equality && left.front().null_key) {
                     order = -1;
@@ -263,9 +303,9 @@ struct WitnessState::JoinFacts {
                 } else {
                     resolve_matched();
                 }
-            } else if (!left.empty() && ended[1]) {
+            } else if (!left.empty() && settled_unmatched(0, left.front())) {
                 resolve_unmatched(0);
-            } else if (!right.empty() && ended[0]) {
+            } else if (!right.empty() && settled_unmatched(1, right.front())) {
                 resolve_unmatched(1);
             } else {
                 break;
@@ -284,6 +324,7 @@ struct WitnessState::JoinFacts {
         expected_pairs.key_sum += left.key_hash * left_rows * right_rows;
         expected_pairs.left_sum += right_rows * left.rows.sum;
         expected_pairs.right_sum += left_rows * right.rows.sum;
+        expected_pairs.product_sum += left.factor_sum * right.factor_sum;
         add(matched[0], left.rows);
         add(matched[1], right.rows);
         if (check->join_mode == MergeJoinMode::Intersect || check->join_mode == MergeJoinMode::Union) {
@@ -295,6 +336,7 @@ struct WitnessState::JoinFacts {
         const Group group = std::move(completed[side].front());
         completed[side].pop_front();
         add(unmatched[side], group.rows);
+        unmatched_all_null[side] += group.all_null_rows;
         const auto mode = check->join_mode;
         if (mode == MergeJoinMode::Union || (mode == MergeJoinMode::Except && side == 0)) {
             add(distinct, group.key_hash);
@@ -338,8 +380,14 @@ struct WitnessState::JoinFacts {
             }
             output_pairs.count++;
             output_pairs.key_sum += normalized_key_hash(row, key(0), 0);
-            output_pairs.left_sum += fingerprint_columns(row, 0, left_columns);
-            output_pairs.right_sum += fingerprint_columns(row, left_columns, right_columns);
+            const auto left_fingerprint = fingerprint_columns(row, 0, left_columns);
+            const auto right_fingerprint = fingerprint_columns(row, left_columns, right_columns);
+            output_pairs.left_sum += left_fingerprint;
+            output_pairs.right_sum += right_fingerprint;
+            output_pairs.product_sum += pair_factor(0, left_fingerprint) * pair_factor(1, right_fingerprint);
+        } else if (keeps_left && keeps_right && columns_all_null(row, 0, left_columns + right_columns)) {
+            // An entirely NULL full outer row may be a padded all-NULL row from either side, so it is reconciled only by count.
+            output_all_null++;
         } else if (keeps_left && columns_all_null(row, left_columns, right_columns)) {
             add(output_unmatched[0], fingerprint_columns(row, 0, left_columns));
         } else if (keeps_right && columns_all_null(row, 0, left_columns)) {
@@ -371,8 +419,17 @@ struct WitnessState::JoinFacts {
         }
         const bool keeps_left = mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::FullOuter;
         const bool keeps_right = mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
-        if ((keeps_left && !(output_unmatched[0] == unmatched[0])) ||
-            (keeps_right && !(output_unmatched[1] == unmatched[1]))) {
+        auto expected_left = unmatched[0];
+        auto expected_right = unmatched[1];
+        if (mode == MergeJoinMode::FullOuter) {
+            expected_left = without(expected_left, unmatched_all_null[0], all_null_fingerprint[0]);
+            expected_right = without(expected_right, unmatched_all_null[1], all_null_fingerprint[1]);
+            if (output_all_null != unmatched_all_null[0] + unmatched_all_null[1]) {
+                throw std::runtime_error("Witness unmatched rows do not match the inputs");
+            }
+        }
+        if ((keeps_left && !(output_unmatched[0] == expected_left)) ||
+            (keeps_right && !(output_unmatched[1] == expected_right))) {
             throw std::runtime_error("Witness unmatched rows do not match the inputs");
         }
     }
@@ -394,6 +451,10 @@ struct WitnessState::JoinFacts {
     Summary distinct{};
     Summary output_unmatched[2]{};
     Summary output_rows{};
+    // Entirely NULL rows of one side share a fingerprint, recorded here, and are counted separately for full outer joins.
+    std::uint64_t all_null_fingerprint[2]{};
+    std::uint64_t unmatched_all_null[2]{};
+    std::uint64_t output_all_null = 0;
 };
 
 WitnessState::WitnessState() = default;

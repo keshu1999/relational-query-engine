@@ -137,36 +137,27 @@ void print_sort_metrics(std::ostream& output, const rqe::ExecutionStats& stats) 
     }
     const auto& metrics = stats.sort_metrics.back();
     output << "sort_input_rows=" << metrics.input_rows << '\n'
-              << "sort_output_rows=" << metrics.output_rows << '\n'
-              << "log2_input_factorial=" << rqe::log2_factorial(metrics.input_rows) << '\n'
-              << "in_memory_rows=" << metrics.in_memory_rows << '\n'
-              << "collapsed_rows=" << metrics.collapsed_rows << '\n'
-              << "initial_runs=" << metrics.initial_runs.size() << '\n';
-    std::uint64_t summed_rows = 0;
-    std::uint64_t summed_bytes = 0;
-    output << "initial_run_rows=";
-    for (std::size_t i = 0; i < metrics.initial_runs.size(); i++) {
-        output << (i == 0 ? "" : ",") << metrics.initial_runs[i].rows;
-        summed_rows += metrics.initial_runs[i].rows;
-    }
-    output << "\ninitial_run_bytes=";
-    for (std::size_t i = 0; i < metrics.initial_runs.size(); i++) {
-        output << (i == 0 ? "" : ",") << metrics.initial_runs[i].bytes;
-        summed_bytes += metrics.initial_runs[i].bytes;
-    }
-    output << "\nsummed_run_rows=" << summed_rows << '\n'
-              << "summed_run_bytes=" << summed_bytes << '\n'
-              << "intermediate_merges=" << metrics.intermediate_merges.size() << '\n';
-    output << "intermediate_fan_ins=";
-    for (std::size_t i = 0; i < metrics.intermediate_merges.size(); i++) {
-        output << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].fan_in;
-    }
-    output << "\nintermediate_run_rows=";
-    for (std::size_t i = 0; i < metrics.intermediate_merges.size(); i++) {
-        output << (i == 0 ? "" : ",") << metrics.intermediate_merges[i].produced.rows;
-    }
-    output << "\nfinal_fan_in=" << metrics.final_fan_in << '\n'
-              << "merge_buffer_bytes=" << metrics.merge_buffer_bytes << '\n';
+           << "sort_output_rows=" << metrics.output_rows << '\n'
+           << "log2_input_factorial=" << rqe::log2_factorial(metrics.input_rows) << '\n'
+           << "in_memory_rows=" << metrics.in_memory_rows << '\n'
+           << "collapsed_rows=" << metrics.collapsed_rows << '\n'
+           << "initial_runs=" << metrics.initial_run_count << '\n';
+    const auto list = [&output](const char* name, const auto& entries, const auto& field) {
+        output << name << '=';
+        for (std::size_t i = 0; i < entries.size(); i++) {
+            output << (i == 0 ? "" : ",") << field(entries[i]);
+        }
+        output << '\n';
+    };
+    list("initial_run_rows", metrics.initial_runs, [](const auto& run) { return run.rows; });
+    list("initial_run_bytes", metrics.initial_runs, [](const auto& run) { return run.bytes; });
+    output << "summed_run_rows=" << metrics.initial_run_rows << '\n'
+           << "summed_run_bytes=" << metrics.initial_run_bytes << '\n'
+           << "intermediate_merges=" << metrics.intermediate_merge_count << '\n';
+    list("intermediate_fan_ins", metrics.intermediate_merges, [](const auto& merge) { return merge.fan_in; });
+    list("intermediate_run_rows", metrics.intermediate_merges, [](const auto& merge) { return merge.produced.rows; });
+    output << "final_fan_in=" << metrics.final_fan_in << '\n'
+           << "merge_buffer_bytes=" << metrics.merge_buffer_bytes << '\n';
 }
 
 void print_file_summary(std::string_view mode, const std::filesystem::path& output,
@@ -444,7 +435,7 @@ void run_query(const QueryArguments& arguments) {
     const auto& stats = context.stats();
     std::uint64_t spilled_runs = 0;
     for (const auto& metrics : stats.sort_metrics) {
-        spilled_runs += metrics.initial_runs.size();
+        spilled_runs += metrics.initial_run_count;
     }
     report << "rows_scanned=" << stats.rows_scanned << '\n'
            << "rows_output=" << rows << '\n'

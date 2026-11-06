@@ -291,6 +291,34 @@ void test_unsorted_input_is_rejected() {
     require(context.memory().used_bytes() == 0, "rejected join leaked memory");
 }
 
+// After a failure the iterator must refuse to continue until it is closed, rather than emit rows from partial state.
+void require_closed_after_failure(Iterator& iterator, const char* message) {
+    Row row;
+    try {
+        (void)iterator.next(row);
+        throw std::runtime_error("a further next() succeeded after a failure");
+    } catch (const std::logic_error& error) {
+        require(std::string{error.what()}.find("must be closed") != std::string::npos, message);
+    }
+}
+
+void test_failure_requires_close() {
+    ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
+    const SortKey key{KeyColumn{0}};
+    auto unsorted = std::make_unique<ScanPlan>(schema("lv"), std::vector<Row>{to_row({2, "a"}), to_row({1, "b"}),
+                                                                             to_row({3, "c"})});
+    MergeJoinPlan plan{std::move(unsorted), sorted({{3, "x"}}, "rv", key), key, key, MergeJoinMode::FullOuter};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row row;
+    // Taking the first left row pulls the second, which goes backwards.
+    require_throws<std::logic_error>([&] { (void)iterator->next(row); }, "unsorted left input was accepted");
+    require_closed_after_failure(*iterator, "MergeJoin continued after a failure");
+    iterator->close();
+    row = Row{};
+    require(context.memory().used_bytes() == 0, "failed join leaked memory");
+}
+
 void test_validation() {
     const SortKey key{KeyColumn{0}};
     require_throws<std::invalid_argument>([&] {
@@ -351,6 +379,7 @@ int main() {
         {"output follows key order", test_output_follows_key_order},
         {"many-to-many group spills within budget", test_many_to_many_group_spills_within_budget},
         {"unsorted input is rejected", test_unsorted_input_is_rejected},
+        {"failure requires close", test_failure_requires_close},
         {"validation", test_validation},
         {"lifecycle", test_lifecycle},
     });

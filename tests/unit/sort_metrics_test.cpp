@@ -30,6 +30,24 @@ void test_monotonic_and_finite() {
     const double large = log2_factorial(100000000);
     require(std::isfinite(large) && large > 0.0, "large n must stay finite");
 }
+
+void test_lists_cap_while_totals_stay_exact() {
+    rqe::SortMetrics metrics;
+    const std::uint64_t runs = rqe::SortMetrics::listed_entries_limit + 500;
+    for (std::uint64_t i = 1; i <= runs; i++) {
+        metrics.record_initial_run({i, 10 * i});
+        metrics.record_intermediate_merge({2, {i, i}});
+    }
+    require(metrics.initial_runs.size() == rqe::SortMetrics::listed_entries_limit &&
+            metrics.intermediate_merges.size() == rqe::SortMetrics::listed_entries_limit,
+            "metric lists must stop at their limit");
+    require(metrics.initial_run_count == runs && metrics.intermediate_merge_count == runs,
+            "counts must include entries beyond the listed ones");
+    require(metrics.initial_run_rows == runs * (runs + 1) / 2 && metrics.initial_run_bytes == 5 * runs * (runs + 1),
+            "run size totals must be exact");
+    require(metrics.initial_runs.front().rows == 1 && metrics.initial_runs.back().rows == rqe::SortMetrics::listed_entries_limit,
+            "the list must keep the first entries");
+}
 }
 
 int main() {
@@ -37,5 +55,6 @@ int main() {
         {"trivial inputs", test_trivial_inputs},
         {"known values", test_known_values},
         {"monotonic and finite", test_monotonic_and_finite},
+        {"lists cap while totals stay exact", test_lists_cap_while_totals_stay_exact},
     });
 }

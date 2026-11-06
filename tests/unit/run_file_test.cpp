@@ -307,6 +307,28 @@ void test_writer_budget_failure_cleanup() {
     require(context.memory().used_bytes() == 0, "failed append leaked allocations");
 }
 
+void test_bookkeeping_is_charged_while_open() {
+    TemporaryDirectory directory;
+    auto run = TempRunFile::create(directory.path());
+    const auto path_length = run.path().native().size();
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+    require(RunWriter::metadata_bytes(integer_schema(), path_length) > 0 &&
+            RunReader::metadata_bytes(integer_schema(), path_length) > 0, "bookkeeping estimates must be positive");
+    {
+        RunWriter writer{run, integer_schema(), context, 64};
+        require(context.memory().used_bytes() >= 64 + RunWriter::metadata_bytes(integer_schema(), path_length),
+                "open writer did not charge its bookkeeping");
+        writer.append(Row{{Value{1}}});
+        (void)writer.finish();
+        require(context.memory().used_bytes() == 0, "finished writer kept its bookkeeping charge");
+    }
+    RunReader reader{run.path(), integer_schema(), context, 64};
+    require(context.memory().used_bytes() >= 64 + RunReader::metadata_bytes(integer_schema(), path_length),
+            "open reader did not charge its bookkeeping");
+    reader.close();
+    require(context.memory().used_bytes() == 0, "closed reader kept its bookkeeping charge");
+}
+
 void test_reader_exact_budget_boundaries() {
     TemporaryDirectory directory;
     auto run = TempRunFile::create(directory.path());
@@ -420,6 +442,7 @@ int main() {
         {"unfinished write and early read close", test_unfinished_writer_and_early_reader_close},
         {"invalid options preserve files", test_invalid_options_and_nonempty_output_are_nondestructive},
         {"writer budget failure cleanup", test_writer_budget_failure_cleanup},
+        {"bookkeeping is charged while open", test_bookkeeping_is_charged_while_open},
         {"reader exact budget boundaries", test_reader_exact_budget_boundaries},
         {"short physical read", test_physical_truncation_after_open},
 #if defined(__unix__) || defined(__APPLE__)

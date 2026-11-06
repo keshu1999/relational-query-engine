@@ -7,6 +7,7 @@
 #include "common/test_helpers.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -114,6 +115,55 @@ private:
     std::size_t row_;
     std::size_t column_;
     std::optional<Value> value_;
+};
+
+// Rewrites rows in place by position, for corruptions that touch several rows at once.
+class RewritePlan final : public Plan {
+public:
+    using Rewrite = std::function<void(std::size_t, Row&)>;
+
+    RewritePlan(std::unique_ptr<Plan> child, Rewrite rewrite)
+        : child_(std::move(child)), rewrite_(std::move(rewrite)) {}
+
+    const Schema& schema() const noexcept override {
+        return child_->schema();
+    }
+
+    std::unique_ptr<Iterator> make_iterator(ExecutionContext& context) const override {
+        return std::make_unique<RewriteIterator>(child_->make_iterator(context), rewrite_);
+    }
+
+private:
+    class RewriteIterator final : public Iterator {
+    public:
+        RewriteIterator(std::unique_ptr<Iterator> child, Rewrite rewrite)
+            : child_(std::move(child)), rewrite_(std::move(rewrite)) {}
+
+        void open() override {
+            child_->open();
+            position_ = 0;
+        }
+
+        void close() override {
+            child_->close();
+        }
+
+        bool next(Row& output) override {
+            if (!child_->next(output)) {
+                return false;
+            }
+            rewrite_(position_++, output);
+            return true;
+        }
+
+    private:
+        std::unique_ptr<Iterator> child_;
+        Rewrite rewrite_;
+        std::size_t position_ = 0;
+    };
+
+    std::unique_ptr<Plan> child_;
+    Rewrite rewrite_;
 };
 
 struct Corruption {

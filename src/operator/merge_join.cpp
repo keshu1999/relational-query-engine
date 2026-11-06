@@ -255,7 +255,16 @@ public:
         if (!is_open_) {
             throw std::logic_error("MergeJoin iterator is not open");
         }
-        return is_set_operation(mode_) ? next_set_row(output) : next_join_row(output);
+        if (failed_) {
+            throw std::logic_error("MergeJoin iterator must be closed after a failure");
+        }
+        // A failure can drop a consumed row or leave a group half replayed, so continuing would emit a wrong result.
+        try {
+            return is_set_operation(mode_) ? next_set_row(output) : next_join_row(output);
+        } catch (...) {
+            failed_ = true;
+            throw;
+        }
     }
 
     void close() override {
@@ -456,6 +465,7 @@ private:
     // Closes both children even when one fails, then reports the first failure.
     void release() {
         producing_ = false;
+        failed_ = false;
         group_.clear();
         left_.current.reset();
         right_.current.reset();
@@ -484,6 +494,7 @@ private:
     ExecutionContext& context_;
     GroupBuffer group_;
     bool producing_ = false;
+    bool failed_ = false;
     bool is_open_ = false;
 };
 

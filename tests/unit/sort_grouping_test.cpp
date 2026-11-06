@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -184,6 +186,49 @@ void test_distinct_keeps_first_occurrence_across_runs() {
     require(std::filesystem::is_empty(directory.path()), "in-sort distinct left run files behind");
 }
 
+// After a failure the iterator must refuse to continue until it is closed, rather than emit rows from partial state.
+void require_closed_after_failure(Iterator& iterator, const char* message) {
+    Row row;
+    try {
+        (void)iterator.next(row);
+        throw std::runtime_error("a further next() succeeded after a failure");
+    } catch (const std::logic_error& error) {
+        require(std::string{error.what()}.find("must be closed") != std::string::npos, message);
+    }
+}
+
+void test_final_merge_failure_requires_close() {
+    // Key 500's two values sit in the first and last runs, so their SUM overflows only while the final merge streams.
+    rqe::test::TemporaryDirectory directory;
+    Schema schema{{{"k", DataType::Int64}, {"v", DataType::Int64}}};
+    std::vector<Row> rows{Row{{Value{500}, Value{std::numeric_limits<std::int64_t>::max()}}}};
+    for (int i = 0; i < 2000; i++) {
+        const int key = (i * 7) % 1000;
+        rows.push_back(Row{{Value{key == 500 ? 501 : key}, Value{1}}});
+    }
+    rows.push_back(Row{{Value{500}, Value{1}}});
+    SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(rows)), SortKey{KeyColumn{0}},
+                  Grouping::aggregate({Aggregate::sum(1, "s")})};
+    ExecutionContext context{ExecutionOptions{16384, directory.path(), 42, false}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    require(context.stats().sort_metrics.back().initial_runs.size() >= 2, "overflow fixture did not spill");
+    Row row;
+    bool overflowed = false;
+    try {
+        while (iterator->next(row)) {
+        }
+    } catch (const std::overflow_error&) {
+        overflowed = true;
+    }
+    require(overflowed, "SUM overflow in the final merge was not reported");
+    require_closed_after_failure(*iterator, "Sort continued after a failure");
+    iterator->close();
+    row = Row{};
+    require(context.memory().used_bytes() == 0, "failed sort leaked memory");
+    require(std::filesystem::is_empty(directory.path()), "failed sort left run files behind");
+}
+
 void test_full_row_distinct_empty_input_and_reopen() {
     ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
     const SortKey all_columns{KeyColumn{0}, KeyColumn{1}, KeyColumn{2}};
@@ -213,6 +258,7 @@ int main() {
         {"grouping that fits never spills", test_grouping_that_fits_never_spills},
         {"grouping spills and combines partial states", test_grouping_spills_and_combines_partial_states},
         {"distinct keeps first occurrence across runs", test_distinct_keeps_first_occurrence_across_runs},
+        {"final merge failure requires close", test_final_merge_failure_requires_close},
         {"full-row distinct, empty input and reopen", test_full_row_distinct_empty_input_and_reopen},
     });
 }
