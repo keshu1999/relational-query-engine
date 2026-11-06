@@ -35,12 +35,14 @@ add_library(rqe
     src/operator/sort.cpp
     src/operator/filter.cpp
     src/operator/in_stream.cpp
+    src/operator/merge_join.cpp
     src/operator/witness.cpp
     src/grouping/grouping.cpp
     src/grouping/group_reducer.cpp
     src/sort/row_comparator.cpp
     src/sort/merge_sort.cpp
     src/sort/loser_tree.cpp
+    src/sort/key_comparator.cpp
     src/sort/sort_metrics.cpp
     src/storage/row_codec.cpp
     src/storage/temp_run_file.cpp
@@ -64,7 +66,12 @@ target_link_libraries(
 )
 
 add_library(rqe_query_plans
+    examples/query_plans/university.cpp
     examples/query_plans/grouping_relation.cpp
+    examples/query_plans/query_1.cpp
+    examples/query_plans/query_2.cpp
+    examples/query_plans/query_3.cpp
+    examples/query_plans/query_4.cpp
     examples/query_plans/query_5.cpp
     examples/query_plans/query_6.cpp
 )
@@ -107,6 +114,15 @@ add_custom_target(run-file-sort
     USES_TERMINAL
     VERBATIM
 )
+
+foreach(query IN ITEMS 1 2 3 4)
+    add_custom_target(run-query-${query}
+        COMMAND $<TARGET_FILE:rqe_driver> query-${query}
+        DEPENDS rqe_driver
+        USES_TERMINAL
+        VERBATIM
+    )
+endforeach()
 
 foreach(query IN ITEMS 5 6)
     add_custom_target(run-query-${query}

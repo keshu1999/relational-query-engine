@@ -2,12 +2,14 @@
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/sort/key_comparator.hpp"
 #include "rqe/sort/row_comparator.hpp"
 
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -78,13 +80,45 @@ private:
     std::uint64_t hash_ = 14695981039346656037ULL;
 };
 
-std::uint64_t fingerprint(const Row& row) {
+// Hashes a run of columns exactly as a row of those columns alone, so a joined row's halves match their input rows.
+std::uint64_t fingerprint_columns(const Row& row, std::size_t begin, std::size_t count) {
     Fnv fnv;
-    fnv.integer(row.column_count());
-    for (std::size_t i = 0; i < row.column_count(); i++) {
+    fnv.integer(count);
+    for (std::size_t i = begin; i < begin + count; i++) {
         fnv.value(row.value(i), false);
     }
     return fnv.hash();
+}
+
+std::uint64_t fingerprint(const Row& row) {
+    return fingerprint_columns(row, 0, row.column_count());
+}
+
+bool columns_all_null(const Row& row, std::size_t begin, std::size_t count) {
+    for (std::size_t i = begin; i < begin + count; i++) {
+        if (!row.value(i).is_null()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool key_has_null(const Row& row, const SortKey& key, std::size_t offset) {
+    for (const auto& column : key) {
+        if (row.value(column.index + offset).is_null()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool forms_pairs(MergeJoinMode mode) noexcept {
+    return mode == MergeJoinMode::Inner || mode == MergeJoinMode::LeftOuter ||
+           mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
+}
+
+bool is_set_operation(MergeJoinMode mode) noexcept {
+    return mode == MergeJoinMode::Intersect || mode == MergeJoinMode::Union || mode == MergeJoinMode::Except;
 }
 
 // The splitmix64 finalizer spreads every input bit across the result, which filter positions and weighted sums rely on.
@@ -95,6 +129,15 @@ std::uint64_t mix(std::uint64_t value) noexcept {
     value *= 0x94d049bb133111ebULL;
     value ^= value >> 31;
     return value;
+}
+
+// Comparison-normalized hash of key columns, so keys that tie hash alike on either side of a join.
+std::uint64_t normalized_key_hash(const Row& row, const SortKey& key, std::size_t offset) {
+    Fnv fnv;
+    for (const auto& column : key) {
+        fnv.value(row.value(column.index + offset), true);
+    }
+    return mix(fnv.hash());
 }
 
 class ChildCallGuard {
@@ -137,19 +180,260 @@ struct WitnessState::Facts {
     WitnessWords totals;
 };
 
+// Per-key group facts from both sorted join inputs, paired like a merge so each input row is summarized once.
+// Pairing predicts every result the operator can produce: joined pairs, unmatched rows on either side, semi and anti rows, and distinct set rows.
+struct WitnessState::JoinFacts {
+    struct Group {
+        Row first;
+        bool null_key = false;
+        std::uint64_t key_hash = 0;
+        Summary rows{};
+    };
+
+    // Count of joined pairs and modular sums of their key hashes and of their left and right halves' fingerprints.
+    struct Pairs {
+        std::uint64_t count = 0;
+        std::uint64_t key_sum = 0;
+        std::uint64_t left_sum = 0;
+        std::uint64_t right_sum = 0;
+        bool operator==(const Pairs&) const = default;
+    };
+
+    explicit JoinFacts(std::shared_ptr<const WitnessCheck> join_check) : check(std::move(join_check)) {}
+
+    static void add(Summary& summary, std::uint64_t hash) noexcept {
+        summary.count++;
+        summary.sum += hash;
+        summary.sum_of_squares += hash * hash;
+    }
+
+    static void add(Summary& summary, const Summary& other) noexcept {
+        summary.count += other.count;
+        summary.sum += other.sum;
+        summary.sum_of_squares += other.sum_of_squares;
+    }
+
+    [[nodiscard]] const SortKey& key(int side) const noexcept {
+        return side == 0 ? check->input_key : check->right_key;
+    }
+
+    // Adds one input row, completing that side's previous group when the key changes.
+    void add_input(int side, const Row& row, const RowComparator& order, MemoryBudget& budget) {
+        if (open[side] && order.compare(open[side]->first, row) == 0) {
+            add(open[side]->rows, fingerprint(row));
+            return;
+        }
+        if (open[side]) {
+            completed[side].push_back(std::move(*open[side]));
+            open[side].reset();
+            resolve();
+        }
+        Group group{row.clone(budget), key_has_null(row, key(side), 0), normalized_key_hash(row, key(side), 0), {}};
+        add(group.rows, fingerprint(row));
+        open[side] = std::move(group);
+    }
+
+    void end_input(int side) {
+        if (open[side]) {
+            completed[side].push_back(std::move(*open[side]));
+            open[side].reset();
+        }
+        ended[side] = true;
+        resolve();
+    }
+
+    // Groups resolve in key order: a group is unmatched once the other side has moved past its key or ended.
+    void resolve() {
+        if (!cross && schemas[0] && schemas[1]) {
+            cross.emplace(*schemas[0], key(0), *schemas[1], key(1), stats);
+        }
+        const bool sql_equality = !is_set_operation(check->join_mode);
+        while (true) {
+            auto& left = completed[0];
+            auto& right = completed[1];
+            if (!left.empty() && !right.empty()) {
+                int order = cross->compare(left.front().first, right.front().first);
+                if (order == 0 && sql_equality && left.front().null_key) {
+                    order = -1;
+                }
+                if (order < 0) {
+                    resolve_unmatched(0);
+                } else if (order > 0) {
+                    resolve_unmatched(1);
+                } else {
+                    resolve_matched();
+                }
+            } else if (!left.empty() && ended[1]) {
+                resolve_unmatched(0);
+            } else if (!right.empty() && ended[0]) {
+                resolve_unmatched(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    void resolve_matched() {
+        const Group left = std::move(completed[0].front());
+        const Group right = std::move(completed[1].front());
+        completed[0].pop_front();
+        completed[1].pop_front();
+        const auto left_rows = left.rows.count;
+        const auto right_rows = right.rows.count;
+        expected_pairs.count += left_rows * right_rows;
+        expected_pairs.key_sum += left.key_hash * left_rows * right_rows;
+        expected_pairs.left_sum += right_rows * left.rows.sum;
+        expected_pairs.right_sum += left_rows * right.rows.sum;
+        add(matched[0], left.rows);
+        add(matched[1], right.rows);
+        if (check->join_mode == MergeJoinMode::Intersect || check->join_mode == MergeJoinMode::Union) {
+            add(distinct, left.key_hash);
+        }
+    }
+
+    void resolve_unmatched(int side) {
+        const Group group = std::move(completed[side].front());
+        completed[side].pop_front();
+        add(unmatched[side], group.rows);
+        const auto mode = check->join_mode;
+        if (mode == MergeJoinMode::Union || (mode == MergeJoinMode::Except && side == 0)) {
+            add(distinct, group.key_hash);
+        }
+    }
+
+    void add_output(const Row& row) {
+        const auto mode = check->join_mode;
+        if (is_set_operation(mode)) {
+            add(output_rows, normalized_key_hash(row, key(0), 0));
+            return;
+        }
+        if (!forms_pairs(mode)) {
+            add(output_rows, fingerprint(row));
+            return;
+        }
+        if (!schemas[0] || !schemas[1]) {
+            throw std::runtime_error("Join witness needs input witnesses on both sides");
+        }
+        const std::size_t left_columns = schemas[0]->column_count();
+        const std::size_t right_columns = schemas[1]->column_count();
+        if (!pair_keys) {
+            std::vector<Column> columns;
+            for (const auto* schema : {&*schemas[0], &*schemas[1]}) {
+                for (std::size_t i = 0; i < schema->column_count(); i++) {
+                    columns.push_back(schema->column(i));
+                }
+            }
+            SortKey shifted;
+            for (const auto& column : key(1)) {
+                shifted.emplace_back(column.index + left_columns, column.direction, column.null_order);
+            }
+            const Schema combined{std::move(columns)};
+            pair_keys.emplace(combined, key(0), combined, std::move(shifted), stats);
+        }
+        const bool keeps_left = mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::FullOuter;
+        const bool keeps_right = mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
+        if (!key_has_null(row, key(0), 0) && !key_has_null(row, key(1), left_columns)) {
+            if (pair_keys->compare(row, row) != 0) {
+                throw std::runtime_error("Witness found joined rows whose keys differ");
+            }
+            output_pairs.count++;
+            output_pairs.key_sum += normalized_key_hash(row, key(0), 0);
+            output_pairs.left_sum += fingerprint_columns(row, 0, left_columns);
+            output_pairs.right_sum += fingerprint_columns(row, left_columns, right_columns);
+        } else if (keeps_left && columns_all_null(row, left_columns, right_columns)) {
+            add(output_unmatched[0], fingerprint_columns(row, 0, left_columns));
+        } else if (keeps_right && columns_all_null(row, 0, left_columns)) {
+            add(output_unmatched[1], fingerprint_columns(row, left_columns, right_columns));
+        } else {
+            throw std::runtime_error("Witness found a joined row with a NULL key");
+        }
+    }
+
+    void verify() const {
+        const auto mode = check->join_mode;
+        if (is_set_operation(mode)) {
+            if (!(output_rows == distinct)) {
+                throw std::runtime_error("Witness set operation rows do not match the inputs");
+            }
+            return;
+        }
+        if (!forms_pairs(mode)) {
+            const auto& expected = mode == MergeJoinMode::LeftSemi ? matched[0] :
+                                   mode == MergeJoinMode::RightSemi ? matched[1] :
+                                   mode == MergeJoinMode::LeftAnti ? unmatched[0] : unmatched[1];
+            if (!(output_rows == expected)) {
+                throw std::runtime_error("Witness semi or anti join rows do not match the inputs");
+            }
+            return;
+        }
+        if (!(output_pairs == expected_pairs)) {
+            throw std::runtime_error("Witness joined pairs do not match the inputs");
+        }
+        const bool keeps_left = mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::FullOuter;
+        const bool keeps_right = mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
+        if ((keeps_left && !(output_unmatched[0] == unmatched[0])) ||
+            (keeps_right && !(output_unmatched[1] == unmatched[1]))) {
+            throw std::runtime_error("Witness unmatched rows do not match the inputs");
+        }
+    }
+
+    std::shared_ptr<const WitnessCheck> check;
+    // Registered by each input witness when it claims the session.
+    std::optional<Schema> schemas[2];
+    // Witness comparisons stay out of the operator's statistics.
+    ExecutionStats stats;
+    std::optional<KeyComparator> cross;
+    std::optional<KeyComparator> pair_keys;
+    std::optional<Group> open[2];
+    std::deque<Group> completed[2];
+    bool ended[2]{};
+    Pairs expected_pairs;
+    Pairs output_pairs;
+    Summary matched[2]{};
+    Summary unmatched[2]{};
+    Summary distinct{};
+    Summary output_unmatched[2]{};
+    Summary output_rows{};
+};
+
 WitnessState::WitnessState() = default;
 WitnessState::~WitnessState() = default;
 
 WitnessCheck WitnessCheck::multiset() {
-    return {Kind::Multiset, {}, {}};
+    WitnessCheck check{};
+    check.kind = Kind::Multiset;
+    return check;
 }
 
 WitnessCheck WitnessCheck::distinct(SortKey input_key) {
-    return {Kind::Distinct, std::move(input_key), {}};
+    WitnessCheck check{};
+    check.kind = Kind::Distinct;
+    check.input_key = std::move(input_key);
+    return check;
 }
 
 WitnessCheck WitnessCheck::grouping(SortKey input_key, std::vector<Aggregate> aggregates) {
-    return {Kind::Grouping, std::move(input_key), std::move(aggregates)};
+    WitnessCheck check{};
+    check.kind = Kind::Grouping;
+    check.input_key = std::move(input_key);
+    check.aggregates = std::move(aggregates);
+    return check;
+}
+
+WitnessCheck WitnessCheck::filter(RowPredicate predicate) {
+    WitnessCheck check{};
+    check.kind = Kind::Filter;
+    check.predicate = std::move(predicate);
+    return check;
+}
+
+WitnessCheck WitnessCheck::join(MergeJoinMode mode, SortKey left_key, SortKey right_key) {
+    WitnessCheck check{};
+    check.kind = Kind::Join;
+    check.join_mode = mode;
+    check.input_key = std::move(left_key);
+    check.right_key = std::move(right_key);
+    return check;
 }
 
 class WitnessIterator final : public Iterator {
@@ -157,10 +441,10 @@ public:
     WitnessIterator(std::unique_ptr<Iterator> child, std::shared_ptr<WitnessState> state,
                     WitnessRole role, Schema schema, std::optional<SortKey> order_key,
                     std::shared_ptr<const WitnessCheck> check, bool strict_order, ExecutionContext& context)
-        : child_(std::move(child)), state_(std::move(state)), role_(role), context_(context),
-          check_(std::move(check)), strict_order_(strict_order) {
+        : child_(std::move(child)), state_(std::move(state)), role_(role), schema_(std::move(schema)),
+          context_(context), check_(std::move(check)), strict_order_(strict_order) {
         if (order_key) {
-            comparator_.emplace(std::move(schema), std::move(*order_key), witness_stats_);
+            comparator_.emplace(schema_, std::move(*order_key), witness_stats_);
         }
     }
 
@@ -176,33 +460,44 @@ public:
         if (is_open_ || role_open()) {
             throw std::logic_error("Witness role is already open");
         }
-        if (role_ == WitnessRole::Output && state_->input_open_) {
+        if (role_ == WitnessRole::Output && (state_->input_open_ || state_->right_input_open_)) {
             throw std::logic_error("Cannot open output while an independent input witness is open");
         }
-        if (role_ == WitnessRole::Input && state_->output_open_ && !state_->pulling_child_) {
+        if (is_input() && state_->output_open_ && !state_->pulling_child_) {
             throw std::logic_error("Input witness is outside the output pipeline");
         }
-        if (role_ == WitnessRole::Input && state_->output_open_ && state_->input_claimed_) {
+        if (is_input() && state_->output_open_ && claimed()) {
             throw std::logic_error("Witness input already claimed for this execution");
         }
-        const bool claimed_input = role_ == WitnessRole::Input && state_->output_open_;
+        const bool claimed_input = is_input() && state_->output_open_;
         if (role_ == WitnessRole::Output) {
             std::unique_ptr<WitnessState::Facts> input_facts;
             std::unique_ptr<WitnessState::Facts> output_facts;
-            if (check_ && check_->kind != WitnessCheck::Kind::Multiset) {
+            std::unique_ptr<WitnessState::JoinFacts> join_facts;
+            const auto kind = check_ ? check_->kind : WitnessCheck::Kind::Multiset;
+            if (kind == WitnessCheck::Kind::Distinct || kind == WitnessCheck::Kind::Grouping) {
                 input_facts = std::make_unique<WitnessState::Facts>(*check_, context_.memory());
                 output_facts = std::make_unique<WitnessState::Facts>(*check_, context_.memory());
+            }
+            if (kind == WitnessCheck::Kind::Join) {
+                join_facts = std::make_unique<WitnessState::JoinFacts>(check_);
             }
             state_->verifying_ = check_ != nullptr;
             state_->check_ = check_;
             state_->input_facts_ = std::move(input_facts);
+            state_->join_facts_ = std::move(join_facts);
             state_->input_summary_ = {};
             state_->input_complete_ = false;
+            state_->right_input_complete_ = false;
             output_summary_ = {};
             output_facts_ = std::move(output_facts);
         }
         if (claimed_input) {
-            state_->input_claimed_ = true;
+            claimed() = true;
+            group_order_.reset();
+            if (state_->join_facts_) {
+                state_->join_facts_->schemas[side()] = schema_;
+            }
         }
         role_open() = true;
         try {
@@ -219,10 +514,12 @@ public:
                 // Preserve the original open failure.
             }
             role_open() = false;
-            if (claimed_input || role_ == WitnessRole::Output) {
-                state_->input_claimed_ = false;
+            if (claimed_input) {
+                claimed() = false;
             }
             if (role_ == WitnessRole::Output) {
+                state_->input_claimed_ = false;
+                state_->right_input_claimed_ = false;
                 end_session();
             }
             throw;
@@ -236,7 +533,7 @@ public:
         if (failed_) {
             throw std::logic_error("Witness must be closed after a verification failure");
         }
-        const bool record_input = role_ == WitnessRole::Input && state_->output_open_ && state_->verifying_;
+        const bool record_input = is_input() && state_->output_open_ && state_->verifying_;
         if (!comparator_ && !record_input && !check_) {
             return next_child(output);
         }
@@ -245,7 +542,10 @@ public:
             if (!next_child(candidate)) {
                 previous_.reset();
                 if (record_input) {
-                    state_->input_complete_ = true;
+                    complete() = true;
+                    if (state_->join_facts_) {
+                        state_->join_facts_->end_input(side());
+                    }
                 }
                 if (check_) {
                     verify_result();
@@ -269,10 +569,10 @@ public:
                 retained = candidate.clone(context_.memory());
             }
             if (record_input) {
-                record(*state_->check_, state_->input_summary_, state_->input_facts_.get(), candidate, false);
+                record_input_row(candidate);
             }
             if (check_) {
-                record(*check_, output_summary_, output_facts_.get(), candidate, true);
+                record_output_row(candidate);
             }
             output = std::move(candidate);
             previous_ = std::move(retained);
@@ -292,6 +592,7 @@ public:
         role_open() = false;
         if (role_ == WitnessRole::Output) {
             state_->input_claimed_ = false;
+            state_->right_input_claimed_ = false;
             end_session();
         }
         previous_.reset();
@@ -396,14 +697,58 @@ private:
         }
     }
 
+    void record_input_row(const Row& row) {
+        const auto& check = *state_->check_;
+        if (check.kind == WitnessCheck::Kind::Join) {
+            if (!group_order_) {
+                group_order_.emplace(schema_, state_->join_facts_->key(side()), witness_stats_);
+            }
+            state_->join_facts_->add_input(side(), row, *group_order_, context_.memory());
+            return;
+        }
+        if (role_ == WitnessRole::RightInput) {
+            throw std::logic_error("A right input witness requires a join check");
+        }
+        if (check.kind == WitnessCheck::Kind::Filter) {
+            if (check.predicate(row)) {
+                add_row(state_->input_summary_, row);
+            }
+            return;
+        }
+        record(check, state_->input_summary_, state_->input_facts_.get(), row, false);
+    }
+
+    void record_output_row(const Row& row) {
+        if (check_->kind == WitnessCheck::Kind::Join) {
+            state_->join_facts_->add_output(row);
+            return;
+        }
+        if (check_->kind == WitnessCheck::Kind::Filter) {
+            if (!check_->predicate(row)) {
+                throw std::runtime_error("Witness output row fails the filter predicate");
+            }
+            add_row(output_summary_, row);
+            return;
+        }
+        record(*check_, output_summary_, output_facts_.get(), row, true);
+    }
+
     void verify_result() const {
-        if (!state_->input_claimed_ || !state_->input_complete_) {
+        if (!state_->input_claimed_ || !state_->input_complete_ ||
+            (check_->kind == WitnessCheck::Kind::Join &&
+             (!state_->right_input_claimed_ || !state_->right_input_complete_))) {
             throw std::runtime_error("Witness input did not reach normal EOF, so the result cannot be verified");
         }
-        if (check_->kind == WitnessCheck::Kind::Multiset) {
+        if (check_->kind == WitnessCheck::Kind::Multiset || check_->kind == WitnessCheck::Kind::Filter) {
             if (!(state_->input_summary_ == output_summary_)) {
-                throw std::runtime_error("Witness input/output multiset verification failed");
+                throw std::runtime_error(check_->kind == WitnessCheck::Kind::Filter ?
+                                             "Witness filter output differs from the qualifying input rows" :
+                                             "Witness input/output multiset verification failed");
             }
+            return;
+        }
+        if (check_->kind == WitnessCheck::Kind::Join) {
+            state_->join_facts_->verify();
             return;
         }
         const auto& input = *state_->input_facts_;
@@ -429,6 +774,7 @@ private:
         state_->verifying_ = false;
         state_->check_.reset();
         state_->input_facts_.reset();
+        state_->join_facts_.reset();
         output_facts_.reset();
     }
 
@@ -438,15 +784,35 @@ private:
     }
 
     bool& role_open() noexcept {
-        return role_ == WitnessRole::Input ? state_->input_open_ : state_->output_open_;
+        return role_ == WitnessRole::Input ? state_->input_open_ :
+               role_ == WitnessRole::RightInput ? state_->right_input_open_ : state_->output_open_;
+    }
+
+    [[nodiscard]] bool is_input() const noexcept {
+        return role_ != WitnessRole::Output;
+    }
+
+    [[nodiscard]] int side() const noexcept {
+        return role_ == WitnessRole::RightInput ? 1 : 0;
+    }
+
+    bool& claimed() noexcept {
+        return role_ == WitnessRole::RightInput ? state_->right_input_claimed_ : state_->input_claimed_;
+    }
+
+    bool& complete() noexcept {
+        return role_ == WitnessRole::RightInput ? state_->right_input_complete_ : state_->input_complete_;
     }
 
     std::unique_ptr<Iterator> child_;
     std::shared_ptr<WitnessState> state_;
     WitnessRole role_;
+    Schema schema_;
     ExecutionContext& context_;
     ExecutionStats witness_stats_{};
     std::optional<RowComparator> comparator_;
+    // A join input's comparator for detecting where its key groups end.
+    std::optional<RowComparator> group_order_;
     std::optional<Row> previous_;
     std::shared_ptr<const WitnessCheck> check_;
     WitnessState::Summary output_summary_{};
@@ -462,7 +828,7 @@ WitnessPlan::WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessSta
     if (!child_ || !state_) {
         throw std::invalid_argument("Witness requires a child and shared state");
     }
-    if (role_ != WitnessRole::Input && role_ != WitnessRole::Output) {
+    if (role_ != WitnessRole::Input && role_ != WitnessRole::RightInput && role_ != WitnessRole::Output) {
         throw std::invalid_argument("Invalid witness role");
     }
     if ((order_key_ || verify_multiset) && role_ != WitnessRole::Output) {
@@ -473,34 +839,72 @@ WitnessPlan::WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessSta
     }
 }
 
+namespace {
+
+// The order an output witness enforces for each check, which only set operations, Distinct and Grouping make strict.
+std::optional<SortKey> result_order(const WitnessCheck& check) {
+    switch (check.kind) {
+        case WitnessCheck::Kind::Multiset:
+        case WitnessCheck::Kind::Filter:
+            return std::nullopt;
+        case WitnessCheck::Kind::Distinct:
+            return check.input_key;
+        case WitnessCheck::Kind::Grouping: {
+            SortKey order;
+            for (std::size_t i = 0; i < check.input_key.size(); i++) {
+                order.emplace_back(i, check.input_key[i].direction, check.input_key[i].null_order);
+            }
+            return order;
+        }
+        case WitnessCheck::Kind::Join:
+            switch (check.join_mode) {
+                case MergeJoinMode::RightSemi:
+                case MergeJoinMode::RightAnti:
+                    return check.right_key;
+                // Padded rows of these joins carry their key on either side, so no single key orders them.
+                case MergeJoinMode::RightOuter:
+                case MergeJoinMode::FullOuter:
+                    return std::nullopt;
+                default:
+                    return check.input_key;
+            }
+    }
+    return std::nullopt;
+}
+
+}
+
 WitnessPlan::WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessState> state, WitnessCheck check)
     : child_(std::move(child)), state_(std::move(state)), role_(WitnessRole::Output) {
     if (!child_ || !state_) {
         throw std::invalid_argument("Witness requires a child and shared state");
     }
-    if (check.kind != WitnessCheck::Kind::Multiset) {
+    const auto& output = child_->schema();
+    if (check.kind == WitnessCheck::Kind::Distinct || check.kind == WitnessCheck::Kind::Grouping) {
         if (check.filter_bits < 64 || !std::has_single_bit(check.filter_bits)) {
             throw std::invalid_argument("Witness filter size must be a power of two of at least 64 bits");
         }
-        const auto& output = child_->schema();
-        SortKey order;
-        for (std::size_t i = 0; i < check.input_key.size(); i++) {
-            const auto& column = check.input_key[i];
-            order.emplace_back(check.kind == WitnessCheck::Kind::Grouping ? i : column.index,
-                               column.direction, column.null_order);
-        }
-        const std::size_t expected = check.input_key.size() + check.aggregates.size();
-        if (check.kind == WitnessCheck::Kind::Grouping && output.column_count() != expected) {
-            throw std::invalid_argument("Grouping witness output must hold the key and one column per aggregate");
-        }
-        for (const auto& column : order) {
+    }
+    const std::size_t expected = check.input_key.size() + check.aggregates.size();
+    if (check.kind == WitnessCheck::Kind::Grouping && output.column_count() != expected) {
+        throw std::invalid_argument("Grouping witness output must hold the key and one column per aggregate");
+    }
+    if (check.kind == WitnessCheck::Kind::Filter && !check.predicate) {
+        throw std::invalid_argument("Filter witness requires a predicate");
+    }
+    if (check.kind == WitnessCheck::Kind::Join && check.input_key.size() != check.right_key.size()) {
+        throw std::invalid_argument("Join witness keys must have the same number of columns");
+    }
+    order_key_ = result_order(check);
+    if (order_key_) {
+        for (const auto& column : *order_key_) {
             if (column.index >= output.column_count()) {
                 throw std::invalid_argument("Witness key column index out of range");
             }
         }
-        order_key_ = std::move(order);
-        strict_order_ = true;
     }
+    strict_order_ = check.kind == WitnessCheck::Kind::Distinct || check.kind == WitnessCheck::Kind::Grouping ||
+                    (check.kind == WitnessCheck::Kind::Join && is_set_operation(check.join_mode));
     check_ = std::make_shared<const WitnessCheck>(std::move(check));
 }
 

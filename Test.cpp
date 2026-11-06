@@ -45,16 +45,18 @@ void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
            << "       Test.exe file-demo OUTPUT\n"
            << "       Test.exe file-sort INPUT OUTPUT\n"
+           << "       Test.exe query-1|query-2|query-3|query-4 [ROWS MEMORY_BYTES]\n"
            << "       Test.exe query-5 [in-stream|in-sort] [ROWS MEMORY_BYTES]\n"
            << "       Test.exe query-6 [in-sort|in-stream] [ROWS MEMORY_BYTES]\n"
            << "File commands use (key INT64, label STRING); OUTPUT must not exist.\n"
            << "Default: sort. Demos use four fixed rows and verify their output.\n"
            << "sort calls the standalone helper; witness uses the Sort iterator.\n"
            << "These are small in-memory demos, not budget or external-sort tests.\n"
-           << "Queries read T(A INT64, B STRING) with witnesses on every operator.\n"
-           << "Without ROWS they run a 13-row fixture and verify the printed groups;\n"
-           << "with ROWS they generate that many rows under MEMORY_BYTES (at most\n"
-           << "MEMORY_SIZE), so small budgets show spilled runs and merges.\n";
+           << "Queries 1-4 read students, enrollment and courses; queries 5-6 read\n"
+           << "T(A INT64, B STRING). Every operator in a query runs between witnesses.\n"
+           << "Without ROWS a query runs its fixture and verifies the printed rows;\n"
+           << "with ROWS it generates input under MEMORY_BYTES (at most MEMORY_SIZE),\n"
+           << "so small budgets show spilled runs and merges.\n";
 }
 
 std::vector<rqe::Row> demo_rows() {
@@ -262,6 +264,7 @@ void run_demo(std::string_view mode) {
 
 struct QueryArguments {
     std::string_view mode;
+    int query;
     rqe::queries::Placement placement;
     std::optional<std::uint64_t> rows;
     std::size_t memory_bytes = MEMORY_SIZE;
@@ -276,80 +279,157 @@ std::optional<std::uint64_t> parse_number(std::string_view text) {
     return value;
 }
 
-// Query 5 defaults to InStream grouping and query 6 to its two-operator in-sort distinct plan.
+bool is_query_mode(std::string_view mode) {
+    return mode.size() == 7 && mode.substr(0, 6) == "query-" && mode[6] >= '1' && mode[6] <= '6';
+}
+
+// Queries 5 and 6 also take a placement: query 5 defaults to InStream grouping and query 6 to its two-operator in-sort distinct plan.
 std::optional<QueryArguments> parse_query_arguments(std::string_view mode, int argc, char* argv[]) {
-    if (argc != 2 && argc != 3 && argc != 5) {
+    QueryArguments arguments{mode, mode[6] - '0', rqe::queries::Placement::InStream, std::nullopt};
+    if (arguments.query == 6) {
+        arguments.placement = rqe::queries::Placement::InSort;
+    }
+    std::vector<std::string_view> rest(argv + 2, argv + argc);
+    if (arguments.query >= 5 && !rest.empty() && (rest.front() == "in-stream" || rest.front() == "in-sort")) {
+        arguments.placement = rest.front() == "in-sort" ? rqe::queries::Placement::InSort
+                                                        : rqe::queries::Placement::InStream;
+        rest.erase(rest.begin());
+    }
+    if (rest.empty()) {
+        return arguments;
+    }
+    if (rest.size() != 2) {
         return std::nullopt;
     }
-    QueryArguments arguments{mode, mode == "query-5" ? rqe::queries::Placement::InStream
-                                                     : rqe::queries::Placement::InSort, std::nullopt};
-    if (argc >= 3) {
-        const std::string_view placement = argv[2];
-        if (placement == "in-stream") {
-            arguments.placement = rqe::queries::Placement::InStream;
-        } else if (placement == "in-sort") {
-            arguments.placement = rqe::queries::Placement::InSort;
-        } else {
-            return std::nullopt;
-        }
+    arguments.rows = parse_number(rest[0]);
+    const auto memory = parse_number(rest[1]);
+    if (!arguments.rows || !memory || *memory == 0 || *memory > MEMORY_SIZE) {
+        return std::nullopt;
     }
-    if (argc == 5) {
-        arguments.rows = parse_number(argv[3]);
-        const auto memory = parse_number(argv[4]);
-        if (!arguments.rows || !memory || *memory == 0 || *memory > MEMORY_SIZE) {
-            return std::nullopt;
-        }
-        arguments.memory_bytes = static_cast<std::size_t>(*memory);
-    }
+    arguments.memory_bytes = static_cast<std::size_t>(*memory);
     return arguments;
 }
 
-// The fixture's documented groups in output order, with an empty name standing for NULL B.
-std::vector<std::pair<std::string_view, std::int64_t>> expected_fixture_groups(std::string_view mode) {
-    if (mode == "query-5") {
-        return {{"w", 3}, {"x", 3}, {"y", 0}, {"z", 1}, {"", 2}};
+// Each fixture query's exact output in order, one tab-separated line per row.
+std::vector<std::string_view> expected_fixture_lines(int query) {
+    static const std::vector<std::string_view> query_1{
+        "1\tAnn\tjunior\t1\t764\tA", "1\tAnn\tjunior\t1\t540\tD", "2\tBob\tsenior\t2\t764\tD",
+        "2\tBob\tsenior\t2\t640\tB", "2\tBea\tjunior\t2\t764\tD", "2\tBea\tjunior\t2\t640\tB",
+        "3\tCy\tjunior\t3\t540\tD", "3\tCy\tjunior\t3\t764\tNULL", "4\tDi\tNULL\t4\t999\tD"};
+    switch (query) {
+        case 1:
+            return query_1;
+        case 2:
+            return {"1\tAnn\tjunior\t1\t540\tD", "2\tBea\tjunior\t2\t764\tD", "3\tCy\tjunior\t3\t540\tD"};
+        case 3: {
+            auto lines = query_1;
+            lines.push_back("5\tEd\tjunior\tNULL\tNULL\tNULL");
+            return lines;
+        }
+        case 4:
+            return {"1\tAnn\tjunior\t1\t540\tD\t540\tAlgorithms", "3\tCy\tjunior\t3\t540\tD\t540\tAlgorithms",
+                    "2\tBob\tsenior\t2\t640\tB\t640\tNetworks", "2\tBea\tjunior\t2\t640\tB\t640\tNetworks",
+                    "1\tAnn\tjunior\t1\t764\tA\t764\tAdvanced DBMS", "2\tBob\tsenior\t2\t764\tD\t764\tAdvanced DBMS",
+                    "2\tBea\tjunior\t2\t764\tD\t764\tAdvanced DBMS", "3\tCy\tjunior\t3\t764\tNULL\t764\tAdvanced DBMS"};
+        case 5:
+            return {"w\t3", "x\t3", "y\t0", "z\t1", "NULL\t2"};
+        default:
+            return {"w\t1", "x\t2", "y\t0", "z\t1", "NULL\t1"};
     }
-    return {{"w", 1}, {"x", 2}, {"y", 0}, {"z", 1}, {"", 1}};
+}
+
+std::string format_row(const rqe::Row& row) {
+    std::string line;
+    for (std::size_t i = 0; i < row.column_count(); i++) {
+        if (i > 0) {
+            line += '\t';
+        }
+        const auto& value = row.value(i);
+        if (value.is_null()) {
+            line += "NULL";
+        } else if (const auto* integer = std::get_if<std::int64_t>(&value.storage())) {
+            line += std::to_string(*integer);
+        } else if (const auto* text = std::get_if<rqe::ValueString>(&value.storage())) {
+            line.append(text->data(), text->size());
+        } else if (const auto* number = std::get_if<double>(&value.storage())) {
+            line += std::to_string(*number);
+        } else {
+            line += std::get<bool>(value.storage()) ? "true" : "false";
+        }
+    }
+    return line;
+}
+
+// Generated runs use three enrollments per student and one course per twenty students.
+std::unique_ptr<rqe::Plan> build_query(const QueryArguments& arguments, const rqe::queries::QueryOptions& options) {
+    namespace queries = rqe::queries;
+    const auto scan = [](rqe::Schema schema, std::vector<rqe::Row> rows) -> std::unique_ptr<rqe::Plan> {
+        return std::make_unique<rqe::ScanPlan>(std::move(schema), std::move(rows));
+    };
+    if (arguments.query >= 5) {
+        auto relation = arguments.rows ?
+            queries::generated_grouping_relation(*arguments.rows, *arguments.rows / 10 + 1) :
+            scan(queries::grouping_relation_schema(), queries::grouping_relation_fixture());
+        return arguments.query == 5 ? queries::make_query_5(std::move(relation), options)
+                                    : queries::make_query_6(std::move(relation), options);
+    }
+    std::unique_ptr<rqe::Plan> students;
+    std::unique_ptr<rqe::Plan> enrollment;
+    std::unique_ptr<rqe::Plan> courses;
+    if (arguments.rows) {
+        const std::uint64_t count = *arguments.rows;
+        const std::uint64_t course_count = std::max<std::uint64_t>(count / 20, 10);
+        students = queries::generated_students(count);
+        enrollment = queries::generated_enrollment(3 * count, count, course_count);
+        courses = queries::generated_courses(course_count);
+    } else {
+        students = scan(queries::students_schema(), queries::students_fixture());
+        enrollment = scan(queries::enrollment_schema(), queries::enrollment_fixture());
+        courses = scan(queries::courses_schema(), queries::courses_fixture());
+    }
+    switch (arguments.query) {
+        case 1:
+            return queries::make_query_1(std::move(students), std::move(enrollment), options);
+        case 2:
+            return queries::make_query_2(std::move(students), std::move(enrollment), options);
+        case 3:
+            return queries::make_query_3(std::move(students), std::move(enrollment), options);
+        default:
+            return queries::make_query_4(std::move(students), std::move(enrollment), std::move(courses), options);
+    }
 }
 
 void run_query(const QueryArguments& arguments) {
     rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
     rqe::queries::QueryOptions options;
     options.placement = arguments.placement;
-    // Each witness pair charges four filters of filter_bits / 8 bytes, so small budgets get smaller filters.
+    // Each distinct or grouping witness pair charges four filters of filter_bits / 8 bytes, so small budgets get smaller filters.
     options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
                                                           std::size_t{1} << 15);
-    auto relation = arguments.rows ?
-        rqe::queries::generated_grouping_relation(*arguments.rows, *arguments.rows / 10 + 1) :
-        std::make_unique<rqe::ScanPlan>(rqe::queries::grouping_relation_schema(),
-                                        rqe::queries::grouping_relation_fixture());
-    const auto plan = arguments.mode == "query-5" ? rqe::queries::make_query_5(std::move(relation), options)
-                                                  : rqe::queries::make_query_6(std::move(relation), options);
-    const auto expected = expected_fixture_groups(arguments.mode);
+    const auto plan = build_query(arguments, options);
+    const auto expected = expected_fixture_lines(arguments.query);
 
     // The report prints only after verification succeeds, so a failed run writes nothing to standard output.
     std::ostringstream report;
-    report << "mode=" << arguments.mode << '\n'
-           << "placement=" << (arguments.placement == rqe::queries::Placement::InSort ? "in-sort" : "in-stream")
-           << '\n';
+    report << "mode=" << arguments.mode << '\n';
+    if (arguments.query >= 5) {
+        report << "placement="
+               << (arguments.placement == rqe::queries::Placement::InSort ? "in-sort" : "in-stream") << '\n';
+    }
     auto iterator = plan->make_iterator(context);
-    std::uint64_t groups = 0;
+    std::uint64_t rows = 0;
     try {
         iterator->open();
         rqe::Row row;
         while (iterator->next(row)) {
-            const auto& b = row.value(0);
-            const std::string_view name = b.is_null() ? std::string_view{} :
-                std::string_view{std::get<rqe::ValueString>(b.storage()).data(),
-                                 std::get<rqe::ValueString>(b.storage()).size()};
-            const auto count = std::get<std::int64_t>(row.value(1).storage());
             if (!arguments.rows) {
-                if (groups >= expected.size() || expected[groups].first != name || expected[groups].second != count) {
-                    throw std::runtime_error("Query output differs from the fixture's expected groups");
+                const auto line = format_row(row);
+                if (rows >= expected.size() || expected[rows] != line) {
+                    throw std::runtime_error("Query output differs from the fixture's expected rows");
                 }
-                report << (b.is_null() ? std::string_view{"NULL"} : name) << '\t' << count << '\n';
+                report << line << '\n';
             }
-            groups++;
+            rows++;
         }
     } catch (...) {
         try {
@@ -358,14 +438,21 @@ void run_query(const QueryArguments& arguments) {
         throw;
     }
     iterator->close();
-    if (!arguments.rows && groups != expected.size()) {
-        throw std::runtime_error("Query output has the wrong number of groups");
+    if (!arguments.rows && rows != expected.size()) {
+        throw std::runtime_error("Query output has the wrong number of rows");
     }
     const auto& stats = context.stats();
+    std::uint64_t spilled_runs = 0;
+    for (const auto& metrics : stats.sort_metrics) {
+        spilled_runs += metrics.initial_runs.size();
+    }
     report << "rows_scanned=" << stats.rows_scanned << '\n'
-           << "rows_output=" << groups << '\n'
+           << "rows_output=" << rows << '\n'
            << "row_comparisons=" << stats.row_comparisons << '\n'
-           << "key_column_comparisons=" << stats.key_column_comparisons << '\n';
+           << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+           << "sort_passes=" << stats.sort_metrics.size() << '\n'
+           << "all_sorts_initial_runs=" << spilled_runs << '\n';
+    // The detailed measurements below describe the query's last sort.
     print_sort_metrics(report, stats);
     report << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
            << "bytes_read=" << stats.bytes_read << '\n'
@@ -378,7 +465,7 @@ void run_query(const QueryArguments& arguments) {
 
 int main(int argc, char* argv[]) {
     const std::string_view mode = argc >= 2 ? argv[1] : "sort";
-    const bool query = mode == "query-5" || mode == "query-6";
+    const bool query = is_query_mode(mode);
     const auto query_arguments = query ? parse_query_arguments(mode, argc, argv) : std::nullopt;
     const bool valid_arguments = mode == "file-demo" ? argc == 3 :
                                  mode == "file-sort" ? argc == 4 :

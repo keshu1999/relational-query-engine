@@ -41,7 +41,33 @@ foreach(arguments IN ITEMS "query-5" "query-5;in-stream" "query-5;in-sort"
     endif()
 endforeach()
 
-# A generated input far larger than a 64 KiB budget must spill and still verify through its witnesses.
+# The driver verifies every fixture row itself, so these checks pin a few distinctive rows and the row counts.
+set(join_cases
+    "query-1|2\tBea\tjunior\t2\t640\tB\n|9"
+    "query-2|3\tCy\tjunior\t3\t540\tD\n|3"
+    "query-3|5\tEd\tjunior\tNULL\tNULL\tNULL\n|10"
+    "query-4|3\tCy\tjunior\t3\t764\tNULL\t764\tAdvanced DBMS\n|8")
+foreach(join_case IN LISTS join_cases)
+    string(REPLACE "|" ";" fields "${join_case}")
+    list(GET fields 0 query)
+    list(GET fields 1 row)
+    list(GET fields 2 count)
+    run_query(0 ${query})
+    string(FIND "${last_output}" "${row}" position)
+    if(position EQUAL -1 OR NOT last_output MATCHES "rows_output=${count}\n" OR
+       NOT last_output MATCHES "PASS: ${query}\n$")
+        message(FATAL_ERROR "${query}: incorrect fixture result\n${last_output}")
+    endif()
+endforeach()
+
+# Generated inputs far larger than a 64 KiB budget must spill and still verify through their witnesses.
+foreach(query IN ITEMS query-1 query-2 query-3 query-4)
+    run_query(0 ${query} 5000 65536)
+    if(NOT last_output MATCHES "all_sorts_initial_runs=([2-9]|[1-9][0-9]+)\n" OR
+       NOT last_output MATCHES "PASS: ${query}\n$")
+        message(FATAL_ERROR "${query}: generated input did not spill and verify\n${last_output}")
+    endif()
+endforeach()
 foreach(query IN ITEMS query-5 query-6)
     run_query(0 ${query} in-sort 20000 65536)
     if(NOT last_output MATCHES "initial_runs=([2-9]|[1-9][0-9]+)\n" OR
@@ -51,7 +77,8 @@ foreach(query IN ITEMS query-5 query-6)
 endforeach()
 
 foreach(arguments IN ITEMS "query-5;bogus" "query-5;in-sort;10" "query-5;in-sort;10;0"
-                           "query-6;in-sort;ten;65536" "query-6;in-sort;10;100000001" "query-6;in-sort;10;65536;extra")
+                           "query-6;in-sort;ten;65536" "query-6;in-sort;10;100000001" "query-6;in-sort;10;65536;extra"
+                           "query-1;in-sort" "query-2;10" "query-4;10;65536;extra" "query-7")
     run_query(2 ${arguments})
     if(NOT last_error MATCHES "Usage: Test.exe")
         message(FATAL_ERROR "${arguments}: invalid arguments did not report usage\n${last_error}")

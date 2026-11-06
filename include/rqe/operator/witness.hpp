@@ -3,6 +3,8 @@
 
 #include "rqe/execution/plan.hpp"
 #include "rqe/grouping/grouping.hpp"
+#include "rqe/operator/filter.hpp"
+#include "rqe/operator/merge_join.hpp"
 #include "rqe/sort/sort_key.hpp"
 
 #include <cstddef>
@@ -13,29 +15,37 @@
 
 namespace rqe {
 
-enum class WitnessRole { Input, Output };
+// RightInput is the second input of a binary operator such as MergeJoin; Input is its first.
+enum class WitnessRole { Input, RightInput, Output };
 
-// The operator-specific result check an output witness runs at normal exhaustion against its paired input witness.
-// Multiset requires the output to preserve the input rows exactly.
+// The operator-specific check an output witness runs at normal exhaustion: Multiset requires exactly the input rows, and Filter exactly the input rows satisfying the predicate.
 // Distinct and Grouping require strictly increasing output keys and equal duplicate-insensitive bit-vector filters of input and output keys, so a match is probabilistic evidence while a mismatch proves an error.
 // Grouping also reconciles key-weighted sums of COUNT(*), COUNT(column) and Int64 SUM, and checks that every MIN and MAX value occurs in its group's input.
+// Join pairs per-key group facts from both sorted inputs to predict joined pairs, unmatched rows, semi and anti rows, or set rows, then compares fingerprints.
 struct WitnessCheck {
     enum class Kind {
         Multiset,
         Distinct,
-        Grouping
+        Grouping,
+        Filter,
+        Join
     };
 
     Kind kind;
-    // Key columns in the input schema, with the order the operator sorted them in.
+    // Key columns in the input schema, with the order the operator sorted them in; for Join, the left input's key.
     SortKey input_key;
     std::vector<Aggregate> aggregates;
     // Size of each bit-vector filter, a power of two of at least 64; larger filters detect errors on more keys.
     std::size_t filter_bits = std::size_t{1} << 15;
+    RowPredicate predicate;
+    MergeJoinMode join_mode = MergeJoinMode::Inner;
+    SortKey right_key;
 
     [[nodiscard]] static WitnessCheck multiset();
     [[nodiscard]] static WitnessCheck distinct(SortKey input_key);
     [[nodiscard]] static WitnessCheck grouping(SortKey input_key, std::vector<Aggregate> aggregates);
+    [[nodiscard]] static WitnessCheck filter(RowPredicate predicate);
+    [[nodiscard]] static WitnessCheck join(MergeJoinMode mode, SortKey left_key, SortKey right_key);
 };
 
 // Single-threaded: one input may join an output session during a child pull.
@@ -55,15 +65,20 @@ private:
         bool operator==(const Summary&) const = default;
     };
     struct Facts;
+    struct JoinFacts;
     bool input_open_ = false;
+    bool right_input_open_ = false;
     bool output_open_ = false;
     bool input_claimed_ = false;
+    bool right_input_claimed_ = false;
     bool pulling_child_ = false;
     bool verifying_ = false;
     bool input_complete_ = false;
+    bool right_input_complete_ = false;
     Summary input_summary_{};
     std::shared_ptr<const WitnessCheck> check_;
     std::unique_ptr<Facts> input_facts_;
+    std::unique_ptr<JoinFacts> join_facts_;
 };
 
 // Result checks run only at normal exhaustion.

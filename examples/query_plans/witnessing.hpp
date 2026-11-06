@@ -3,6 +3,8 @@
 
 #include "query_plans.hpp"
 
+#include "rqe/operator/filter.hpp"
+#include "rqe/operator/merge_join.hpp"
 #include "rqe/operator/sort.hpp"
 #include "rqe/operator/witness.hpp"
 
@@ -33,6 +35,30 @@ inline std::unique_ptr<Plan> witnessed_sort(std::unique_ptr<Plan> child, const Q
     auto input = std::make_unique<WitnessPlan>(std::move(child), state, WitnessRole::Input);
     auto sort = std::make_unique<SortPlan>(std::move(input), key);
     return std::make_unique<WitnessPlan>(std::move(sort), state, WitnessRole::Output, key, true);
+}
+
+// A filter is witnessed by requiring its output to be exactly the input rows that satisfy the predicate.
+inline std::unique_ptr<Plan> witnessed_filter(std::unique_ptr<Plan> child, const QueryOptions& options,
+                                              const RowPredicate& predicate) {
+    return witness_operator(std::move(child), options, WitnessCheck::filter(predicate),
+                            [&](std::unique_ptr<Plan> input) {
+        return std::make_unique<FilterPlan>(std::move(input), predicate);
+    });
+}
+
+// Places a MergeJoin between left and right input witnesses and a join output witness that share fresh state.
+inline std::unique_ptr<Plan> witnessed_join(std::unique_ptr<Plan> left, std::unique_ptr<Plan> right,
+                                            const SortKey& left_key, const SortKey& right_key, MergeJoinMode mode,
+                                            const QueryOptions& options) {
+    if (!options.witnessed) {
+        return std::make_unique<MergeJoinPlan>(std::move(left), std::move(right), left_key, right_key, mode);
+    }
+    auto state = std::make_shared<WitnessState>();
+    auto left_input = std::make_unique<WitnessPlan>(std::move(left), state, WitnessRole::Input);
+    auto right_input = std::make_unique<WitnessPlan>(std::move(right), state, WitnessRole::RightInput);
+    auto join = std::make_unique<MergeJoinPlan>(std::move(left_input), std::move(right_input), left_key, right_key,
+                                                mode);
+    return std::make_unique<WitnessPlan>(std::move(join), state, WitnessCheck::join(mode, left_key, right_key));
 }
 
 }

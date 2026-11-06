@@ -315,7 +315,13 @@ private:
         if (remaining <= fixed) {
             return 0;
         }
-        return (remaining - fixed) / per_reader;
+        const std::size_t fan_in = (remaining - fixed) / per_reader;
+        if (with_writer) {
+            return fan_in;
+        }
+        // The final merge stays allocated while the consumer streams, so it takes half the spare memory and leaves the rest to operators above and beside it, such as a join's other sort.
+        // It still takes a two-way merge whenever the whole budget allows one.
+        return std::max(std::min<std::size_t>(fan_in, 2), fan_in / 2);
     }
 
     // Picks the next intermediate merge, whose width lets every later merge use the full fan-in.

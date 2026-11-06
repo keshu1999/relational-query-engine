@@ -6,7 +6,7 @@ BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
 
-.PHONY: all configure test test-unit test-sort test-grouping test-queries test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort query-5 query-6 help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-queries test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort query-1 query-2 query-3 query-4 query-5 query-6 test-join help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -25,6 +25,9 @@ test-sort: all
 
 test-grouping: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L grouping --output-on-failure
+
+test-join: all
+	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L join --output-on-failure
 
 test-queries: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L queries --output-on-failure
@@ -47,6 +50,18 @@ demo-witness: configure
 demo-file-sort: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-file-sort --parallel "$(JOBS)"
 
+query-1: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-1 --parallel "$(JOBS)"
+
+query-2: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-2 --parallel "$(JOBS)"
+
+query-3: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-3 --parallel "$(JOBS)"
+
+query-4: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-4 --parallel "$(JOBS)"
+
 query-5: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-5 --parallel "$(JOBS)"
 
@@ -60,14 +75,19 @@ help:
 	  'make demo-sort    Run and verify Scan + standalone stable merge sort' \
 	  'make demo-witness Run Scan + Sort with input/output witnesses' \
 	  'make demo-file-sort Write a witnessed file-sort demo (destination must be new)' \
+	  'make query-1      Run students joined with enrollment on id' \
+	  'make query-2      Run query 1 for junior students with D grades' \
+	  'make query-3      Run students left join enrollment on id' \
+	  'make query-4      Run students, enrollment and courses with two merge joins' \
 	  'make query-5      Run count(A) group by B, in-stream and in-sort' \
 	  'make query-6      Run count(distinct A) group by B, in-stream and in-sort' \
 	  'make test         Run all tests' \
 	  'make test-unit    Run unit tests' \
 	  'make test-sort    Run comparator, merge-sort, loser-tree, and Sort tests' \
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
+	  'make test-join    Run MergeJoin, set operation, and join witness tests' \
 	  'make test-queries Run the query plan tests' \
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
 	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2' \
-	  'Joins, queries 1-4, and SQL parsing are not ready yet.'
+	  'SQL parsing and the extra-credit features are not ready yet.'

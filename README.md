@@ -19,17 +19,23 @@ optimization planned for later development.
 - Duplicate removal and grouped aggregation (`COUNT(*)`, `COUNT`, `SUM`, `MIN`,
   `MAX`, `AVG`) in two placements: inside `Sort`, where tied keys collapse during
   run formation and again while runs merge, and in `InStream` over sorted input.
-- Input/output witnesses: sort order with probabilistic row preservation, and
-  distinct/grouping checks for key uniqueness, key-set bit-vector filters, and
-  reconciled aggregate values.
-- Runnable query plans 5 (`count(A) group by B`) and 6
-  (`count(distinct A) group by B`), each with its own test file.
+- `MergeJoin` over inputs sorted on their keys: inner; left, right, and full
+  outer; left/right semi and anti joins; and intersection, union, and
+  difference with DISTINCT semantics. Joins never match NULL keys, and a
+  many-to-many key group that outgrows memory is replayed from a run file.
+- Input/output witnesses that verify each operator's result at end of input:
+  sort order with probabilistic row preservation; distinct/grouping key
+  uniqueness, key-set bit-vector filters, and reconciled aggregates; filter
+  output against qualifying input rows; and join pairs, unmatched rows,
+  semi/anti rows, and set rows predicted from both inputs' key groups.
+- Runnable query plans 1-6, each with its own test file.
 - Persistent binary results with checked completion and no-overwrite publication.
 
-The engine is under development. Merge joins, set operations, query plans 1-4,
-and SQL parsing are not yet available. Execution budgets cover row, sort,
-run-file, and witness allocations; complete query-wide memory accounting is
-still in progress.
+The engine is under development; SQL parsing and the extra-credit features
+(read-ahead, offset-value coding, cache-sized runs, adaptive sorting, hash join,
+multi-tier sorting) are not yet available. Execution budgets cover row, sort,
+run-file, join-group, and witness allocations; complete query-wide memory
+accounting is still in progress.
 Each row must be much smaller than the memory budget: at small budgets, rows of
 about a fifth of the budget or more are rejected before merging begins.
 
@@ -91,26 +97,34 @@ be new. Publication requires filesystem hard-link support.
 `make demo-file-sort` writes `build/file-sort-demo.run` with the default build
 directory; subsequent runs require a new output path through the CLI.
 
-Run queries 5 and 6 over `T(A INT64, B STRING)`:
+Run the six query plans:
 
 ```sh
-make query-5
-make query-6
+make query-1        # students s, enrollment e where s.id = e.id
+make query-2        # ... and s.year = 'junior' and e.grade = 'D'
+make query-3        # students s left join enrollment e on s.id = e.id
+make query-4        # ... joined with courses c on c.no = e.no (two merge joins)
+make query-5        # count(A) group by B, in InStream and inside Sort
+make query-6        # count(distinct A) group by B, as two operators
+./build/Test.exe query-4 20000 65536
 ./build/Test.exe query-5 in-sort 200000 65536
 ```
 
-`make query-5` and `make query-6` run each query twice, with grouping in
-`InStream` and inside `Sort`, over a 13-row fixture that covers duplicates,
-NULL A values, a group whose A values are all NULL (reported as count 0), and a
-NULL B group; the driver verifies the printed groups. Every operator in these
-plans runs between input and output witnesses. Supplying `ROWS MEMORY_BYTES`
-instead generates that many rows under the given budget (at most `MEMORY_SIZE`)
+Queries 1-4 read small `students`, `enrollment`, and `courses` fixtures with
+duplicate and unmatched ids, NULL ids, years, and grades, and an enrollment in
+an unknown course. Queries 5 and 6 read a 13-row `T(A INT64, B STRING)` fixture
+with duplicates, NULL A values, a group whose A values are all NULL (reported
+as count 0), and a NULL B group. The driver prints each result row and checks
+it against the expected fixture output, and every operator in these plans runs
+between input and output witnesses. Supplying `ROWS MEMORY_BYTES` instead
+generates input of that size under the given budget (at most `MEMORY_SIZE`)
 and prints the sort measurements, so small budgets show spilled runs and
 intermediate merges.
 
-Use `make test-grouping` for distinct/grouping tests, `make test-queries` for
-the query plan tests, and `make test-storage` for codec, run-file, scan, and
-result-writing tests. Use `make help` for additional build and test commands.
+Use `make test-grouping` for distinct/grouping tests, `make test-join` for
+merge join and set operation tests, `make test-queries` for the query plan
+tests, and `make test-storage` for codec, run-file, scan, and result-writing
+tests. Use `make help` for additional build and test commands.
 
 ## Configuration
 

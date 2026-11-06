@@ -117,19 +117,29 @@ add_executable(rqe_sort_grouping_test unit/sort_grouping_test.cpp)
 target_link_libraries(rqe_sort_grouping_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME sort_grouping COMMAND rqe_sort_grouping_test)
 
+add_executable(rqe_merge_join_test unit/merge_join_test.cpp)
+target_link_libraries(rqe_merge_join_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME merge_join_operator COMMAND rqe_merge_join_test)
+
+add_executable(rqe_witness_join_test unit/witness_join_test.cpp)
+target_link_libraries(rqe_witness_join_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME witness_join COMMAND rqe_witness_join_test)
+
 add_executable(rqe_witness_grouping_test unit/witness_grouping_test.cpp)
 target_link_libraries(rqe_witness_grouping_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME witness_grouping COMMAND rqe_witness_grouping_test)
 
-foreach(query IN ITEMS 5 6)
+foreach(query IN ITEMS 1 2 3 4 5 6)
     add_executable(rqe_query_${query}_test plans/query_${query}_test.cpp)
     target_include_directories(rqe_query_${query}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/plans)
     target_link_libraries(rqe_query_${query}_test
         PRIVATE rqe_test_support rqe_query_plans rqe_project_options rqe_project_warnings
     )
     add_test(NAME query_${query} COMMAND rqe_query_${query}_test)
-    set_tests_properties(query_${query} PROPERTIES LABELS "queries;grouping")
+    set_tests_properties(query_${query} PROPERTIES LABELS "queries")
 endforeach()
+set_tests_properties(query_1 query_2 query_3 query_4 PROPERTIES LABELS "queries;join")
+set_tests_properties(query_5 query_6 PROPERTIES LABELS "queries;grouping")
 
 add_executable(rqe_witness_test unit/witness_test.cpp)
 target_link_libraries(rqe_witness_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
@@ -236,12 +246,13 @@ set_tests_properties(
     value column schema row row_comparator merge_sort loser_tree sort_metrics scan sort_operator filter_operator witness_operator generated_scan
     execution_helpers execution_context execution_context_explicit_options
     project_execution_options memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
-    group_reducer in_stream_operator sort_grouping witness_grouping
+    group_reducer in_stream_operator sort_grouping witness_grouping merge_join_operator witness_join
     PROPERTIES LABELS "unit"
 )
 set_tests_properties(row_comparator merge_sort loser_tree sort_metrics sort_operator PROPERTIES LABELS "unit;sort")
 set_tests_properties(group_reducer in_stream_operator witness_grouping PROPERTIES LABELS "unit;grouping")
 set_tests_properties(sort_grouping PROPERTIES LABELS "unit;sort;grouping")
+set_tests_properties(merge_join_operator witness_join PROPERTIES LABELS "unit;join")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer PROPERTIES LABELS "unit;storage")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)
