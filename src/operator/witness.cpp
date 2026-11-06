@@ -121,7 +121,7 @@ bool is_set_operation(MergeJoinMode mode) noexcept {
     return mode == MergeJoinMode::Intersect || mode == MergeJoinMode::Union || mode == MergeJoinMode::Except;
 }
 
-// The splitmix64 finalizer spreads every input bit across the result, which filter positions and weighted sums rely on.
+// splitmix64 finalizer, which spreads every input bit for filter positions and weighted sums.
 std::uint64_t mix(std::uint64_t value) noexcept {
     value ^= value >> 30;
     value *= 0xbf58476d1ce4e5b9ULL;
@@ -180,21 +180,19 @@ struct WitnessState::Facts {
     WitnessWords totals;
 };
 
-// Per-key group facts from both sorted join inputs, paired like a merge so each input row is summarized once.
-// Pairing predicts every result the operator can produce: joined pairs, unmatched rows on either side, semi and anti rows, and distinct set rows.
+// Per-key group facts from both sorted join inputs, paired like a merge to predict every result the join can produce.
 struct WitnessState::JoinFacts {
     struct Group {
         Row first;
         bool null_key = false;
         std::uint64_t key_hash = 0;
         Summary rows{};
-        // Sum of the rows' pair factors, whose product across two matched groups predicts every pairing at once.
+        // Sum of the rows' pair factors; the product of two matched groups' sums predicts all their pairings.
         std::uint64_t factor_sum = 0;
         std::uint64_t all_null_rows = 0;
     };
 
-    // Count of joined pairs and modular sums of their key hashes, their halves' fingerprints, and the products of their halves' pair factors.
-    // The product sum ties each left row to its partners, so re-pairing rows within a group changes it even when every row keeps its frequency.
+    // Joined-pair count and sums; product_sum ties each left row to its partners, so re-pairing inside a group is caught.
     struct Pairs {
         std::uint64_t count = 0;
         std::uint64_t key_sum = 0;
@@ -209,7 +207,6 @@ struct WitnessState::JoinFacts {
         return mix(row_fingerprint + (side == 0 ? 0x9e3779b97f4a7c15ULL : 0xc2b2ae3d27d4eb4fULL)) | 1;
     }
 
-    // Removes rows that all share one fingerprint from a summary.
     static Summary without(Summary summary, std::uint64_t rows, std::uint64_t row_fingerprint) noexcept {
         summary.count -= rows;
         summary.sum -= rows * row_fingerprint;
@@ -265,8 +262,7 @@ struct WitnessState::JoinFacts {
         resolve();
     }
 
-    // True when the other side can no longer produce a group matching this completed one.
-    // That holds once the other side has ended or its open group's key is beyond this group's, and immediately for a NULL join key, so completed groups never pile up waiting.
+    // A completed group is unmatched once the other side has ended or passed its key, or at once for a NULL join key.
     [[nodiscard]] bool settled_unmatched(int side, const Group& group) const {
         const int other = 1 - side;
         if (ended[other] || (!is_set_operation(check->join_mode) && group.null_key)) {
@@ -279,7 +275,6 @@ struct WitnessState::JoinFacts {
                          : cross->compare(open[other]->first, group.first) > 0;
     }
 
-    // Groups resolve in key order, as the operator merges them, and as early as each outcome is certain.
     void resolve() {
         if (!cross && schemas[0] && schemas[1]) {
             cross.emplace(*schemas[0], key(0), *schemas[1], key(1), stats);
@@ -625,7 +620,6 @@ public:
                         throw std::runtime_error("Witness detected a repeated key");
                     }
                 }
-                // The old row is no longer needed once the comparison succeeds.
                 previous_.reset();
                 retained = candidate.clone(context_.memory());
             }
@@ -659,6 +653,10 @@ public:
         previous_.reset();
         failed_ = false;
         child_->close();
+    }
+
+    std::size_t release_memory(std::size_t bytes) override {
+        return is_open_ ? child_->release_memory(bytes) : 0;
     }
 
 private:
@@ -830,7 +828,6 @@ private:
         }
     }
 
-    // Releases the session's shared verification state, including the charged filters.
     void end_session() noexcept {
         state_->verifying_ = false;
         state_->check_.reset();

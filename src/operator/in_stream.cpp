@@ -34,7 +34,6 @@ public:
         if (failed_) {
             throw std::logic_error("InStream iterator must be closed after a failure");
         }
-        // A failure can leave a half-combined group or a consumed row behind, so continuing would emit wrong groups.
         try {
             return next_group(output);
         } catch (...) {
@@ -48,6 +47,10 @@ public:
         is_open_ = false;
         failed_ = false;
         child_->close();
+    }
+
+    std::size_t release_memory(std::size_t bytes) override {
+        return is_open_ ? child_->release_memory(bytes) : 0;
     }
 
 private:

@@ -19,9 +19,8 @@ struct RunFileInfo {
     std::uint64_t file_bytes = 0;
 };
 
-// Requires an empty temporary file; its owner and context must outlive the writer.
-// External file mutation is unsupported.
-// Buffers, encoded rows and an estimate of the writer's own bookkeeping use the context budget.
+// Writes into an empty temporary file whose owner and context outlive the writer, and which nothing else mutates.
+// Buffers, encoded rows and bookkeeping are charged to the context budget.
 class RunWriter {
 public:
     RunWriter(const TempRunFile& file, const Schema& schema,
@@ -30,13 +29,12 @@ public:
     RunWriter(const RunWriter&) = delete;
     RunWriter& operator=(const RunWriter&) = delete;
 
-    // Bytes a writer charges for its state, schema copy, path and C stream, for memory planning.
+    // Bookkeeping charged while the file is open, for memory planning.
     [[nodiscard]] static std::size_t metadata_bytes(const Schema& schema, std::size_t path_length) noexcept;
 
     // A failed append/finish makes this writer terminal and releases its buffers.
     void append(const Row& row);
-    // Writes the required footer, flushes and closes, and is idempotent after success.
-    // This is checked completion, not an fsync/durability guarantee.
+    // Writes the footer, flushes and closes; idempotent after success, and not an fsync durability guarantee.
     [[nodiscard]] RunFileInfo finish();
 
 private:
@@ -44,9 +42,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Caller keeps the file immutable/alive and context alive throughout reading.
+// The file must stay unchanged and the context alive while reading; buffers, decoded rows and bookkeeping are charged.
 // Errors: invalid_argument (format), filesystem_error (I/O), bad_alloc (budget).
-// Buffers, decoded rows and an estimate of the reader's own bookkeeping use the context budget.
 class RunReader {
 public:
     RunReader(const std::filesystem::path& path, const Schema& schema,
@@ -55,7 +52,7 @@ public:
     RunReader(const RunReader&) = delete;
     RunReader& operator=(const RunReader&) = delete;
 
-    // Bytes a reader charges for its state, schema copy, path and C stream, for memory planning.
+    // Bookkeeping charged while the file is open, for memory planning.
     [[nodiscard]] static std::size_t metadata_bytes(const Schema& schema, std::size_t path_length) noexcept;
 
     // Preserves output on EOF or failure, and repeated normal EOF returns false.

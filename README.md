@@ -14,6 +14,14 @@ optimization planned for later development.
 - Stable external merge sort: input that fits is sorted in memory; larger input
   spills sorted runs and merges them with a stable loser tree, adding
   intermediate merges and shrinking merge buffers when the budget is tight.
+- Graceful degradation into and beyond one merge step. Input just beyond memory
+  spills only part of it and merges the rest straight from memory, so the data
+  written grows with the excess instead of jumping to the whole input; when runs
+  outnumber the final fan-in, only the smallest contiguous runs merge first.
+- Operators that hold rows between `next()` calls, such as a finished sort, can
+  move them to temporary storage on request without changing their output: a
+  merge join keeps half the budget for its right input this way, and a sort short
+  of memory asks its input to do so before spilling its own rows.
 - Sort measurements: input/output rows, run counts and sizes, merge fan-ins, and
   comparison counts with a log2(N!) reference.
 - Duplicate removal and grouped aggregation (`COUNT(*)`, `COUNT`, `SUM`, `MIN`,
@@ -47,8 +55,11 @@ witness state. Plan and iterator objects, schemas held by operators, and the
 reported statistics are not charged; per-run statistics lists keep their first
 1,024 entries, with exact totals. A sort rejects rows too large to guarantee a
 two-way merge: measured limits are about 12% of a 16 KiB budget, 14% of 32 KiB,
-and 19-20% from 64 KiB up. Queries 1-3, 5, and 6 run from 16 KiB and query 4,
-with four sorts and two joins live at once, from 64 KiB, whatever the input size.
+and 19-20% from 64 KiB up. Measured over generated inputs of 0 to 1,000 rows in
+steps of 25 and 1,500 to 20,000 rows, queries 5 and 6 run from 16 KiB, queries
+1-3 from 32 KiB, and query 4, with four sorts and two joins live at once, from
+64 KiB. Below those floors some sizes fail with `bad_alloc`, because the merge
+readers of a join's two sorts and the witnesses' retained rows no longer fit.
 
 ## Build
 
@@ -90,6 +101,33 @@ execution counters. The witness example checks sorted order and compares
 input/output fingerprints; fingerprints are probabilistic. Both sort examples
 preserve input order among equal keys.
 Queries are currently assembled in C++; the executable does not accept SQL.
+
+Sort generated input under a chosen budget, or sweep sizes around its
+boundaries:
+
+```sh
+make sort-spill     # 20,000 rows under 64 KiB
+make sort-sweep     # sizes around the in-memory and single-merge boundaries at 1 MiB
+./build/Test.exe sort 100000 1048576 duplicates compound
+./build/Test.exe sort-sweep 65536 descending
+```
+
+`sort ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound]` sorts generated
+`sort_input(key INT64 nullable, seq INT64, payload STRING)` rows, where seq is
+each row's input position and payloads are 20 to 60 bytes. DISTRIBUTION is
+`random` (default), `ascending`, `descending`, `duplicates` (ten key values),
+`constant`, or `nulls` (every fourth key NULL, sorted last). A single key sorts
+on key; a compound key then sorts seq descending. The sort runs between
+witnesses, the driver independently checks key order and, among tied keys, the
+seq order stability requires, and it prints comparisons against log2(N!), run
+counts and sizes, resident rows, merges, fan-ins, peak memory, and bytes moved.
+`sort-sweep MEMORY_BYTES [DISTRIBUTION] [single|compound] [MAX_ROWS]` searches
+for the largest input sorted entirely in memory and the largest merged in one
+step (up to MAX_ROWS, default 200,000), then tabulates sorts on both sides of
+each. At 1 MiB, for example, 2,744 rows sort in memory; one more row writes
+848 rows and merges 1,897 from memory; writes reach the whole input at about
+twice that size, and beyond tiny inputs comparisons stay within about 1.02-1.10
+times log2(N!) for random keys.
 
 Run the file pipeline with new output paths:
 

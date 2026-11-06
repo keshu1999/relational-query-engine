@@ -1,6 +1,8 @@
 #ifndef RQE_EXECUTION_ITERATOR_HPP
 #define RQE_EXECUTION_ITERATOR_HPP
 
+#include <cstddef>
+
 namespace rqe {
 
 class Row;
@@ -9,23 +11,21 @@ class Iterator {
 public:
     virtual ~Iterator() = default;
 
-    // Starts execution from the beginning and must precede next().
-    // Opening an already-open iterator throws std::logic_error without restarting it.
-    // Exhaustion does not implicitly close the iterator.
-    // After close(), open() starts a new pass while statistics remain cumulative.
+    // Starts a pass and must precede next(); opening an already-open iterator throws std::logic_error.
+    // Exhaustion does not close the iterator, and statistics stay cumulative across passes.
     virtual void open() = 0;
 
-    // Returns true and replaces output with an independently owned row.
-    // Returns false at exhaustion, leaving output unchanged.
-    // Subsequent calls remain false until close()/open() starts a new pass.
+    // Returns true with an independently owned row, or false at exhaustion and until the next pass, leaving output unchanged.
     // Calling before open() or after close() throws std::logic_error.
     [[nodiscard]] virtual bool next(Row& output) = 0;
 
-    // Ends execution and releases resources for the current pass.
+    // Ends the pass and releases its resources; required after exhaustion, early termination and failure alike.
     // Safe before open(), after a failed open(), and when already closed.
-    // Call on early termination and execution failure as well as exhaustion.
-    // Does not reset accumulated execution statistics.
     virtual void close() = 0;
+
+    // Moves up to bytes of memory this subtree holds between next() calls to temporary storage, so operators beside it can use them; results are unchanged.
+    // Returns the bytes freed, which may fall short; by default nothing is held.
+    virtual std::size_t release_memory(std::size_t /*bytes*/) { return 0; }
 };
 
 }

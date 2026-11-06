@@ -74,6 +74,7 @@ add_library(rqe_query_plans
     examples/query_plans/query_4.cpp
     examples/query_plans/query_5.cpp
     examples/query_plans/query_6.cpp
+    examples/query_plans/sort_relation.cpp
 )
 target_include_directories(rqe_query_plans PUBLIC ${PROJECT_SOURCE_DIR}/examples/query_plans)
 target_link_libraries(rqe_query_plans
@@ -110,6 +111,20 @@ add_custom_target(run-witness
 
 add_custom_target(run-file-sort
     COMMAND $<TARGET_FILE:rqe_driver> file-demo "${CMAKE_CURRENT_BINARY_DIR}/file-sort-demo.run"
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+
+# A 64 KiB budget makes 20,000 generated rows spill and merge; the sweep shows the in-memory and single-merge transitions.
+add_custom_target(run-sort-spill
+    COMMAND $<TARGET_FILE:rqe_driver> sort 20000 65536
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+add_custom_target(run-sort-sweep
+    COMMAND $<TARGET_FILE:rqe_driver> sort-sweep 1048576
     DEPENDS rqe_driver
     USES_TERMINAL
     VERBATIM

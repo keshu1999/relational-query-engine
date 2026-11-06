@@ -4,6 +4,7 @@
 #include "rqe/data/row.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/plan.hpp"
+#include "rqe/sort/sort_key.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,29 @@ struct QueryOptions {
     std::size_t witness_filter_bits = std::size_t{1} << 15;
 };
 
+// Key distributions of the generated sort relation.
+enum class KeyDistribution {
+    Random,
+    Ascending,
+    Descending,
+    Duplicates,
+    Constant,
+    Nulls
+};
+
+// sort_input(key INT64 nullable, seq INT64, payload STRING), where seq is each row's input position.
+[[nodiscard]] Schema sort_relation_schema();
+
+// Rows carry 20 to 60 payload bytes; Duplicates draws keys from ten values, and Nulls makes every fourth key NULL.
+[[nodiscard]] std::unique_ptr<Plan> generated_sort_relation(std::uint64_t rows, KeyDistribution distribution);
+
+// The sort key on key ascending with NULLs last, and for a compound key then seq descending.
+[[nodiscard]] SortKey sort_relation_key(bool compound);
+
+// A witnessed plain sort of the generated relation.
+[[nodiscard]] std::unique_ptr<Plan> make_sort(std::unique_ptr<Plan> relation, bool compound,
+                                              const QueryOptions& options);
+
 // students(id INT64, name STRING, year STRING nullable), the left relation of queries 1 to 4.
 [[nodiscard]] Schema students_schema();
 
@@ -43,14 +67,13 @@ struct QueryOptions {
 // Four courses, one of which nobody takes.
 [[nodiscard]] std::vector<Row> courses_fixture();
 
-// Deterministic generated relations of any size with the same edge cases: duplicate ids, students without enrollments, unknown students and courses, and NULL ids, years and grades.
+// Generated relations of any size with the same edge cases as the fixtures.
 [[nodiscard]] std::unique_ptr<Plan> generated_students(std::uint64_t rows);
 [[nodiscard]] std::unique_ptr<Plan> generated_enrollment(std::uint64_t rows, std::uint64_t students,
                                                          std::uint64_t courses);
 [[nodiscard]] std::unique_ptr<Plan> generated_courses(std::uint64_t rows);
 
-// Query 1, from students s, enrollment e where s.id = e.id: sort both on id, then an inner MergeJoin.
-// Output is the student columns then the enrollment columns, in ascending id.
+// Query 1: students joined with enrollment on id (sort both, inner MergeJoin), in ascending id.
 [[nodiscard]] std::unique_ptr<Plan> make_query_1(std::unique_ptr<Plan> students, std::unique_ptr<Plan> enrollment,
                                                  const QueryOptions& options);
 
@@ -62,8 +85,7 @@ struct QueryOptions {
 [[nodiscard]] std::unique_ptr<Plan> make_query_3(std::unique_ptr<Plan> students, std::unique_ptr<Plan> enrollment,
                                                  const QueryOptions& options);
 
-// Query 4, from students s, enrollment e, courses c where c.no = e.no and s.id = e.id, as two merge joins.
-// The students-enrollment result is re-sorted on e.no before it joins courses sorted on no.
+// Query 4: students, enrollment and courses joined on id and then no, re-sorting the first join's output on e.no.
 [[nodiscard]] std::unique_ptr<Plan> make_query_4(std::unique_ptr<Plan> students, std::unique_ptr<Plan> enrollment,
                                                  std::unique_ptr<Plan> courses, const QueryOptions& options);
 
@@ -73,19 +95,15 @@ struct QueryOptions {
 // Thirteen unsorted rows covering duplicates, NULL A values, a group whose A values are all NULL, and a NULL B group.
 [[nodiscard]] std::vector<Row> grouping_relation_fixture();
 
-// A deterministic relation of any size, generated row by row without holding the relation in memory.
-// Every 19th B and every 5th A is NULL, and the group B = "b0" holds only NULL A values.
+// A generated relation of any size; every 19th B and every 5th A is NULL, and group "b0" has only NULL A values.
 [[nodiscard]] std::unique_ptr<Plan> generated_grouping_relation(std::uint64_t rows, std::uint64_t groups);
 
-// Query 5, count(A) group by B, output (B, count_a) in ascending B with NULL B last.
-// NULL A values are not counted, but their rows still form groups, so an all-NULL group reports zero.
-// InStream sorts on B and then groups in InStream; InSort groups inside Sort.
+// Query 5: count(A) group by B as (B, count_a), NULL B last; an all-NULL group still reports zero.
+// InStream sorts on B and groups in InStream; InSort groups inside Sort.
 [[nodiscard]] std::unique_ptr<Plan> make_query_5(std::unique_ptr<Plan> relation, const QueryOptions& options);
 
-// Query 6, count(distinct A) group by B, output (B, count_distinct_a) in ascending B with NULL B last.
-// InSort is the two-operator plan: Sort with in-sort distinct on (B, A), then InStream grouped count(A).
-// InStream sorts on (B, A), removes duplicates in one InStream and counts in another.
-// Distinct keeps one NULL-A row per group, which COUNT(A) ignores, so an all-NULL group still reports zero.
+// Query 6: count(distinct A) group by B as (B, count_distinct_a), NULL B last; an all-NULL group reports zero.
+// InSort is the two-operator plan (Sort distinct on (B, A), then InStream count); InStream uses Sort, InStream distinct, InStream count.
 [[nodiscard]] std::unique_ptr<Plan> make_query_6(std::unique_ptr<Plan> relation, const QueryOptions& options);
 
 }

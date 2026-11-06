@@ -14,9 +14,7 @@ namespace rqe {
 
 class RowComparator {
 public:
-    // Owns schema and key, but borrows stats.
-    // The statistics object must outlive this comparator and all copies.
-    // Copies update the same statistics object.
+    // Owns schema and key and borrows stats, which must outlive the comparator and every copy.
     RowComparator(
         Schema schema,
         SortKey key,
@@ -26,10 +24,8 @@ public:
     // Throws invalid_argument on mismatch without changing statistics.
     void validate_row(const Row& row) const;
 
-    // Returns -1, 0, or 1 for left-before-right, tied keys, or left-after-right.
-    // Ties concern only sort keys, not whole-row equality or SQL equality.
-    // Checks row widths and visited key columns only, so use validate_row() for full schema validation before sorting.
-    // Updates the borrowed statistics even though this method is const.
+    // Returns -1, 0, or 1 on sort keys only (not whole-row or SQL equality), updating the borrowed statistics.
+    // Checks only row widths and visited key columns; validate_row() does full validation.
     [[nodiscard]] int compare(const Row& left, const Row& right) const;
 
     // Equivalent to compare(left, right) < 0, including its statistics updates.

@@ -1,4 +1,5 @@
 #include "rqe/operator/sort.hpp"
+#include "rqe/operator/merge_join.hpp"
 #include "rqe/operator/scan.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/execution_context.hpp"
@@ -364,6 +365,141 @@ void test_many_runs_keep_metadata_bounded() {
     require(std::filesystem::is_empty(directory.path()), "many-run sort left run files behind");
 }
 
+// Rows (key, id, payload) with tied keys, so output order also proves stability through id.
+std::vector<Row> tied_rows(std::int64_t count) {
+    std::vector<Row> rows;
+    for (std::int64_t i = 0; i < count; i++) {
+        rows.push_back(Row{{Value{(i * 37) % 101}, Value{i}, Value{std::string(40, static_cast<char>('a' + i % 26))}}});
+    }
+    return rows;
+}
+
+Schema tied_schema() {
+    return Schema{{{"key", DataType::Int64}, {"id", DataType::Int64}, {"payload", DataType::String}}};
+}
+
+// Drains the iterator, requiring ascending keys with ids increasing among ties, and returns the row count.
+std::size_t drain_stable(Iterator& iterator) {
+    Row output;
+    std::size_t rows = 0;
+    std::int64_t key = std::numeric_limits<std::int64_t>::min();
+    std::int64_t id = -1;
+    while (iterator.next(output)) {
+        const auto next_key = std::get<std::int64_t>(output.value(0).storage());
+        const auto next_id = std::get<std::int64_t>(output.value(1).storage());
+        require(key < next_key || (key == next_key && id < next_id), "sort output is out of order or unstable");
+        key = next_key;
+        id = next_id;
+        rows++;
+    }
+    return rows;
+}
+
+SortMetrics sort_rows(std::int64_t count, std::size_t budget, const std::filesystem::path& directory) {
+    SortPlan plan{std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{0}}};
+    ExecutionContext context{ExecutionOptions{budget, directory, 42, false}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    require(drain_stable(*iterator) == static_cast<std::size_t>(count), "sort lost rows");
+    iterator->close();
+    require(context.memory().peak_bytes() <= budget && context.memory().used_bytes() == 0, "sort broke its budget");
+    return context.stats().sort_metrics.back();
+}
+
+void test_spilling_grows_with_the_excess() {
+    // Input one row beyond memory writes only part of it, and writes grow steadily with the excess instead of jumping to the whole input.
+    rqe::test::TemporaryDirectory directory;
+    constexpr std::size_t budget = 262144;
+    std::int64_t fit = 1;
+    while (sort_rows(2 * fit, budget, directory.path()).initial_run_count == 0) {
+        fit *= 2;
+    }
+    std::int64_t failing = 2 * fit;
+    while (failing - fit > 1) {
+        const std::int64_t middle = fit + (failing - fit) / 2;
+        (sort_rows(middle, budget, directory.path()).initial_run_count == 0 ? fit : failing) = middle;
+    }
+    const auto just_beyond = sort_rows(fit + 1, budget, directory.path());
+    require(just_beyond.initial_run_count > 0 && just_beyond.in_memory_rows > 0, "input just beyond memory kept no rows resident");
+    require(just_beyond.initial_run_rows < static_cast<std::uint64_t>(fit) / 2, "input just beyond memory wrote most of its rows");
+    require(just_beyond.initial_run_rows + just_beyond.in_memory_rows == static_cast<std::uint64_t>(fit + 1),
+            "spilled and resident rows do not add up to the input");
+    std::uint64_t previous = just_beyond.initial_run_rows;
+    for (const std::int64_t count : {fit + fit / 4, fit + fit / 2, 2 * fit, 3 * fit}) {
+        const auto metrics = sort_rows(count, budget, directory.path());
+        require(metrics.initial_run_rows >= previous && metrics.initial_run_rows <= static_cast<std::uint64_t>(count),
+                "spilled rows did not grow steadily with the input");
+        previous = metrics.initial_run_rows;
+    }
+    require(std::filesystem::is_empty(directory.path()), "graceful spilling left run files behind");
+}
+
+void test_release_memory_keeps_order() {
+    // Releasing memory moves the tail of the held rows to runs, in memory-only and resident cases, without changing the output.
+    rqe::test::TemporaryDirectory directory;
+    for (const std::int64_t count : {300, 760}) {
+        SortPlan plan{std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{0}}};
+        ExecutionContext context{ExecutionOptions{262144, directory.path(), 42, false}};
+        auto iterator = plan.make_iterator(context);
+        require(iterator->release_memory(1024) == 0, "a closed sort released memory");
+        iterator->open();
+        require(context.stats().sort_metrics.back().in_memory_rows > 0, "the sort held no rows to release");
+        Row output;
+        require(iterator->next(output), "sort ended early");
+        const std::size_t used = context.memory().used_bytes();
+        const std::size_t freed = iterator->release_memory(used / 2);
+        require(freed > 0 && context.memory().used_bytes() + freed <= used, "release freed nothing");
+        // Only held rows can move, so a sort with merge readers frees less than one holding everything in memory.
+        require(count != 300 || freed >= used / 4, "an in-memory sort released too little");
+        (void)iterator->release_memory(std::size_t{1} << 30);
+        const auto& metrics = context.stats().sort_metrics.back();
+        // Rows already passed to the merge or the consumer stay unwritten.
+        require(metrics.in_memory_rows <= 2 && metrics.initial_run_rows + metrics.in_memory_rows == static_cast<std::uint64_t>(count),
+                "release did not move every held row to runs");
+        require(drain_stable(*iterator) + 1 == static_cast<std::size_t>(count), "release changed the output");
+        iterator->close();
+        output = Row{};
+        require(context.memory().used_bytes() == 0, "release leaked memory");
+        require(std::filesystem::is_empty(directory.path()), "release left run files behind");
+    }
+}
+
+void test_join_inputs_share_memory() {
+    // Each input alone needs most of the budget, so the join's right sort runs only after the left releases its excess.
+    rqe::test::TemporaryDirectory directory;
+    constexpr std::int64_t count = 300;
+    const auto plan = [&] {
+        return std::make_unique<MergeJoinPlan>(
+            std::make_unique<SortPlan>(std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{1}}),
+            std::make_unique<SortPlan>(std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{1}}),
+            SortKey{KeyColumn{1}}, SortKey{KeyColumn{1}}, MergeJoinMode::Inner);
+    };
+    constexpr std::size_t budget = 131072;
+    ExecutionContext probe{ExecutionOptions{budget, directory.path(), 42, false}};
+    {
+        SortPlan alone{std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{1}}};
+        auto iterator = alone.make_iterator(probe);
+        iterator->open();
+        require(probe.memory().used_bytes() > budget / 2, "one input does not need most of the budget");
+        iterator->close();
+    }
+    ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
+    auto iterator = plan()->make_iterator(context);
+    iterator->open();
+    Row output;
+    std::int64_t expected_id = 0;
+    while (iterator->next(output)) {
+        require(std::get<std::int64_t>(output.value(1).storage()) == expected_id &&
+                std::get<std::int64_t>(output.value(4).storage()) == expected_id, "join paired the wrong rows");
+        expected_id++;
+    }
+    require(expected_id == count, "join lost rows");
+    require(context.stats().sort_metrics.front().initial_run_rows > 0, "the left sort did not release memory");
+    iterator->close();
+    output = Row{};
+    require(context.memory().used_bytes() == 0 && std::filesystem::is_empty(directory.path()), "join leaked resources");
+}
+
 struct Probe { int closes = 0; bool fail_close = false; bool fail_open = false; };
 class FailingIterator final : public Iterator {
 public:
@@ -418,6 +554,9 @@ int main() {
         {"external sort skewed row sizes", test_external_sort_skewed_row_sizes},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
+        {"spilling grows with the excess", test_spilling_grows_with_the_excess},
+        {"release memory keeps order", test_release_memory_keeps_order},
+        {"join inputs share memory", test_join_inputs_share_memory},
         {"plan validation and lifetime", test_plan_validation_and_lifetime},
         {"child failure cleanup", test_child_failure_cleanup},
     });

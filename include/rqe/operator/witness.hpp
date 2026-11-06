@@ -18,10 +18,10 @@ namespace rqe {
 // RightInput is the second input of a binary operator such as MergeJoin; Input is its first.
 enum class WitnessRole { Input, RightInput, Output };
 
-// The operator-specific check an output witness runs at normal exhaustion: Multiset requires exactly the input rows, and Filter exactly the input rows satisfying the predicate.
-// Distinct and Grouping require strictly increasing output keys and equal duplicate-insensitive bit-vector filters of input and output keys, so a match is probabilistic evidence while a mismatch proves an error.
-// Grouping also reconciles key-weighted sums of COUNT(*), COUNT(column) and Int64 SUM, and checks that every MIN and MAX value occurs in its group's input.
-// Join pairs per-key group facts from both sorted inputs to predict joined pairs, unmatched rows, semi and anti rows, or set rows, then compares fingerprints.
+// The check an output witness runs at normal exhaustion; Multiset and Filter require exactly the (qualifying) input rows.
+// Distinct and Grouping require strictly increasing keys and equal bit-vector key filters, so a match is probabilistic evidence and a mismatch proves an error.
+// Grouping also reconciles key-weighted COUNT and Int64 SUM totals and finds every MIN and MAX in its group's input.
+// Join pairs per-key group facts from both sorted inputs to predict every result row, then compares fingerprints.
 struct WitnessCheck {
     enum class Kind {
         Multiset,

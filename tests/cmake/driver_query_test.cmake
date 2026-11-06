@@ -68,6 +68,11 @@ foreach(query IN ITEMS query-1 query-2 query-3 query-4)
         message(FATAL_ERROR "${query}: generated input did not spill and verify\n${last_output}")
     endif()
 endforeach()
+# Sizes where a join's left input holds most of the budget, which once starved its right input or the sort above.
+foreach(arguments IN ITEMS "query-1;100;32768" "query-1;200;65536" "query-2;400;32768" "query-3;100;32768"
+                           "query-4;125;131072" "query-4;400;131072")
+    run_query(0 ${arguments})
+endforeach()
 foreach(query IN ITEMS query-5 query-6)
     run_query(0 ${query} in-sort 20000 65536)
     if(NOT last_output MATCHES "initial_runs=([2-9]|[1-9][0-9]+)\n" OR

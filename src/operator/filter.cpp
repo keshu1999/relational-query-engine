@@ -39,6 +39,10 @@ public:
         is_open_ = false;
     }
 
+    std::size_t release_memory(std::size_t bytes) override {
+        return is_open_ ? child_->release_memory(bytes) : 0;
+    }
+
 private:
     std::unique_ptr<Iterator> child_;
     RowPredicate predicate_;

@@ -294,6 +294,14 @@ add_test(NAME driver_file_pipeline
 )
 set_tests_properties(driver_file_pipeline PROPERTIES LABELS "driver;storage")
 
+add_test(NAME driver_sorts
+    COMMAND ${CMAKE_COMMAND}
+        "-DDRIVER=$<TARGET_FILE:rqe_driver>"
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/driver-sorts"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_sort_test.cmake"
+)
+set_tests_properties(driver_sorts PROPERTIES LABELS "driver;sort")
+
 add_test(NAME driver_queries
     COMMAND ${CMAKE_COMMAND}
         "-DDRIVER=$<TARGET_FILE:rqe_driver>"

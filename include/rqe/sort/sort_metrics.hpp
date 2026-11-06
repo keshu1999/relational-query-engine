@@ -21,10 +21,10 @@ struct MergeMetrics {
 
 // Measurements of one Sort pass, registered when open() succeeds.
 // output_rows and collapsed_rows grow while the consumer streams and are final only after exhaustion.
-// Initial runs are the spilled batches; a purely in-memory sort has none and reports in_memory_rows instead.
+// Initial runs are the spilled parts of batches; in_memory_rows counts rows sorted and merged without ever being written.
 // With in-sort grouping, collapsed_rows counts rows absorbed into an earlier tied row, so input_rows equals output_rows plus collapsed_rows at exhaustion.
 struct SortMetrics {
-    // The per-run and per-merge lists keep only their first entries, so reporting stays bounded however many runs a sort writes.
+    // The lists keep their first entries; the totals below stay exact.
     static constexpr std::size_t listed_entries_limit = 1024;
 
     std::uint64_t input_rows = 0;
@@ -33,18 +33,16 @@ struct SortMetrics {
     std::uint64_t collapsed_rows = 0;
     std::vector<RunMetrics> initial_runs;
     std::vector<MergeMetrics> intermediate_merges;
-    // Exact totals over every initial run and intermediate merge, including those beyond the listed entries.
     std::uint64_t initial_run_count = 0;
     std::uint64_t initial_run_rows = 0;
     std::uint64_t initial_run_bytes = 0;
     std::uint64_t intermediate_merge_count = 0;
+    // Inputs of the final merge, counting the rows still in memory as one.
     std::size_t final_fan_in = 0;
     std::size_t merge_buffer_bytes = 0;
 
-    // Counts one initial run in the totals and lists it while the list has room.
     void record_initial_run(const RunMetrics& run);
 
-    // Counts one intermediate merge and lists it while the list has room.
     void record_intermediate_merge(const MergeMetrics& merge);
 };
 

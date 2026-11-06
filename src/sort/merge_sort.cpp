@@ -1,6 +1,7 @@
 #include "rqe/sort/merge_sort.hpp"
 
 #include <cstddef>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -71,29 +72,36 @@ void sort_range(
 }
 
 template <typename RowVector>
-void stable_merge_sort_impl(RowVector& rows, const RowComparator& comparator) {
+void stable_merge_sort_impl(RowVector& rows, std::size_t count, const RowComparator& comparator) {
     // Validate before any row moves, because a late comparison failure could discard rows already moved into scratch.
-    for (const auto& row : rows) {
-        comparator.validate_row(row);
+    for (std::size_t i = 0; i < count; i++) {
+        comparator.validate_row(rows[i]);
     }
 
-    if (rows.size() < 2) {
+    if (count < 2) {
         return;
     }
 
-    RowVector scratch(rows.size(), rows.get_allocator());
+    RowVector scratch(count, rows.get_allocator());
 
-    sort_range(rows, scratch, 0, rows.size(), comparator);
+    sort_range(rows, scratch, 0, count, comparator);
 }
 
 }
 
 void stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator) {
-    stable_merge_sort_impl(rows, comparator);
+    stable_merge_sort_impl(rows, rows.size(), comparator);
 }
 
 void stable_merge_sort(BudgetedRows& rows, const RowComparator& comparator) {
-    stable_merge_sort_impl(rows, comparator);
+    stable_merge_sort_impl(rows, rows.size(), comparator);
+}
+
+void stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparator& comparator) {
+    if (count > rows.size()) {
+        throw std::invalid_argument("Sort prefix is longer than the rows");
+    }
+    stable_merge_sort_impl(rows, count, comparator);
 }
 
 }

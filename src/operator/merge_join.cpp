@@ -136,7 +136,6 @@ public:
         }
     }
 
-    // Finishes a spilled group's run so it can be replayed.
     void seal() {
         if (writer_) {
             (void)writer_->finish();
@@ -156,7 +155,6 @@ public:
         }
     }
 
-    // The next row of the current replay, or null at its end.
     [[nodiscard]] const Row* next() {
         if (!file_) {
             return position_ < rows_.size() ? &rows_[position_++] : nullptr;
@@ -169,7 +167,7 @@ public:
     }
 
 private:
-    // Spills unless another row still leaves room for the vector's growth, the next input rows, an output row and a replay buffer.
+    // Spills unless memory still leaves room for this row, the next input rows, an output row and replay buffers.
     [[nodiscard]] bool must_spill(const Row& row) const {
         const std::size_t encoded = RowCodec::encoded_size(row, schema_);
         const std::size_t row_bound = encoded + allocation_slack_bytes +
@@ -236,7 +234,14 @@ public:
             throw std::logic_error("MergeJoin iterator is already open");
         }
         try {
+            const std::size_t before = context_.memory().used_bytes();
             left_.child->open();
+            // The right input gets at least half the budget, so a left input holding more moves the excess to temporary storage.
+            const std::size_t held = context_.memory().used_bytes() - std::min(before, context_.memory().used_bytes());
+            const std::size_t share = context_.memory().limit_bytes() / 2;
+            if (held > share) {
+                (void)left_.child->release_memory(held - share);
+            }
             right_.child->open();
             fill(left_);
             fill(right_);
@@ -258,7 +263,6 @@ public:
         if (failed_) {
             throw std::logic_error("MergeJoin iterator must be closed after a failure");
         }
-        // A failure can drop a consumed row or leave a group half replayed, so continuing would emit a wrong result.
         try {
             return is_set_operation(mode_) ? next_set_row(output) : next_join_row(output);
         } catch (...) {
@@ -269,6 +273,14 @@ public:
 
     void close() override {
         release();
+    }
+
+    std::size_t release_memory(std::size_t bytes) override {
+        if (!is_open_) {
+            return 0;
+        }
+        const std::size_t freed = left_.child->release_memory(bytes);
+        return freed >= bytes ? freed : freed + right_.child->release_memory(bytes - freed);
     }
 
 private:
@@ -335,7 +347,7 @@ private:
                 return false;
             }
             int order = !left_.current ? 1 : !right_.current ? -1 : cross_.compare(*left_.current, *right_.current);
-            // Tied keys containing NULL are not SQL-equal, so the left row counts as unmatched and the right row follows once the left side moves past it.
+            // Tied keys with NULLs are not SQL-equal: the left row is unmatched, and the right row follows.
             if (order == 0 && cross_.left_key_has_null(*left_.current)) {
                 order = -1;
             }
@@ -384,7 +396,7 @@ private:
         }
     }
 
-    // Duplicates collapse on both sides, so each distinct row is emitted at most once.
+    // Emits each distinct row at most once.
     bool next_set_row(Row& output) {
         while (true) {
             if (!left_.current && !right_.current) {
