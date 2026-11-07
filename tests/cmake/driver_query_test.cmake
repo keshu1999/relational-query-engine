@@ -81,12 +81,23 @@ foreach(query IN ITEMS query-5 query-6)
     endif()
 endforeach()
 
-foreach(arguments IN ITEMS "query-5;bogus" "query-5;in-sort;10" "query-5;in-sort;10;0"
-                           "query-6;in-sort;ten;65536" "query-6;in-sort;10;100000001" "query-6;in-sort;10;65536;extra"
-                           "query-1;in-sort" "query-2;10" "query-4;10;65536;extra" "query-7")
-    run_query(2 ${arguments})
-    if(NOT last_error MATCHES "Usage: Test.exe")
-        message(FATAL_ERROR "${arguments}: invalid arguments did not report usage\n${last_error}")
+# Each invalid command names its reason in one line.
+foreach(case IN ITEMS "query-5 needs ROWS and MEMORY_BYTES together, not just 'bogus'|query-5|bogus"
+                      "query-5 needs ROWS and MEMORY_BYTES together, not just '10'|query-5|in-sort|10"
+                      "MEMORY_BYTES must be a whole number from 1 to 100000000 (MEMORY_SIZE), not '0'|query-5|in-sort|10|0"
+                      "ROWS must be a whole number, not 'ten'|query-6|in-sort|ten|65536"
+                      "MEMORY_BYTES must be a whole number from 1 to 100000000 (MEMORY_SIZE), not '100000001'|query-6|in-sort|10|100000001"
+                      "query-6 has too many arguments|query-6|in-sort|10|65536|extra"
+                      "in-stream and in-sort apply only to query-5 and query-6|query-1|in-sort"
+                      "query-2 needs ROWS and MEMORY_BYTES together, not just '10'|query-2|10"
+                      "query-4 has too many arguments|query-4|10|65536|extra"
+                      "unknown command 'query-7'|query-7")
+    string(REPLACE "|" ";" fields "${case}")
+    list(POP_FRONT fields reason)
+    run_query(2 ${fields})
+    string(FIND "${last_error}" "Invalid arguments: ${reason}" position)
+    if(NOT position EQUAL 0 OR NOT last_error MATCHES "\nRun Test.exe --help for usage.\n$")
+        message(FATAL_ERROR "${fields}: did not report '${reason}'\n${last_error}")
     endif()
 endforeach()
 

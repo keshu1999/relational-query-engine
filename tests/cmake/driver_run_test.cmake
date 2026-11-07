@@ -115,7 +115,7 @@ expect_rejected(2 "unknown join mode 'sideways'" ${people} ${depts} --on "dept =
 expect_rejected(2 "on both sides of the join" ${people} ${depts} --on "dept = dept" --select dept)
 expect_rejected(2 "not a valid literal for column salary" ${people} --where "salary = 'x'")
 expect_rejected(2 "unknown type 'number'" --input "${work}/people.csv" --schema "id:number")
-expect_rejected(2 "--memory must be between" ${people} --memory 0)
+expect_rejected(2 "--memory must be a whole number from 1 to 100000000" ${people} --memory 0)
 expect_rejected(1 "line 3: invalid value 'x' in column id"
     --input "${work}/bad.csv" --schema "id:int64,name:string,dept:string?,salary:double?")
 expect_rejected(1 "Cannot open CSV input" --input "${work}/missing.csv" --schema "id:int64")

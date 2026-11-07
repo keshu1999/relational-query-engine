@@ -27,6 +27,7 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -42,7 +43,63 @@
 #include <variant>
 #include <vector>
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
+
+// Reports use ANSI colors only on a terminal, and NO_COLOR or TERM=dumb turns them off.
+bool use_color(int descriptor) {
+    const char* term = std::getenv("TERM");
+    if (std::getenv("NO_COLOR") != nullptr || (term != nullptr && std::string_view{term} == "dumb")) {
+        return false;
+    }
+#if defined(_WIN32)
+    return _isatty(descriptor) != 0;
+#else
+    return isatty(descriptor) != 0;
+#endif
+}
+
+std::string paint(std::string_view text, std::string_view color, bool enabled) {
+    return enabled ? std::string{color} + std::string{text} + "\x1b[0m" : std::string{text};
+}
+
+bool is_report_key(std::string_view text) {
+    return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    });
+}
+
+// Writes a report, coloring the key of each key=value line, PASS lines, and the sweep table's header when color is on.
+void emit(std::ostream& out, const std::string& report, bool color) {
+    if (!color) {
+        out << report;
+        return;
+    }
+    std::size_t start = 0;
+    while (start < report.size()) {
+        const std::size_t end = std::min(report.find('\n', start), report.size());
+        const std::string_view line{report.data() + start, end - start};
+        const std::size_t equals = line.find('=');
+        if (line.starts_with("PASS: ")) {
+            out << paint(line, "\x1b[1;32m", true);
+        } else if (line.starts_with("rows\t")) {
+            out << paint(line, "\x1b[1m", true);
+        } else if (equals != std::string_view::npos && is_report_key(line.substr(0, equals))) {
+            out << paint(line.substr(0, equals), "\x1b[36m", true) << line.substr(equals);
+        } else {
+            out << line;
+        }
+        if (end < report.size()) {
+            out << '\n';
+        }
+        start = end + 1;
+    }
+}
 
 void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
@@ -60,7 +117,7 @@ void print_usage(std::ostream& output) {
            << "       Test.exe query-5 [in-stream|in-sort] [ROWS MEMORY_BYTES]\n"
            << "       Test.exe query-6 [in-sort|in-stream] [ROWS MEMORY_BYTES]\n"
            << "File commands use (key INT64, label STRING); OUTPUT must not exist.\n"
-           << "Default: sort. Demos use four fixed rows and verify their output.\n"
+           << "Default: sort. Demos use twenty fixed rows with tied keys and verify their output.\n"
            << "sort without ROWS calls the standalone helper; witness uses the Sort iterator.\n"
            << "These are small in-memory demos, not budget or external-sort tests.\n"
            << "sort with ROWS generates sort_input(key, seq, payload) and sorts it under\n"
@@ -75,16 +132,31 @@ void print_usage(std::ostream& output) {
            << "run reads CSV (.csv, .tsv) or run files as SPEC, such as id:int64,name:string?\n"
            << "where ? marks a nullable column, and writes CSV to standard output unless\n"
            << "--output names a .csv, .tsv or run file. MODE is inner (default), left, right,\n"
-           << "full, left-semi, right-semi, left-anti, right-anti, intersect, union or except.\n";
+           << "full, left-semi, right-semi, left-anti, right-anti, intersect, union or except.\n"
+           << "Reports are colored on a terminal unless NO_COLOR is set.\n";
 }
 
+// Twenty rows whose tied keys carry first, second and third labels, so sorted output shows that ties keep input order.
 std::vector<rqe::Row> demo_rows() {
-    return {
-        rqe::Row{{rqe::Value{3}, rqe::Value{"three"}}},
-        rqe::Row{{rqe::Value{1}, rqe::Value{"one"}}},
-        rqe::Row{{rqe::Value{2}, rqe::Value{"two-first"}}},
-        rqe::Row{{rqe::Value{2}, rqe::Value{"two-second"}}},
-    };
+    static const std::array<std::pair<int, const char*>, 20> rows{{
+        {7, "seven-first"}, {3, "three-first"}, {9, "nine"}, {1, "one-first"}, {3, "three-second"},
+        {5, "five-first"}, {1, "one-second"}, {8, "eight"}, {3, "three-third"}, {2, "two"},
+        {6, "six-first"}, {4, "four"}, {6, "six-second"}, {10, "ten"}, {1, "one-third"},
+        {7, "seven-second"}, {12, "twelve"}, {0, "zero"}, {11, "eleven"}, {5, "five-second"}}};
+    std::vector<rqe::Row> result;
+    for (const auto& [key, label] : rows) {
+        result.push_back(rqe::Row{{rqe::Value{key}, rqe::Value{label}}});
+    }
+    return result;
+}
+
+// The demo rows in key order with ties in input order, computed with std::stable_sort rather than the engine.
+std::vector<rqe::Row> sorted_demo_rows() {
+    auto rows = demo_rows();
+    std::stable_sort(rows.begin(), rows.end(), [](const rqe::Row& left, const rqe::Row& right) {
+        return std::get<std::int64_t>(left.value(0).storage()) < std::get<std::int64_t>(right.value(0).storage());
+    });
+    return rows;
 }
 
 std::vector<rqe::Row> collect_rows(
@@ -181,17 +253,19 @@ void print_sort_metrics(std::ostream& output, const rqe::ExecutionStats& stats) 
 void print_file_summary(std::string_view mode, const std::filesystem::path& output,
                         const rqe::RunFileInfo& info, const rqe::ExecutionContext& context) {
     const auto& stats = context.stats();
-    std::cout << "mode=" << mode << '\n'
-              << "output=" << output.string() << '\n'
-              << "rows_scanned=" << stats.rows_scanned << '\n'
-              << "rows_output=" << info.row_count << '\n'
-              << "row_comparisons=" << stats.row_comparisons << '\n'
-              << "key_column_comparisons=" << stats.key_column_comparisons << '\n';
-    print_sort_metrics(std::cout, stats);
-    std::cout << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
-              << "bytes_read=" << stats.bytes_read << '\n'
-              << "bytes_written=" << stats.bytes_written << '\n'
-              << "PASS: " << mode << '\n';
+    std::ostringstream report;
+    report << "mode=" << mode << '\n'
+           << "output=" << output.string() << '\n'
+           << "rows_scanned=" << stats.rows_scanned << '\n'
+           << "rows_output=" << info.row_count << '\n'
+           << "row_comparisons=" << stats.row_comparisons << '\n'
+           << "key_column_comparisons=" << stats.key_column_comparisons << '\n';
+    print_sort_metrics(report, stats);
+    report << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
+           << "bytes_read=" << stats.bytes_read << '\n'
+           << "bytes_written=" << stats.bytes_written << '\n'
+           << "PASS: " << mode << '\n';
+    emit(std::cout, report.str(), use_color(1));
 }
 
 void run_file_demo(const std::filesystem::path& output) {
@@ -212,11 +286,11 @@ void run_file_demo(const std::filesystem::path& output) {
     rqe::ExecutionContext verification{rqe::project::make_execution_options()};
     rqe::RunReader reader{output, schema, verification, SSD_PAGE_SIZE};
     rqe::Row row;
-    for (std::size_t index : std::array<std::size_t, 4>{1, 2, 3, 0}) {
+    for (const auto& expected : sorted_demo_rows()) {
         if (!reader.next(row)) {
             throw std::runtime_error("File demo result ended early");
         }
-        verify_row(row, rows[index]);
+        verify_row(row, expected);
     }
     if (reader.next(row) || info.row_count != rows.size() || context.stats().rows_scanned != rows.size()) {
         throw std::runtime_error("File demo returned an incorrect row count");
@@ -247,10 +321,10 @@ void run_demo(std::string_view mode) {
         const rqe::RowComparator comparator{
             schema, rqe::SortKey{rqe::KeyColumn{0}}, context.stats()};
         rqe::stable_merge_sort(rows, comparator);
-        // Independent expected order includes payloads to check tied-row stability.
-        verify_rows(rows, {input[1], input[2], input[3], input[0]});
+        // The expected order includes the labels, so tied rows must keep their input order.
+        verify_rows(rows, sorted_demo_rows());
     } else if (mode == "witness") {
-        verify_rows(rows, {input[1], input[2], input[3], input[0]});
+        verify_rows(rows, sorted_demo_rows());
     } else {
         verify_rows(rows, input);
     }
@@ -259,16 +333,18 @@ void run_demo(std::string_view mode) {
     if (stats.rows_scanned != input.size()) {
         throw std::runtime_error("Demo scan count is incorrect");
     }
-    std::cout << "mode=" << mode << '\n';
+    std::ostringstream report;
+    report << "mode=" << mode << '\n';
     for (const auto& row : rows) {
-        std::cout << std::get<std::int64_t>(row.value(0).storage()) << '\t'
-                  << std::get<rqe::ValueString>(row.value(1).storage()) << '\n';
+        report << std::get<std::int64_t>(row.value(0).storage()) << '\t'
+               << std::get<rqe::ValueString>(row.value(1).storage()) << '\n';
     }
-    std::cout << "rows_scanned=" << stats.rows_scanned << '\n'
-              << "rows_output=" << rows.size() << '\n'
-              << "row_comparisons=" << stats.row_comparisons << '\n'
-              << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
-              << "PASS: " << mode << '\n';
+    report << "rows_scanned=" << stats.rows_scanned << '\n'
+           << "rows_output=" << rows.size() << '\n'
+           << "row_comparisons=" << stats.row_comparisons << '\n'
+           << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+           << "PASS: " << mode << '\n';
+    emit(std::cout, report.str(), use_color(1));
 }
 
 struct SortArguments {
@@ -314,35 +390,36 @@ std::string_view distribution_name(rqe::queries::KeyDistribution distribution) {
     return "unknown";
 }
 
-std::optional<std::size_t> parse_memory(std::string_view text) {
+std::size_t parse_memory(std::string_view text, const char* name) {
     const auto memory = parse_number(text);
     if (!memory || *memory == 0 || *memory > MEMORY_SIZE) {
-        return std::nullopt;
+        throw std::invalid_argument(std::string{name} + " must be a whole number from 1 to " +
+                                    std::to_string(MEMORY_SIZE) + " (MEMORY_SIZE), not '" + std::string{text} + "'");
     }
     return static_cast<std::size_t>(*memory);
 }
 
+std::uint64_t parse_rows(std::string_view text) {
+    const auto rows = parse_number(text);
+    if (!rows) {
+        throw std::invalid_argument("ROWS must be a whole number, not '" + std::string{text} + "'");
+    }
+    return *rows;
+}
+
 // sort takes ROWS and MEMORY_BYTES first, and sort-sweep takes MEMORY_BYTES first.
 // The optional words after them may come in any order.
-std::optional<SortArguments> parse_sort_arguments(bool sweep, int argc, char* argv[]) {
+SortArguments parse_sort_arguments(bool sweep, int argc, char* argv[]) {
     const std::vector<std::string_view> rest(argv + 2, argv + argc);
     const std::size_t required = sweep ? 1 : 2;
     if (rest.size() < required) {
-        return std::nullopt;
+        throw std::invalid_argument(sweep ? "sort-sweep needs MEMORY_BYTES" : "sort needs ROWS and MEMORY_BYTES");
     }
     SortArguments arguments;
     if (!sweep) {
-        const auto rows = parse_number(rest[0]);
-        if (!rows) {
-            return std::nullopt;
-        }
-        arguments.rows = *rows;
+        arguments.rows = parse_rows(rest[0]);
     }
-    const auto memory = parse_memory(rest[required - 1]);
-    if (!memory) {
-        return std::nullopt;
-    }
-    arguments.memory_bytes = *memory;
+    arguments.memory_bytes = parse_memory(rest[required - 1], "MEMORY_BYTES");
     for (std::size_t i = required; i < rest.size(); i++) {
         const auto found = std::find_if(distributions.begin(), distributions.end(),
                                         [&](const auto& entry) { return entry.first == rest[i]; });
@@ -350,10 +427,15 @@ std::optional<SortArguments> parse_sort_arguments(bool sweep, int argc, char* ar
             arguments.distribution = found->second;
         } else if (rest[i] == "single" || rest[i] == "compound") {
             arguments.compound = rest[i] == "compound";
-        } else if (const auto max_rows = parse_number(rest[i]); sweep && max_rows && *max_rows > 0) {
+        } else if (const auto max_rows = parse_number(rest[i]); sweep && max_rows) {
+            if (*max_rows == 0) {
+                throw std::invalid_argument("MAX_ROWS must be positive");
+            }
             arguments.max_rows = *max_rows;
         } else {
-            return std::nullopt;
+            throw std::invalid_argument("unknown option '" + std::string{rest[i]} +
+                                        "' (options: random, ascending, descending, duplicates, constant, nulls, "
+                                        "single, compound" + (sweep ? ", or a positive MAX_ROWS)" : ")"));
         }
     }
     return arguments;
@@ -364,13 +446,16 @@ bool is_query_mode(std::string_view mode) {
 }
 
 // Queries 5 and 6 also take a placement: query 5 defaults to InStream grouping and query 6 to its two-operator in-sort distinct plan.
-std::optional<QueryArguments> parse_query_arguments(std::string_view mode, int argc, char* argv[]) {
+QueryArguments parse_query_arguments(std::string_view mode, int argc, char* argv[]) {
     QueryArguments arguments{mode, mode[6] - '0', rqe::queries::Placement::InStream, std::nullopt};
     if (arguments.query == 6) {
         arguments.placement = rqe::queries::Placement::InSort;
     }
     std::vector<std::string_view> rest(argv + 2, argv + argc);
-    if (arguments.query >= 5 && !rest.empty() && (rest.front() == "in-stream" || rest.front() == "in-sort")) {
+    if (!rest.empty() && (rest.front() == "in-stream" || rest.front() == "in-sort")) {
+        if (arguments.query < 5) {
+            throw std::invalid_argument("in-stream and in-sort apply only to query-5 and query-6");
+        }
         arguments.placement = rest.front() == "in-sort" ? rqe::queries::Placement::InSort
                                                         : rqe::queries::Placement::InStream;
         rest.erase(rest.begin());
@@ -379,14 +464,13 @@ std::optional<QueryArguments> parse_query_arguments(std::string_view mode, int a
         return arguments;
     }
     if (rest.size() != 2) {
-        return std::nullopt;
+        const std::string reason = rest.size() == 1 ? " needs ROWS and MEMORY_BYTES together, not just '" +
+                                                          std::string{rest[0]} + "'"
+                                                    : std::string{" has too many arguments"};
+        throw std::invalid_argument(std::string{mode} + reason);
     }
-    arguments.rows = parse_number(rest[0]);
-    const auto memory = parse_number(rest[1]);
-    if (!arguments.rows || !memory || *memory == 0 || *memory > MEMORY_SIZE) {
-        return std::nullopt;
-    }
-    arguments.memory_bytes = static_cast<std::size_t>(*memory);
+    arguments.rows = parse_rows(rest[0]);
+    arguments.memory_bytes = parse_memory(rest[1], "MEMORY_BYTES");
     return arguments;
 }
 
@@ -402,9 +486,12 @@ struct SortOutcome {
 
 // Runs one witnessed sort and independently checks key order and, among tied keys, the order seq requires.
 SortOutcome sort_once(std::uint64_t rows, std::size_t memory_bytes, rqe::queries::KeyDistribution distribution,
-                      bool compound) {
+                      bool compound, bool witnessed = true) {
     rqe::ExecutionContext context{rqe::project::make_execution_options(memory_bytes)};
-    const auto plan = rqe::queries::make_sort(rqe::queries::generated_sort_relation(rows, distribution), compound, {});
+    rqe::queries::QueryOptions options;
+    options.witnessed = witnessed;
+    const auto plan = rqe::queries::make_sort(rqe::queries::generated_sort_relation(rows, distribution), compound,
+                                              options);
     auto iterator = plan->make_iterator(context);
     std::uint64_t emitted = 0;
     std::optional<std::int64_t> previous_key;
@@ -462,16 +549,18 @@ void run_sort(const SortArguments& arguments) {
                                    arguments.compound);
     rqe::ExecutionStats stats;
     stats.sort_metrics.push_back(outcome.metrics);
-    print_sort_header(std::cout, "sort", arguments);
-    std::cout << "rows_output=" << outcome.rows << '\n'
-              << "row_comparisons=" << outcome.comparisons << '\n'
-              << "key_column_comparisons=" << outcome.key_comparisons << '\n'
-              << "comparisons_per_log2_factorial=" << comparison_ratio(outcome) << '\n';
-    print_sort_metrics(std::cout, stats);
-    std::cout << "peak_accounted_bytes=" << outcome.peak_bytes << '\n'
-              << "bytes_read=" << outcome.bytes_read << '\n'
-              << "bytes_written=" << outcome.bytes_written << '\n'
-              << "PASS: sort\n";
+    std::ostringstream report;
+    print_sort_header(report, "sort", arguments);
+    report << "rows_output=" << outcome.rows << '\n'
+           << "row_comparisons=" << outcome.comparisons << '\n'
+           << "key_column_comparisons=" << outcome.key_comparisons << '\n'
+           << "comparisons_per_log2_factorial=" << comparison_ratio(outcome) << '\n';
+    print_sort_metrics(report, stats);
+    report << "peak_accounted_bytes=" << outcome.peak_bytes << '\n'
+           << "bytes_read=" << outcome.bytes_read << '\n'
+           << "bytes_written=" << outcome.bytes_written << '\n'
+           << "PASS: sort\n";
+    emit(std::cout, report.str(), use_color(1));
 }
 
 // Largest row count in [low, max_rows] that holds, given that low holds.
@@ -498,33 +587,40 @@ std::uint64_t largest_holding(std::uint64_t low, std::uint64_t max_rows, Holds&&
 }
 
 // Sorts on both sides of the largest in-memory input and the largest single-merge input, so the table shows whether I/O and comparisons change smoothly.
+// The boundary search runs without witnesses, since it only needs the metrics, and every table row is witnessed.
 void run_sort_sweep(const SortArguments& arguments) {
-    const auto sort = [&](std::uint64_t rows) {
-        return sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound);
+    const auto search = [&](std::uint64_t rows) {
+        return sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound, false).metrics;
     };
-    const std::uint64_t fit = largest_holding(1, arguments.max_rows, [&](std::uint64_t rows) {
-        return sort(rows).metrics.initial_run_count == 0;
+    const std::uint64_t max_rows = arguments.max_rows;
+    const std::uint64_t fit = largest_holding(1, max_rows, [&](std::uint64_t rows) {
+        return search(rows).initial_run_count == 0;
     });
-    const std::uint64_t single = fit == arguments.max_rows ? fit :
-        largest_holding(fit + 1, arguments.max_rows, [&](std::uint64_t rows) {
-            return sort(rows).metrics.intermediate_merge_count == 0;
-        });
+    const std::uint64_t single = fit == max_rows ? fit : largest_holding(fit + 1, max_rows, [&](std::uint64_t rows) {
+        return search(rows).intermediate_merge_count == 0;
+    });
     std::vector<std::uint64_t> sizes{0, 1, 2, 3, fit - 1, fit, fit + 1, fit + 2, fit + fit / 16, fit + fit / 4,
-                                     fit + fit / 2, 2 * fit, 4 * fit, single - 1, single, single + 1,
-                                     single + single / 8, 2 * single};
+                                     fit + fit / 2, 2 * fit, 4 * fit, max_rows};
+    if (single < max_rows) {
+        sizes.insert(sizes.end(), {single - 1, single, single + 1, single + single / 8, 2 * single});
+    }
     std::sort(sizes.begin(), sizes.end());
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
-    std::erase_if(sizes, [&](std::uint64_t rows) { return rows > arguments.max_rows; });
+    std::erase_if(sizes, [&](std::uint64_t rows) { return rows > max_rows; });
+    const auto boundary = [&](std::uint64_t rows) {
+        return rows < max_rows ? std::to_string(rows)
+                               : "at least " + std::to_string(rows) + " (raise MAX_ROWS to find it)";
+    };
 
     std::ostringstream report;
     print_sort_header(report, "sort-sweep", arguments);
-    report << "max_rows=" << arguments.max_rows << '\n'
-           << "largest_in_memory_rows=" << fit << '\n'
-           << "largest_single_merge_rows=" << single << '\n'
+    report << "max_rows=" << max_rows << '\n'
+           << "largest_in_memory_rows=" << boundary(fit) << '\n'
+           << "largest_single_merge_rows=" << boundary(single) << '\n'
            << "rows\tinitial_runs\tspilled_rows\tresident_rows\tintermediate_merges\tfinal_fan_in"
            << "\tbytes_written\tcomparisons\tcomparisons_per_log2_factorial\tpeak_accounted_bytes\n";
     for (const auto rows : sizes) {
-        const auto outcome = sort(rows);
+        const auto outcome = sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound);
         const auto& metrics = outcome.metrics;
         report << rows << '\t' << metrics.initial_run_count << '\t' << metrics.initial_run_rows << '\t'
                << metrics.in_memory_rows << '\t' << metrics.intermediate_merge_count << '\t'
@@ -532,7 +628,7 @@ void run_sort_sweep(const SortArguments& arguments) {
                << comparison_ratio(outcome) << '\t' << outcome.peak_bytes << '\n';
     }
     report << "PASS: sort-sweep\n";
-    std::cout << report.str();
+    emit(std::cout, report.str(), use_color(1));
 }
 
 struct RunArguments {
@@ -615,11 +711,7 @@ RunArguments parse_run_arguments(int argc, char* argv[]) {
         } else if (flag == "--select") {
             spec.select = value();
         } else if (flag == "--memory") {
-            const auto memory = parse_memory(value());
-            if (!memory) {
-                throw std::invalid_argument("--memory must be between 1 and " + std::to_string(MEMORY_SIZE));
-            }
-            arguments.memory_bytes = *memory;
+            arguments.memory_bytes = parse_memory(value(), "--memory");
         } else if (flag == "--output") {
             arguments.output = value();
         } else if (flag == "--in-stream") {
@@ -696,14 +788,16 @@ void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::Exe
     }
     if (arguments.stats) {
         const auto& stats = context.stats();
-        std::cerr << "rows_scanned=" << stats.rows_scanned << '\n'
-                  << "rows_output=" << rows << '\n'
-                  << "row_comparisons=" << stats.row_comparisons << '\n'
-                  << "sort_passes=" << stats.sort_metrics.size() << '\n';
-        print_sort_metrics(std::cerr, stats);
-        std::cerr << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
-                  << "bytes_read=" << stats.bytes_read << '\n'
-                  << "bytes_written=" << stats.bytes_written << '\n';
+        std::ostringstream report;
+        report << "rows_scanned=" << stats.rows_scanned << '\n'
+               << "rows_output=" << rows << '\n'
+               << "row_comparisons=" << stats.row_comparisons << '\n'
+               << "sort_passes=" << stats.sort_metrics.size() << '\n';
+        print_sort_metrics(report, stats);
+        report << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
+               << "bytes_read=" << stats.bytes_read << '\n'
+               << "bytes_written=" << stats.bytes_written << '\n';
+        emit(std::cerr, report.str(), use_color(2));
     }
 }
 
@@ -721,7 +815,8 @@ int run_command(int argc, char* argv[]) {
         buffer_bytes = std::clamp<std::size_t>(arguments.memory_bytes / 16, 64, SSD_PAGE_SIZE);
         plan = rqe::queries::make_pipeline(arguments.spec, options, buffer_bytes);
     } catch (const std::invalid_argument& error) {
-        std::cerr << "Invalid run arguments: " << error.what() << "\nRun Test.exe --help for usage.\n";
+        std::cerr << paint("Invalid run arguments: ", "\x1b[1;31m", use_color(2)) << error.what()
+                  << "\nRun Test.exe --help for usage.\n";
         return 2;
     }
     try {
@@ -729,7 +824,7 @@ int run_command(int argc, char* argv[]) {
         run_pipeline(arguments, *plan, context, buffer_bytes);
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "ERROR: " << error.what() << '\n';
+        std::cerr << paint("ERROR: ", "\x1b[1;31m", use_color(2)) << error.what() << '\n';
         return 1;
     }
 }
@@ -882,7 +977,13 @@ void run_query(const QueryArguments& arguments) {
            << "bytes_read=" << stats.bytes_read << '\n'
            << "bytes_written=" << stats.bytes_written << '\n'
            << "PASS: " << arguments.mode << '\n';
-    std::cout << report.str();
+    emit(std::cout, report.str(), use_color(1));
+}
+
+int argument_error(const std::string& reason) {
+    std::cerr << paint("Invalid arguments: ", "\x1b[1;31m", use_color(2)) << reason
+              << "\nRun Test.exe --help for usage.\n";
+    return 2;
 }
 
 }
@@ -893,30 +994,36 @@ int main(int argc, char* argv[]) {
         return run_command(argc, argv);
     }
     const bool query = is_query_mode(mode);
-    const auto query_arguments = query ? parse_query_arguments(mode, argc, argv) : std::nullopt;
-    // sort without arguments stays the fixed four-row demo.
     const bool sweep = mode == "sort-sweep";
+    // sort without arguments stays the twenty-row demo.
     const bool generated_sort = sweep || (mode == "sort" && argc > 2);
-    const auto sort_arguments = generated_sort ? parse_sort_arguments(sweep, argc, argv) : std::nullopt;
-    const bool valid_arguments = mode == "file-demo" ? argc == 3 :
-                                 mode == "file-sort" ? argc == 4 :
-                                 query ? query_arguments.has_value() :
-                                 generated_sort ? sort_arguments.has_value() : argc <= 2;
-    if (!valid_arguments) {
-        std::cerr << (query ? "Invalid query arguments\n" :
-                      generated_sort ? "Invalid sort arguments\n" : "Incorrect number of arguments\n");
-        print_usage(std::cerr);
-        return 2;
+    std::optional<QueryArguments> query_arguments;
+    std::optional<SortArguments> sort_arguments;
+    try {
+        if (query) {
+            query_arguments = parse_query_arguments(mode, argc, argv);
+        } else if (generated_sort) {
+            sort_arguments = parse_sort_arguments(sweep, argc, argv);
+        } else if (mode == "file-demo" || mode == "file-sort") {
+            if (argc != (mode == "file-demo" ? 3 : 4)) {
+                throw std::invalid_argument(mode == "file-demo" ? "file-demo takes one OUTPUT path"
+                                                                : "file-sort takes an INPUT and an OUTPUT path");
+            }
+        } else if (mode == "scan" || mode == "sort" || mode == "witness" || mode == "--help") {
+            if (argc > 2) {
+                throw std::invalid_argument(std::string{mode} + " takes no arguments");
+            }
+        } else {
+            throw std::invalid_argument("unknown command '" + std::string{mode} +
+                                        "' (commands: scan, sort, sort-sweep, witness, run, file-demo, file-sort, "
+                                        "query-1 to query-6)");
+        }
+    } catch (const std::invalid_argument& error) {
+        return argument_error(error.what());
     }
     if (mode == "--help") {
         print_usage(std::cout);
         return 0;
-    }
-    if (mode != "scan" && mode != "sort" && mode != "witness" &&
-        mode != "file-demo" && mode != "file-sort" && !query && !sweep) {
-        std::cerr << "Unknown command: " << mode << '\n';
-        print_usage(std::cerr);
-        return 2;
     }
     try {
         if (query) {
@@ -936,7 +1043,7 @@ int main(int argc, char* argv[]) {
         }
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "ERROR: " << error.what() << '\n';
+        std::cerr << paint("ERROR: ", "\x1b[1;31m", use_color(2)) << error.what() << '\n';
         return 1;
     }
 }

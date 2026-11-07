@@ -53,11 +53,30 @@ if(NOT last_output MATCHES "largest_single_merge_rows=[0-9]+\n" OR NOT last_outp
     message(FATAL_ERROR "sort-sweep did not finish\n${last_output}")
 endif()
 
-foreach(arguments IN ITEMS "sort;10" "sort;ten;65536" "sort;10;0" "sort;10;100000001" "sort;10;65536;bogus"
-                           "sort;10;65536;random;single;500" "sort-sweep" "sort-sweep;65536;0" "sort-sweep;65536;bogus")
-    run_sort(2 ${arguments})
-    if(NOT last_error MATCHES "Usage: Test.exe")
-        message(FATAL_ERROR "${arguments}: invalid arguments did not report usage\n${last_error}")
+# A boundary beyond MAX_ROWS is reported as a lower bound rather than as MAX_ROWS itself.
+run_sort(0 sort-sweep 65536 random single 40)
+if(NOT last_output MATCHES "largest_in_memory_rows=at least 40 \\(raise MAX_ROWS to find it\\)\n" OR
+   NOT last_output MATCHES "largest_single_merge_rows=at least 40 \\(raise MAX_ROWS to find it\\)\n" OR
+   NOT last_output MATCHES "\n40\t0\t0\t40\t" OR NOT last_output MATCHES "PASS: sort-sweep\n$")
+    message(FATAL_ERROR "sort-sweep below its fit boundary\n${last_output}")
+endif()
+
+# Each invalid command names its reason in one line.
+foreach(case IN ITEMS "sort needs ROWS and MEMORY_BYTES|sort|10"
+                      "ROWS must be a whole number, not 'ten'|sort|ten|65536"
+                      "MEMORY_BYTES must be a whole number from 1 to 100000000 (MEMORY_SIZE), not '0'|sort|10|0"
+                      "MEMORY_BYTES must be a whole number from 1 to 100000000 (MEMORY_SIZE), not '100000001'|sort|10|100000001"
+                      "unknown option 'bogus'|sort|10|65536|bogus"
+                      "unknown option '500'|sort|10|65536|random|single|500"
+                      "sort-sweep needs MEMORY_BYTES|sort-sweep"
+                      "MAX_ROWS must be positive|sort-sweep|65536|0"
+                      "unknown option 'bogus'|sort-sweep|65536|bogus")
+    string(REPLACE "|" ";" fields "${case}")
+    list(POP_FRONT fields reason)
+    run_sort(2 ${fields})
+    string(FIND "${last_error}" "Invalid arguments: ${reason}" position)
+    if(NOT position EQUAL 0 OR NOT last_error MATCHES "\nRun Test.exe --help for usage.\n$")
+        message(FATAL_ERROR "${fields}: did not report '${reason}'\n${last_error}")
     endif()
 endforeach()
 

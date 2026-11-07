@@ -26,13 +26,13 @@ endfunction()
 
 run_driver(0 file-demo "source result.run")
 if(NOT last_output MATCHES "mode=file-demo\n" OR
-   NOT last_output MATCHES "rows_scanned=4\nrows_output=4\n" OR
+   NOT last_output MATCHES "rows_scanned=20\nrows_output=20\n" OR
    NOT last_output MATCHES "bytes_read=[1-9][0-9]*\nbytes_written=[1-9][0-9]*\nPASS: file-demo\n$")
     message(FATAL_ERROR "Incorrect file demo output: ${last_output}")
 endif()
 file(SHA256 "${work}/source result.run" source_hash)
 run_driver(0 file-sort "source result.run" "sorted result.run")
-if(NOT last_output MATCHES "rows_scanned=4\nrows_output=4\n" OR
+if(NOT last_output MATCHES "rows_scanned=20\nrows_output=20\n" OR
    NOT last_output MATCHES "PASS: file-sort\n$")
     message(FATAL_ERROR "Incorrect file-sort output: ${last_output}")
 endif()
@@ -54,12 +54,15 @@ file(WRITE "${work}/bad.run" "invalid input")
 run_driver(1 file-sort bad.run bad-output.run)
 run_driver(1 file-sort missing.run missing-output.run)
 run_driver(1 file-demo absent-directory/output.run)
-run_driver(2 file-demo)
-if(NOT last_error MATCHES "Usage: Test.exe")
-    message(FATAL_ERROR "Missing output argument did not report usage")
-endif()
-run_driver(2 file-sort "source result.run")
-run_driver(2 file-demo "unused.run" extra)
+foreach(case IN ITEMS "file-demo takes one OUTPUT path|file-demo" "file-sort takes an INPUT and an OUTPUT path|file-sort|source result.run"
+                      "file-demo takes one OUTPUT path|file-demo|unused.run|extra")
+    string(REPLACE "|" ";" fields "${case}")
+    list(POP_FRONT fields reason)
+    run_driver(2 ${fields})
+    if(NOT last_error MATCHES "^Invalid arguments: ${reason}\nRun Test.exe --help for usage.\n$")
+        message(FATAL_ERROR "${fields}: did not report '${reason}'\n${last_error}")
+    endif()
+endforeach()
 run_driver(2 file-sort "source result.run" "unused.run" extra)
 file(GLOB contents RELATIVE "${work}" "${work}/*")
 list(SORT contents)

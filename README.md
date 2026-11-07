@@ -11,7 +11,7 @@ A C++20 query execution engine for memory-constrained relational processing. Pla
 
 ## Quick Start
 
-Requirements: A C++20 compiler, CMake 3.20 or newer, and Make. The engine is developed and tested with Apple Clang 21 and CMake 4 on macOS. Linux and Windows builds are untested.
+Requirements: A C++20 compiler, CMake 3.20 or newer, and Make. The engine is developed with Apple Clang 21 and CMake 4 on macOS and tested on Linux with GCC 11 through 14 and CMake 3.22 through 3.31. Windows builds are untested.
 
 ```sh
 make                                      # configure and build (Debug) into build/
@@ -21,7 +21,7 @@ make test                                 # run every test suite
 make demo-run                             # group a CSV file by department
 ```
 
-For an optimized build, use `make BUILD_DIR=out/release BUILD_TYPE=Release`. CMake also works directly:
+For an optimized build, use `make BUILD_DIR=out/release BUILD_TYPE=Release`. Use it for large sorts and sweeps, which run several times slower in Debug. CMake also works directly:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
@@ -44,7 +44,7 @@ ctest --test-dir build --output-on-failure
 | `Test.exe query-5\|query-6 [in-stream\|in-sort] [ROWS MEMORY_BYTES]` | Run a grouping example with the aggregation in a streaming operator or inside the sort |
 | `Test.exe file-demo OUTPUT` | Write a small run file, sort it through witnesses, and save the result |
 | `Test.exe file-sort INPUT OUTPUT` | Sort a `(key INT64, label STRING)` run file into a new file |
-| `Test.exe scan`, `sort`, `witness` | Four-row demonstrations of scanning, the standalone sort, and a witnessed sort |
+| `Test.exe scan`, `sort`, `witness` | Twenty-row demonstrations of scanning, the standalone sort, and a witnessed sort. Tied keys carry labels such as `one-first` and `one-second`, so the output shows that ties keep their input order |
 | `Test.exe --help` | Usage |
 
 - `sort` generates `(key INT64 nullable, seq INT64, payload STRING)` rows, where `seq` is the input position.
@@ -74,6 +74,8 @@ PASS: sort
 - `in_memory_rows` counts rows that were sorted and merged without ever being written.
 - Queries report their last sort in detail and count every sort's runs in `all_sorts_initial_runs`.
 - `sort-sweep` prints one table row per input size, with runs, rows written, merges, and comparisons per log2(N!).
+- `sort-sweep` searches for each boundary with unwitnessed sorts and witnesses every table row. A boundary beyond `MAX_ROWS` (default 200,000) is reported as `at least MAX_ROWS`, and its neighboring rows are left out of the table.
+- Reports are colored when written to a terminal. Set `NO_COLOR` to turn color off. Pipes and files never receive color codes.
 - Commands exit with 0 on success, 1 on a runtime error, and 2 on invalid arguments.
 
 ### Running on Your Own Data
@@ -124,7 +126,7 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | `make sort-spill`, `make sort-sweep` | Sort 20,000 rows under 64 KiB. Sweep the sort's boundaries at 1 MiB |
 | `make query-1` ... `make query-6` | Run each example query on its sample data |
 | `make demo-run` | Group the example employees CSV by department |
-| `make demo-scan`, `demo-sort`, `demo-witness`, `demo-file-sort` | The four-row and file demonstrations |
+| `make demo-scan`, `demo-sort`, `demo-witness`, `demo-file-sort` | The twenty-row and file demonstrations |
 
 - `make help` lists all targets.
 - `BUILD_DIR`, `BUILD_TYPE`, and `JOBS` select the build directory, configuration, and parallelism.
@@ -315,7 +317,7 @@ ctest --test-dir build-asan --output-on-failure
 
 **`ERROR: std::bad_alloc`.** The plan needs more memory than the budget allows. A sort rejects rows too large to guarantee a two-way merge, and plans that keep several sorts open at once, such as joins, need room for each sort's merge buffers and the witnesses' retained rows. Raise `MEMORY_BYTES`. Budgets of a few tens of KiB are the practical floor for multi-join plans.
 
-**`Invalid sort arguments` or `Invalid query arguments` (exit code 2).** A row count or budget is not a decimal number, the budget is 0 or above `MEMORY_SIZE` (100,000,000), or an unknown word was given. The usage text follows the message.
+**`Invalid arguments: ...` (exit code 2).** The message names the problem, such as a row count that is not a decimal number, a budget of 0 or above `MEMORY_SIZE` (100,000,000), an unknown option, or an unknown command such as `query-7`. Run `Test.exe --help` for the full usage.
 
 **`In-source builds are not supported`.** Build into a separate directory, for example `cmake -S . -B build`, or use `make`, which builds into `build/`.
 
@@ -336,6 +338,8 @@ ctest --test-dir build-asan --output-on-failure
 **`Aggregate integer overflow`.** An integer `COUNT` or `SUM` left the 64-bit range. The engine reports it rather than wrapping.
 
 **Slow tests.** The boundary-input matrix is the longest suite, especially under sanitizers. Run the other suites by label, for example `make test-sort`.
+
+**Slow sweeps.** `sort-sweep` runs a few dozen full sorts, about twenty to find each boundary by binary search and one per table row. At large budgets each sort holds hundreds of thousands of rows, so use a Release build. `sort-sweep 100000000 random single 700000` takes about 20 seconds in Release.
 
 ## Status and Roadmap
 
@@ -370,7 +374,7 @@ ctest --test-dir build-asan --output-on-failure
 - Set operations implement DISTINCT semantics only. The ALL variants are not available.
 - Conditions compare columns and literals but have no arithmetic or functions, and `run` applies one operation per invocation.
 
-**Planned**:
+**Not Yet Implemented**:
 
 - asynchronous read-ahead with forecasting for merge inputs
 - offset-value coding for cheaper key comparisons
