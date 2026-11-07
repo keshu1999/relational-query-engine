@@ -5,6 +5,7 @@
 #include "rqe/sort/key_comparator.hpp"
 #include "rqe/sort/row_comparator.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -178,14 +179,19 @@ struct WitnessState::Facts {
     Facts(const WitnessCheck& check, MemoryBudget& budget)
         : keys(check.filter_bits / 64, 0, BudgetAllocator<std::uint64_t>{budget}),
           members(check.filter_bits / 64, 0, BudgetAllocator<std::uint64_t>{budget}),
-          weighted(check.aggregates.size(), 0, BudgetAllocator<std::uint64_t>{budget}),
-          totals(check.aggregates.size(), 0, BudgetAllocator<std::uint64_t>{budget}) {}
+          weighted(sums(check), 0, BudgetAllocator<std::uint64_t>{budget}),
+          totals(sums(check), 0, BudgetAllocator<std::uint64_t>{budget}) {}
+
+    // Distinct reconciles one sum, its row counts, and Grouping one per aggregate.
+    static std::size_t sums(const WitnessCheck& check) noexcept {
+        return check.kind == WitnessCheck::Kind::Distinct ? 1 : check.aggregates.size();
+    }
 
     std::uint64_t rows = 0;
     // Bit-vector filters of key hashes, and of full rows (Distinct) or group MIN and MAX values (Grouping).
     WitnessWords keys;
     WitnessWords members;
-    // Per aggregate, the modular sums of key hash times contribution, and of the contributions alone.
+    // Per aggregate (or for Distinct its row counts), the modular sums of key hash times contribution, and of the contributions alone.
     WitnessWords weighted;
     WitnessWords totals;
 };
@@ -464,8 +470,55 @@ struct WitnessState::JoinFacts {
     std::uint64_t output_all_null = 0;
 };
 
+namespace {
+
+// The COUNT over the same column, which tells whether a SUM, MIN, MAX or AVG group had any non-NULL input.
+std::optional<std::size_t> value_count(const WitnessCheck& check, std::size_t aggregate) {
+    for (std::size_t i = 0; i < check.aggregates.size(); i++) {
+        if (check.aggregates[i].function == AggregateFunction::Count &&
+            check.aggregates[i].column == check.aggregates[aggregate].column) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+bool may_be_null(AggregateFunction function) noexcept {
+    return function == AggregateFunction::Sum || function == AggregateFunction::Min ||
+           function == AggregateFunction::Max || function == AggregateFunction::Average;
+}
+
+}
+
 WitnessState::WitnessState() = default;
 WitnessState::~WitnessState() = default;
+
+Grouping with_witness_counts(const Schema& input, Grouping grouping) {
+    if (grouping.mode == Grouping::Mode::Distinct) {
+        if (grouping.row_count.empty()) {
+            grouping.row_count = "witness_rows";
+        }
+        return grouping;
+    }
+    const auto has = [&](AggregateFunction function, std::size_t column) {
+        return std::any_of(grouping.aggregates.begin(), grouping.aggregates.end(), [&](const Aggregate& aggregate) {
+            return aggregate.function == function &&
+                   (function == AggregateFunction::CountRows || aggregate.column == column);
+        });
+    };
+    if (!has(AggregateFunction::CountRows, 0)) {
+        grouping.aggregates.push_back(Aggregate::count_rows("witness_rows"));
+    }
+    for (std::size_t i = 0; i < grouping.aggregates.size(); i++) {
+        const auto aggregate = grouping.aggregates[i];
+        if (may_be_null(aggregate.function) && aggregate.column < input.column_count() &&
+            input.column(aggregate.column).nullable && !has(AggregateFunction::Count, aggregate.column)) {
+            grouping.aggregates.push_back(
+                Aggregate::count(aggregate.column, "witness_count_" + input.column(aggregate.column).name));
+        }
+    }
+    return grouping;
+}
 
 WitnessCheck WitnessCheck::multiset() {
     WitnessCheck check{};
@@ -731,7 +784,15 @@ private:
         const auto key = key_hash(check, row, output);
         set_bits(facts->keys, key);
         if (check.kind == WitnessCheck::Kind::Distinct) {
-            set_bits(facts->members, mix(fingerprint(row)));
+            // An output row carries its row count last, and each input row counts once.
+            const std::size_t columns = output ? row.column_count() - 1 : row.column_count();
+            set_bits(facts->members, mix(fingerprint_columns(row, 0, columns)));
+            const std::int64_t count = output ? std::get<std::int64_t>(row.value(columns).storage()) : 1;
+            if (count < 1) {
+                throw std::runtime_error("Witness distinct row count is not positive");
+            }
+            facts->weighted[0] += key * static_cast<std::uint64_t>(count);
+            facts->totals[0] += static_cast<std::uint64_t>(count);
             return;
         }
         for (std::size_t i = 0; i < check.aggregates.size(); i++) {
@@ -743,6 +804,15 @@ private:
                 continue;
             }
             const Value& value = row.value(output ? check.input_key.size() + i : aggregate.column);
+            if (output && may_be_null(aggregate.function)) {
+                // The paired COUNT is itself reconciled with the input, so this proves which results must be NULL.
+                if (const auto count = value_count(check, i)) {
+                    const auto& counted = row.value(check.input_key.size() + *count);
+                    if (value.is_null() != (std::get<std::int64_t>(counted.storage()) == 0)) {
+                        throw std::runtime_error("Witness aggregate is NULL when its group has values, or not NULL when it has none");
+                    }
+                }
+            }
             std::uint64_t contribution = 0;
             switch (aggregate.function) {
                 case AggregateFunction::CountRows:
@@ -857,7 +927,9 @@ private:
                                          "Witness MIN or MAX value does not occur in its group");
         }
         if (input.weighted != output.weighted || input.totals != output.totals) {
-            throw std::runtime_error("Witness aggregate values do not match the input");
+            throw std::runtime_error(check_->kind == WitnessCheck::Kind::Distinct ?
+                                         "Witness distinct row counts do not match the input, so a key was lost or added" :
+                                         "Witness aggregate values do not match the input");
         }
     }
 
@@ -978,8 +1050,34 @@ WitnessPlan::WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessSta
         }
     }
     const std::size_t expected = check.input_key.size() + check.aggregates.size();
-    if (check.kind == WitnessCheck::Kind::Grouping && output.column_count() != expected) {
-        throw std::invalid_argument("Grouping witness output must hold the key and one column per aggregate");
+    if (check.kind == WitnessCheck::Kind::Grouping) {
+        if (output.column_count() != expected) {
+            throw std::invalid_argument("Grouping witness output must hold the key and one column per aggregate");
+        }
+        if (std::none_of(check.aggregates.begin(), check.aggregates.end(), [](const Aggregate& aggregate) {
+                return aggregate.function == AggregateFunction::CountRows;
+            })) {
+            throw std::invalid_argument("Grouping witness needs COUNT(*) to prove no group was lost (see with_witness_counts)");
+        }
+        for (std::size_t i = 0; i < check.aggregates.size(); i++) {
+            if (may_be_null(check.aggregates[i].function) && output.column(check.input_key.size() + i).nullable &&
+                !value_count(check, i)) {
+                throw std::invalid_argument("Grouping witness needs COUNT(column) beside each nullable SUM, MIN, MAX or AVG "
+                                            "(see with_witness_counts)");
+            }
+        }
+    }
+    if (check.kind == WitnessCheck::Kind::Distinct) {
+        const bool counted = output.column_count() > 0 &&
+                             output.column(output.column_count() - 1).type == DataType::Int64 &&
+                             !output.column(output.column_count() - 1).nullable;
+        const bool keys_fit = std::all_of(check.input_key.begin(), check.input_key.end(), [&](const KeyColumn& column) {
+            return column.index + 1 < output.column_count();
+        });
+        if (!counted || !keys_fit) {
+            throw std::invalid_argument("Distinct witness output must end with the operator's row count column "
+                                        "(see with_witness_counts)");
+        }
     }
     if (check.kind == WitnessCheck::Kind::Filter && !check.predicate) {
         throw std::invalid_argument("Filter witness requires a predicate");

@@ -19,8 +19,8 @@ namespace rqe {
 enum class WitnessRole { Input, RightInput, Output };
 
 // The check an output witness runs at normal exhaustion, where Multiset and Filter require exactly the (qualifying) input rows.
-// Distinct and Grouping require strictly increasing keys and equal bit-vector key filters, so a match is probabilistic evidence and a mismatch proves an error.
-// Grouping also reconciles key-weighted COUNT and Int64 SUM totals and finds every MIN and MAX in its group's input.
+// Distinct and Grouping require strictly increasing keys and reconcile key-weighted row counts, read from Distinct's trailing row count column or Grouping's COUNT(*), so a lost, added or miscounted key fails at any number of keys.
+// Grouping also reconciles COUNT and Int64 SUM and requires NULL results exactly where the paired COUNT(column) is zero, and bit-vector filters, which weaken as they fill, check that kept rows and MIN and MAX values occur in the input.
 // Join pairs per-key group facts from both sorted inputs to predict every result row, and Project requires exactly the input rows' chosen columns.
 struct WitnessCheck {
     enum class Kind {
@@ -52,6 +52,11 @@ struct WitnessCheck {
     [[nodiscard]] static WitnessCheck join(MergeJoinMode mode, SortKey left_key, SortKey right_key);
     [[nodiscard]] static WitnessCheck projection(std::vector<std::size_t> columns);
 };
+
+// The grouping a witnessed operator should run so its witness can check it.
+// Distinct gains a row count column, and Aggregate gains COUNT(*) and a COUNT(column) for each nullable SUM, MIN, MAX or AVG column, each only if missing.
+// Added columns come after the requested ones, so a projection of the leading columns removes them.
+[[nodiscard]] Grouping with_witness_counts(const Schema& input, Grouping grouping);
 
 // Single-threaded: one input may join an output session during a child pull.
 class WitnessState {

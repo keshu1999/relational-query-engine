@@ -42,6 +42,9 @@ Grouping checked_grouping(const Schema& input, Grouping grouping) {
     if (grouping.mode == Grouping::Mode::Distinct && !grouping.aggregates.empty()) {
         throw std::invalid_argument("Distinct grouping takes no aggregates");
     }
+    if (grouping.mode == Grouping::Mode::Aggregate && !grouping.row_count.empty()) {
+        throw std::invalid_argument("A row count column applies only to Distinct, so use COUNT(*) instead");
+    }
     for (const auto& aggregate : grouping.aggregates) {
         if (aggregate.function == AggregateFunction::CountRows) {
             continue;
@@ -77,6 +80,9 @@ std::vector<Column> make_columns(const Schema& input, const SortKey& key, const 
     if (grouping.mode == Grouping::Mode::Distinct) {
         for (std::size_t i = 0; i < input.column_count(); i++) {
             columns.push_back(input.column(i));
+        }
+        if (!grouping.row_count.empty()) {
+            columns.emplace_back(grouping.row_count, DataType::Int64);
         }
         return columns;
     }
@@ -146,7 +152,12 @@ Grouping::Mode GroupReducer::mode() const noexcept {
 Row GroupReducer::initialize(Row input, MemoryBudget& budget) const {
     input_schema_.validate(input);
     if (grouping_.mode == Grouping::Mode::Distinct) {
-        return input;
+        if (grouping_.row_count.empty()) {
+            return input;
+        }
+        auto values = input.take_values();
+        values.emplace_back(std::int64_t{1});
+        return Row::from_storage(std::move(values));
     }
     RowStorage values{BudgetAllocator<Value>{budget}};
     values.reserve(intermediate_schema_.column_count());
@@ -185,6 +196,10 @@ Row GroupReducer::initialize(Row input, MemoryBudget& budget) const {
 
 void GroupReducer::combine(Row& into, Row&& from) const {
     auto source = from.take_values();
+    if (grouping_.mode == Grouping::Mode::Distinct && !grouping_.row_count.empty()) {
+        const std::size_t count = input_schema_.column_count();
+        into.set_value(count, Value{checked_add(as_integer(into.value(count)), as_integer(source[count]))});
+    }
     for (std::size_t i = 0; i < grouping_.aggregates.size(); i++) {
         const auto function = grouping_.aggregates[i].function;
         const std::size_t column = state_columns_[i];

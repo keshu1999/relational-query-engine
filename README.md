@@ -2,11 +2,11 @@
 
 A C++20 query execution engine for memory-constrained relational processing. Plans are trees of Volcano-style iterators that share one enforced memory budget, and every operator can run between witnesses that verify its result while the plan executes.
 
-- **Bounded memory:** Every row, buffer, run file, and join group is charged to one budget before it is allocated.
+- **Bounded memory:** Rows, buffers, run files, join groups, and witness state are charged to one budget before they are allocated.
 - **External merge sort without cliffs:** Stable with graceful degradation as input outgrows memory, and reports comparison counts against log2(N!).
 - **In-sort and in-stream aggregation:** Duplicate removal and `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`, inside the sort or over sorted input.
 - **Merge-join family:** Inner, outer, semi, and anti joins, and intersection, union, and difference, with SQL NULL semantics.
-- **Runtime verification:** Input/output witnesses fail a query whose operator produced a wrong result.
+- **Runtime verification:** Input/output witnesses check each operator's result while the plan runs and fail the query on a mismatch.
 - **Your own data:** CSV input and output, typed WHERE conditions, projection, and a `run` command that chains them with any operator.
 
 ## Quick Start
@@ -199,7 +199,7 @@ After `make`, build it against the static library:
 c++ -std=c++20 -Iinclude join.cpp build/librqe.a -o join && ./join
 ```
 
-It prints `Al bought pen` and `Al bought ink`, then the peak memory charged to the 1 MiB budget. To verify each operator as it runs, wrap it between witnesses as `examples/query_plans/witnessing.hpp` does with `witnessed_sort` and `witnessed_join`. The example queries in `examples/query_plans/` show complete plans with filters, grouping, and two-level joins.
+It prints `Al bought pen` and `Al bought ink`, then the peak memory charged to the 1 MiB budget. To verify each operator as it runs, wrap it between witnesses as `examples/query_plans/witnessing.hpp` does with `witnessed_sort`, `witnessed_grouping`, and `witnessed_join`. The example queries in `examples/query_plans/` show complete plans with filters, grouping, and two-level joins.
 
 ## Architecture
 
@@ -242,7 +242,7 @@ Public interfaces live in `include/rqe/`, grouped by layer:
 
 ### Memory Accounting
 
-Budgeted allocators charge row and string storage, sort buffers and scratch space, encoded and decoded rows, run-file buffers, an estimate of each open run file's bookkeeping, run descriptors and their paths, loser-tree state, join key groups, and witness state. A request that would exceed the budget fails with `std::bad_alloc` before allocating. Plan and iterator objects, schemas held by operators, and the statistics themselves are not charged, so the budget bounds accounted memory rather than process RSS. The driver caps every budget at `MEMORY_SIZE` from `include/MemHierarchy.h` (100 MB).
+Budgeted allocators charge row and string storage, sort buffers and scratch space, encoded and decoded rows, run-file and CSV buffers, CSV field lists, an estimate of each open run file's bookkeeping, run descriptors and their paths, loser-tree state, join key groups, and witness state. Run and CSV files bypass the C library's stream buffers, which would sit outside the budget. A request that would exceed the budget fails with `std::bad_alloc` before allocating. Plan and iterator objects, schemas held by operators, error messages, the standard output stream's own buffer, and the statistics themselves are not charged, so the budget bounds accounted memory rather than process RSS. The driver caps every budget at `MEMORY_SIZE` from `include/MemHierarchy.h` (100 MB).
 
 An operator that holds rows between calls, such as a finished sort feeding a join, moves them to temporary storage through `release_memory` when a sibling needs the memory, without changing its output. A merge join asks its left input to release whatever it holds beyond half the budget before opening its right input, and a sort short of memory asks its own input to release before it spills.
 
@@ -250,7 +250,7 @@ An operator that holds rows between calls, such as a finished sort feeding a joi
 
 Sort admits rows while the remaining budget covers the row, sort scratch space, a run writer, and room for the next row. When memory fills, it stably sorts and spills a prefix of the batch, sized to free at least twice what merging that run will cost. Later spills write as many rows as all earlier ones, so runs quickly reach batch size. Because each prefix holds its keys' earliest rows, a run's position in the run list is its tie order, which keeps the sort stable across runs. At the end of input the rows still in memory become the last input of the final merge, after spilling as many of them as earlier runs hold (so a sort far beyond memory keeps none) and as many as the merge's readers need. Data written therefore grows with the excess over memory rather than jumping to the whole input.
 
-Merge planning sizes the fan-in from the largest row seen, not the average, so a planned merge cannot run out of memory partway through. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
+Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
 
 ### Grouping and Duplicate Removal
 
@@ -268,23 +268,23 @@ Inside `Sort`, tied keys collapse in memory before any spill, so a grouping whos
 
 ### Runtime Verification
 
-A witness pair shares state between the input and the output of one operator. The input witness summarizes what goes in. The output witness checks what comes out and fails the plan at end of input on any mismatch. Fingerprints are FNV-1a hashes, so a mismatch proves an error and a match is strong probabilistic evidence.
+A witness pair shares state between the input and the output of one operator. The input witness summarizes what goes in. The output witness checks what comes out and fails the plan at end of input on any mismatch. Row and key fingerprints are 64-bit FNV-1a hashes, so a mismatch proves an error and a match of a sum of fingerprints is strong evidence. Bit-vector filters, used only to check that kept values occur in the input, are weaker evidence that thins out as they fill with keys.
 
 | Operator | Output witness checks |
 |---|---|
 | Sort | Key order and preservation of every input row |
-| Distinct, grouping | Strictly increasing keys, equal input and output key sets, per-group `COUNT(*)`, `COUNT`, and integer `SUM`, and `MIN`/`MAX` values that occur in their group |
+| Distinct, grouping | Strictly increasing keys, key-weighted row counts equal to the input's, so no key is lost, added, or miscounted, per-group `COUNT`, integer `SUM`, and NULL results, and kept rows and `MIN`/`MAX` values that occur in the input |
 | Filter | Output equal to the input rows that satisfy the predicate |
 | Project | Output equal to the input rows' chosen columns |
 | MergeJoin | Joined pairs, including which rows pair with which, unmatched rows, semi and anti rows, and set rows, predicted from both inputs' key groups |
 
-Floating-point `SUM` and `AVG`, and whether `MIN`/`MAX` are the true extremes, are not witnessed. The oracle tests cover them.
+A witnessed distinct or grouping computes hidden counts for its witness, a row count per distinct row and `COUNT(*)` and `COUNT(column)` per group, and a witnessed projection removes them afterwards. `with_witness_counts` in `include/rqe/operator/witness.hpp` adds them, and `witnessed_grouping` builds the whole arrangement. A result is NULL exactly when its paired count is zero, and the counts themselves are reconciled with the input. Floating-point `SUM` and `AVG`, and whether `MIN`/`MAX` are the true extremes, are not witnessed. The oracle tests cover them.
 
 ### Conditions and CSV
 
 Conditions compare a column with a literal of its type, or two columns of the same type, and combine with `AND`, `OR`, and `NOT` under SQL's three-valued logic: a comparison with NULL is unknown, `NOT` keeps unknown unknown, and a filter passes only rows whose condition is true. `IS [NOT] NULL` is never unknown. The C++ interface is `Condition` in `include/rqe/expression/condition.hpp`, and `include/rqe/expression/parse.hpp` turns the text forms above into conditions, sort keys, column lists, aggregates, and schemas.
 
-CSV follows RFC 4180. Quoted fields may hold the delimiter, line breaks, and quotes written as `""`, and lines may end in LF or CRLF. Every field must parse as its column's type, and the header, when present, must name the schema's columns. The writer quotes a field only when needed and writes doubles in their shortest exact form, so a file it writes reads back to the same rows, and it never replaces an existing file.
+CSV follows RFC 4180. Quoted fields may hold the delimiter, line breaks, and quotes written as `""`, and lines may end in LF or CRLF. Every field must parse as its column's type, and the header, when present, must name the schema's columns. A record with more fields than the schema is counted and rejected without storing the extra fields. The writer quotes a field only when needed and writes doubles in their shortest exact form, so a file it writes reads back to the same rows, and it never replaces an existing file.
 
 ### Run Files
 
@@ -292,7 +292,7 @@ Temporary runs use a versioned, schema-checked binary format: a header with the 
 
 ## Testing
 
-Correctness is checked in three layers. The example queries, the boundary-input matrix, and the driver's sort and query commands run every operator between witnesses. Tests compare results with independent oracles: `std::stable_sort`, maps for groups, nested loops for joins, and set algebra for set operations. Every operator test also requires peak accounted memory to stay within its budget, no memory to remain charged after close, and no run files to remain. Negative tests tamper with operator output (dropping, duplicating, reordering, re-pairing, or forging rows and aggregates) and require each witness to reject it for the stated reason. Others cover malformed run files, failures midway, reopening, and early termination.
+Correctness is checked in three layers. The example queries, the boundary-input matrix, and the driver's sort and query commands run every operator between witnesses. Tests compare results with independent oracles: `std::stable_sort`, maps for groups, nested loops for joins, and set algebra for set operations. Every operator test also requires peak accounted memory to stay within its budget, no memory to remain charged after close, and no run files to remain. Negative tests tamper with operator output (dropping, duplicating, reordering, re-pairing, or forging rows, counts, and aggregates, including NULL results and keys lost among 100,000 others) and require each witness to reject it for the stated reason. Others cover malformed run files, failures midway, reopening, and early termination.
 
 The boundary-input matrix (`make test-boundaries`) runs Sort, duplicate removal and grouping in both placements, every join mode, and every set operation over:
 
@@ -302,6 +302,8 @@ The boundary-input matrix (`make test-boundaries`) runs Sort, duplicate removal 
 - random, ascending, descending, duplicate-heavy, constant, and partly NULL keys
 - a single-column key and a compound key that mixes ascending NULLs-first and descending NULLs-last columns, with NULLs in both
 - join inputs that are empty, single rows, small, at the memory fit, and beyond it
+- each in-sort distinct and grouping plan's own largest in-memory input and one row more, and inputs with few keys, which must never spill
+- join and set results in the key order each mode promises, before the rows are compared with the oracle
 
 For a sanitizer build:
 
@@ -324,6 +326,10 @@ ctest --test-dir build-asan --output-on-failure
 **`Result destination already exists`.** `file-sort` and `file-demo` never overwrite. Choose a new output path. Its parent directory must exist, and the filesystem must support hard links, which publish the finished file.
 
 **`rqe-*.run` files left in the temporary directory.** Runs are deleted when their sort closes, fails, or is destroyed, but a process killed mid-sort cannot clean up. Delete them by hand. Runs go to the platform temporary directory, so set `TMPDIR` to place them on another disk.
+
+**`ERROR: Cannot write to standard output` (exit code 1).** Standard output was closed or rejected a write, so the result was lost. Commands report this rather than exit 0.
+
+**`Grouping witness needs COUNT(*)` or `Distinct witness output must end with the operator's row count column`.** A witnessed distinct or grouping assembled in C++ lacks the counts its witness reconciles. Build the operator's grouping with `with_witness_counts`, or use `witnessed_grouping`, which also removes the counts afterwards.
 
 **`Witness ...` errors.** An operator produced a result inconsistent with its input, and the message names the failed check, such as out-of-order rows, a repeated key, a multiset mismatch, or aggregate values that do not match. This indicates a defect or a corrupted input file. Report it with the command that produced it.
 
@@ -357,7 +363,7 @@ ctest --test-dir build-asan --output-on-failure
 - Graceful degradation: When input first exceeds memory, Sort spills only part of the batch and merges the rest straight from memory, so data written grows with the excess instead of jumping to the whole input
 - Growing spills: Each spill frees at least twice what merging its run will cost, and later spills grow with the data already written, so runs quickly reach full batch size
 - Loser-tree merging: One comparison per tree level for each output row, with ties resolved by run order so the sort stays stable
-- Fan-in planned from the largest row seen, not the average, so a planned merge never runs out of memory partway through
+- Fan-in planned from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary
 - Size-aware intermediate merges: When runs outnumber the final fan-in, the smallest contiguous runs merge first, sized so every later merge uses the full fan-in
 - Adaptive I/O buffers: Buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass
 - Early merging: Once run descriptors would take an eighth of the budget, Sort merges runs during run formation
@@ -366,11 +372,12 @@ ctest --test-dir build-asan --output-on-failure
 - Spilling join groups: A many-to-many key group that outgrows memory is replayed from a run file instead of failing
 - Filters before sorts: Query 2 filters each input before it is sorted, so the sorts see only qualifying rows
 - Bounded verification: The join witness settles each key group as soon as its outcome is certain, so verification memory stays small even with skewed keys
+- Counted grouping witnesses: Distinct and grouping carry hidden row counts that their witnesses reconcile with the input in fixed memory, so a lost key is caught however many keys there are
 
 **Partial**:
 
 - Memory release moves the rows an operator holds, but not a running merge's buffers, so very small budgets can still fail in multi-sort plans.
-- Witnesses are probabilistic, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests.
+- The witness filters that check kept rows and `MIN`/`MAX` values are probabilistic and weaken as they fill, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests.
 - Set operations implement DISTINCT semantics only. The ALL variants are not available.
 - Conditions compare columns and literals but have no arithmetic or functions, and `run` applies one operation per invocation.
 

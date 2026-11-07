@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -84,44 +85,16 @@ void append_header(Text& out, const Schema& schema, const CsvOptions& options) {
         error ? std::error_code{error, std::generic_category()} : std::make_error_code(std::errc::io_error));
 }
 
-}
-
-std::string csv_record(const Row& row, const CsvOptions& options) {
-    std::string out;
-    append_record(out, row, options);
-    return out;
-}
-
-std::string csv_header(const Schema& schema, const CsvOptions& options) {
-    std::string out;
-    append_header(out, schema, options);
-    return out;
-}
-
-std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destination, ExecutionContext& context,
-                        const CsvOptions& options, std::size_t buffer_bytes) {
+// Formats the plan's rows into a budgeted buffer and hands each full buffer to the sink.
+std::uint64_t stream_csv(const Plan& plan, ExecutionContext& context, const CsvOptions& options,
+                         std::size_t buffer_bytes, const std::function<void(std::string_view)>& sink) {
     if (buffer_bytes == 0) {
         throw std::invalid_argument("CSV writer requires a positive buffer size");
-    }
-    const auto resolved = checked_destination(destination);
-    auto staging = TempRunFile::create(resolved.parent_path());
-    errno = 0;
-#ifdef _WIN32
-    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{::_wfopen(staging.path().c_str(), L"wb"), &std::fclose};
-#else
-    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{std::fopen(staging.path().c_str(), "wb"), &std::fclose};
-#endif
-    if (!file) {
-        io_error("Cannot open CSV output", staging.path(), errno);
     }
     ValueString buffer{BudgetAllocator<char>{context.memory()}};
     buffer.reserve(buffer_bytes);
     const auto flush = [&] {
-        errno = 0;
-        if (std::fwrite(buffer.data(), 1, buffer.size(), file.get()) != buffer.size()) {
-            io_error("Cannot write CSV output", staging.path(), errno);
-        }
-        context.stats().bytes_written += buffer.size();
+        sink({buffer.data(), buffer.size()});
         buffer.clear();
     };
     if (options.header) {
@@ -154,12 +127,58 @@ std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destinati
         throw;
     }
     flush();
+    return rows;
+}
+
+}
+
+std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destination, ExecutionContext& context,
+                        const CsvOptions& options, std::size_t buffer_bytes) {
+    if (buffer_bytes == 0) {
+        throw std::invalid_argument("CSV writer requires a positive buffer size");
+    }
+    const auto resolved = checked_destination(destination);
+    auto staging = TempRunFile::create(resolved.parent_path());
+    errno = 0;
+#ifdef _WIN32
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{::_wfopen(staging.path().c_str(), L"wb"), &std::fclose};
+#else
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{std::fopen(staging.path().c_str(), "wb"), &std::fclose};
+#endif
+    if (!file) {
+        io_error("Cannot open CSV output", staging.path(), errno);
+    }
+    // The budgeted buffer replaces stdio's own, which would be memory outside the budget.
+    if (std::setvbuf(file.get(), nullptr, _IONBF, 0) != 0) {
+        io_error("Cannot disable implicit CSV buffering", staging.path(), errno);
+    }
+    const std::uint64_t rows = stream_csv(plan, context, options, buffer_bytes, [&](std::string_view bytes) {
+        errno = 0;
+        if (std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size()) {
+            io_error("Cannot write CSV output", staging.path(), errno);
+        }
+        context.stats().bytes_written += bytes.size();
+    });
     errno = 0;
     if (std::fclose(file.release()) != 0) {
         io_error("Cannot close CSV output", staging.path(), errno);
     }
     // Atomically publish without replacing an existing destination.
     std::filesystem::create_hard_link(staging.path(), resolved);
+    return rows;
+}
+
+std::uint64_t write_csv(const Plan& plan, std::ostream& out, ExecutionContext& context, const CsvOptions& options,
+                        std::size_t buffer_bytes) {
+    const std::uint64_t rows = stream_csv(plan, context, options, buffer_bytes, [&](std::string_view bytes) {
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (!out) {
+            throw std::runtime_error("Cannot write CSV output to the stream");
+        }
+    });
+    if (!out.flush()) {
+        throw std::runtime_error("Cannot write CSV output to the stream");
+    }
     return rows;
 }
 

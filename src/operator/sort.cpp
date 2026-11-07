@@ -46,11 +46,14 @@ std::size_t path_charge_bytes(std::size_t path_length) noexcept {
     return path_length + 1 + allocation_slack_bytes;
 }
 
+using RunList = std::vector<RunDescriptor, BudgetAllocator<RunDescriptor>>;
+
 // Sorted rows a sort still holds, followed by the runs that releasing memory moved their last rows into, newest first.
 class HeldRows {
 public:
     HeldRows(BudgetedRows& rows, const Schema& schema, ExecutionContext& context)
-        : rows_(rows), end_(rows.size()), schema_(schema), context_(context) {}
+        : rows_(rows), end_(rows.size()), schema_(schema), context_(context),
+          tail_(BudgetAllocator<RunDescriptor>{context.memory()}) {}
 
     bool next(Row& output) {
         if (position_ < end_) {
@@ -76,6 +79,10 @@ public:
 
     // Writes the last count rows still in memory to a run read after the rest, then frees them.
     RunMetrics spill_tail(std::size_t count, std::size_t buffer_bytes) {
+        // The list grows before the run is written, so a failed growth leaves the rows in memory.
+        if (tail_.size() == tail_.capacity()) {
+            tail_.reserve(std::max<std::size_t>(4, 2 * tail_.capacity()));
+        }
         auto file = TempRunFile::create(context_.options().temporary_directory);
         auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
         RunWriter writer(file, schema_, context_, buffer_bytes);
@@ -97,7 +104,7 @@ private:
     std::size_t end_;
     const Schema& schema_;
     ExecutionContext& context_;
-    std::vector<RunDescriptor> tail_;
+    RunList tail_;
     std::optional<RunReader> reader_;
     std::size_t buffer_bytes_ = minimum_buffer_bytes;
 };
@@ -284,8 +291,6 @@ public:
     }
 
 private:
-    using RunList = std::vector<RunDescriptor, BudgetAllocator<RunDescriptor>>;
-
     bool next_row(Row& output) {
         if (merge_ && reducer_) {
             return next_group(output);

@@ -42,8 +42,11 @@ struct Grouping {
 
     Mode mode;
     std::vector<Aggregate> aggregates;
+    // When named, Distinct appends an Int64 column of this name counting the input rows each output row stands for.
+    // A witness uses the counts to prove that no key was lost.
+    std::string row_count;
 
-    [[nodiscard]] static Grouping distinct();
+    [[nodiscard]] static Grouping distinct(std::string row_count = {});
     [[nodiscard]] static Grouping aggregate(std::vector<Aggregate> aggregates);
 };
 

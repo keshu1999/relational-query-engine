@@ -462,6 +462,11 @@ void test_release_memory_keeps_order() {
         require(freed > 0 && context.memory().used_bytes() + freed <= used, "release freed nothing");
         // Only held rows can move, so a sort with merge readers frees less than one holding everything in memory.
         require(count > fit || freed >= used / 4, "an in-memory sort released too little");
+        // Many tiny requests each write a small run, so the charged run list grows several times.
+        for (int i = 0; i < 40; i++) {
+            (void)iterator->release_memory(1);
+        }
+        require(context.memory().peak_bytes() <= 262144, "releasing memory exceeded the budget");
         (void)iterator->release_memory(std::size_t{1} << 30);
         const auto& metrics = context.stats().sort_metrics.back();
         // Rows already passed to the merge or the consumer stay unwritten.

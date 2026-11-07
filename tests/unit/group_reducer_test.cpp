@@ -64,8 +64,11 @@ void test_schemas_and_validation() {
         GroupReducer bad{schema, SortKey{KeyColumn{0}}, Grouping::aggregate({Aggregate::sum(2, "s")})};
     }, "SUM over a string accepted");
     require_throws<std::invalid_argument>([&] {
-        GroupReducer bad{schema, SortKey{KeyColumn{0}}, Grouping{Grouping::Mode::Distinct, {Aggregate::count_rows("c")}}};
+        GroupReducer bad{schema, SortKey{KeyColumn{0}}, Grouping{Grouping::Mode::Distinct, {Aggregate::count_rows("c")}, {}}};
     }, "Distinct with aggregates accepted");
+    require_throws<std::invalid_argument>([&] {
+        GroupReducer bad{schema, SortKey{KeyColumn{0}}, Grouping{Grouping::Mode::Aggregate, {Aggregate::count_rows("c")}, "n"}};
+    }, "a row count column on an aggregate grouping accepted");
 }
 
 void test_count_semantics_with_nulls() {
@@ -110,6 +113,16 @@ void test_distinct_and_overflow() {
     auto first = distinct.initialize(input(Value{1}, Value{10}, "first", 1.0), budget);
     distinct.combine(first, distinct.initialize(input(Value{1}, Value{20}, "second", 2.0), budget));
     check_row(distinct.finalize(std::move(first), budget), input(Value{1}, Value{10}, "first", 1.0));
+
+    // A counted distinct keeps the first row and appends how many input rows it stands for.
+    GroupReducer counted{make_schema(), SortKey{KeyColumn{0}}, Grouping::distinct("rows")};
+    require(counted.output_schema().column_count() == 5 && counted.output_schema().column(4).name == "rows" &&
+            counted.intermediate_key().front().index == 0, "a counted distinct has the wrong schema or key");
+    auto kept = counted.initialize(input(Value{1}, Value{10}, "first", 1.0), budget);
+    counted.combine(kept, counted.initialize(input(Value{1}, Value{20}, "second", 2.0), budget));
+    counted.combine(kept, counted.initialize(input(Value{1}, Value{30}, "third", 3.0), budget));
+    check_row(counted.finalize(std::move(kept), budget),
+              Row{{Value{1}, Value{10}, Value{"first"}, Value{1.0}, Value{std::int64_t{3}}}});
 
     GroupReducer sum{make_schema(), SortKey{KeyColumn{0}}, Grouping::aggregate({Aggregate::sum(1, "s")})};
     auto group = sum.initialize(input(Value{1}, Value{std::numeric_limits<std::int64_t>::max()}, "x", 0.0), budget);

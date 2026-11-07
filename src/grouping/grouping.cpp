@@ -28,12 +28,12 @@ Aggregate Aggregate::average(std::size_t column, std::string name) {
     return {AggregateFunction::Average, column, std::move(name)};
 }
 
-Grouping Grouping::distinct() {
-    return {Mode::Distinct, {}};
+Grouping Grouping::distinct(std::string row_count) {
+    return {Mode::Distinct, {}, std::move(row_count)};
 }
 
 Grouping Grouping::aggregate(std::vector<Aggregate> aggregates) {
-    return {Mode::Aggregate, std::move(aggregates)};
+    return {Mode::Aggregate, std::move(aggregates), {}};
 }
 
 }

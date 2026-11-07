@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -56,6 +57,31 @@ inline std::unique_ptr<Plan> witnessed_project(std::unique_ptr<Plan> child, cons
                             [&](std::unique_ptr<Plan> input) {
         return std::make_unique<ProjectPlan>(std::move(input), columns);
     });
+}
+
+// Witnesses a distinct or grouping that build places in a Sort or InStream, calling build with the grouping to run.
+// Witnessed, that grouping also computes the counts with_witness_counts adds, and a witnessed projection removes them afterwards.
+template <typename Build>
+std::unique_ptr<Plan> witnessed_grouping(std::unique_ptr<Plan> child, const QueryOptions& options, const SortKey& key,
+                                         const Grouping& grouping, Build&& build) {
+    if (!options.witnessed) {
+        return build(std::move(child), grouping);
+    }
+    const Schema input = child->schema();
+    const Grouping counted = with_witness_counts(input, grouping);
+    const bool distinct = grouping.mode == Grouping::Mode::Distinct;
+    auto check = distinct ? WitnessCheck::distinct(key) : WitnessCheck::grouping(key, counted.aggregates);
+    auto plan = witness_operator(std::move(child), options, std::move(check), [&](std::unique_ptr<Plan> operator_input) {
+        return build(std::move(operator_input), counted);
+    });
+    const std::size_t requested = distinct ? input.column_count() + (grouping.row_count.empty() ? 0 : 1)
+                                           : key.size() + grouping.aggregates.size();
+    if (plan->schema().column_count() == requested) {
+        return plan;
+    }
+    std::vector<std::size_t> columns(requested);
+    std::iota(columns.begin(), columns.end(), std::size_t{0});
+    return witnessed_project(std::move(plan), options, columns);
 }
 
 // Places a MergeJoin between left and right input witnesses and a join output witness that share fresh state.

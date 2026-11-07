@@ -101,6 +101,18 @@ foreach(case IN ITEMS "query-5 needs ROWS and MEMORY_BYTES together, not just 'b
     endif()
 endforeach()
 
+# A command whose standard output cannot be written fails instead of reporting success.
+if(UNIX)
+    foreach(arguments IN ITEMS "query-1" "query-5;in-sort;20000;65536")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "TMPDIR=${work}" sh -c "\"\$0\" \"\$@\" 1</dev/null"
+                                "${DRIVER}" ${arguments}
+            RESULT_VARIABLE result ERROR_VARIABLE error TIMEOUT 120)
+        if(NOT result EQUAL 1 OR NOT error MATCHES "Cannot write to standard output")
+            message(FATAL_ERROR "${arguments} with unwritable stdout: exit ${result}\n${error}")
+        endif()
+    endforeach()
+endif()
+
 file(GLOB leftovers "${work}/*")
 if(leftovers)
     message(FATAL_ERROR "Queries left temporary files behind: ${leftovers}")

@@ -73,11 +73,38 @@ std::unique_ptr<Plan> witnessed_stream_distinct(std::optional<TamperPlan::Action
     const SortKey key{KeyColumn{0}, KeyColumn{1}};
     auto sorted = std::make_unique<SortPlan>(scan(300), key);
     auto input = std::make_unique<WitnessPlan>(std::move(sorted), state, WitnessRole::Input);
-    std::unique_ptr<Plan> plan = std::make_unique<InStreamPlan>(std::move(input), key, Grouping::distinct());
+    std::unique_ptr<Plan> plan = std::make_unique<InStreamPlan>(std::move(input), key, Grouping::distinct("rows"));
     if (action) {
         plan = std::make_unique<TamperPlan>(std::move(plan), *action, row, column, std::move(value));
     }
     return std::make_unique<WitnessPlan>(std::move(plan), state, WitnessCheck::distinct(key));
+}
+
+// Witnesses an InStream over already sorted rows with the counts with_witness_counts adds, tampering with one output row.
+std::unique_ptr<Plan> witnessed_counted(const Schema& schema, std::vector<Row> rows, const Grouping& requested,
+                                        std::optional<TamperPlan::Action> action = std::nullopt, std::size_t row = 0,
+                                        std::size_t column = 0, std::optional<Value> value = std::nullopt) {
+    auto state = std::make_shared<WitnessState>();
+    const SortKey key{KeyColumn{0}};
+    const Grouping grouping = with_witness_counts(schema, requested);
+    auto input = std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, std::move(rows)), state,
+                                               WitnessRole::Input);
+    std::unique_ptr<Plan> plan = std::make_unique<InStreamPlan>(std::move(input), key, grouping);
+    if (action) {
+        plan = std::make_unique<TamperPlan>(std::move(plan), *action, row, column, std::move(value));
+    }
+    return std::make_unique<WitnessPlan>(std::move(plan), state,
+        grouping.mode == Grouping::Mode::Distinct ? WitnessCheck::distinct(key)
+                                                  : WitnessCheck::grouping(key, grouping.aggregates));
+}
+
+// Ascending distinct keys, enough to fill the default 32,768-bit filters many times over.
+std::vector<Row> many_keys(int count) {
+    std::vector<Row> rows;
+    for (int i = 0; i < count; i++) {
+        rows.push_back(Row{{Value{i}, Value{i}}});
+    }
+    return rows;
 }
 
 void test_correct_results_pass() {
@@ -98,7 +125,7 @@ void test_correct_results_pass() {
 
     auto distinct_state = std::make_shared<WitnessState>();
     auto distinct_input = std::make_unique<WitnessPlan>(scan(500), distinct_state, WitnessRole::Input);
-    WitnessPlan distinct{std::make_unique<SortPlan>(std::move(distinct_input), key, Grouping::distinct()),
+    WitnessPlan distinct{std::make_unique<SortPlan>(std::move(distinct_input), key, Grouping::distinct("rows")),
                          distinct_state, WitnessCheck::distinct(key)};
     require(drain(distinct, context) == 41, "in-sort distinct produced the wrong number of keys");
     require(context.memory().used_bytes() == 0 && spilling.memory().used_bytes() == 0,
@@ -139,6 +166,49 @@ void test_distinct_corruptions_are_detected() {
     }
 }
 
+void test_counts_catch_errors_at_any_cardinality() {
+    // Filters full of 100,000 keys cannot see one key go missing, but the reconciled row counts can.
+    using Action = TamperPlan::Action;
+    const Schema schema{{{"k", DataType::Int64}, {"v", DataType::Int64}}};
+    ExecutionContext context{ExecutionOptions{1 << 20, ".", 42, false}};
+    require(drain(*witnessed_counted(schema, many_keys(100000), Grouping::distinct()), context) == 100000,
+            "a correct high-cardinality distinct was rejected");
+    require_detected(*witnessed_counted(schema, many_keys(100000), Grouping::distinct(), Action::Drop, 50000),
+                     context, "distinct row counts");
+    require_detected(*witnessed_counted(schema, many_keys(1000), Grouping::distinct(), Action::Replace, 10, 2,
+                                        Value{std::int64_t{2}}), context, "distinct row counts");
+    require_detected(*witnessed_counted(schema, many_keys(1000), Grouping::distinct(), Action::Replace, 10, 2,
+                                        Value{std::int64_t{0}}), context, "not positive");
+    const auto min_only = Grouping::aggregate({Aggregate::min(1, "min_v")});
+    require(drain(*witnessed_counted(schema, many_keys(100000), min_only), context) == 100000,
+            "a correct high-cardinality MIN grouping was rejected");
+    require_detected(*witnessed_counted(schema, many_keys(100000), min_only, Action::Drop, 50000), context,
+                     "aggregate values");
+    require(context.memory().used_bytes() == 0, "count checks leaked witness memory");
+}
+
+void test_null_aggregates_are_verified() {
+    // One group holds 5 and -5, whose SUM is 0, and another holds only NULLs, whose SUM, MIN and MAX are NULL.
+    using Action = TamperPlan::Action;
+    const Schema schema{{{"k", DataType::Int64}, {"v", DataType::Int64, true}}};
+    const auto rows = [] {
+        return std::vector<Row>{Row{{Value{1}, Value{5}}}, Row{{Value{1}, Value{-5}}},
+                                Row{{Value{2}, Value::null(DataType::Int64)}},
+                                Row{{Value{2}, Value::null(DataType::Int64)}}};
+    };
+    const auto null = Value::null(DataType::Int64);
+    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    for (const auto& aggregate : {Aggregate::sum(1, "a"), Aggregate::min(1, "a"), Aggregate::max(1, "a")}) {
+        const auto grouping = Grouping::aggregate({aggregate});
+        require(drain(*witnessed_counted(schema, rows(), grouping), context) == 2, "correct NULL aggregates were rejected");
+        require_detected(*witnessed_counted(schema, rows(), grouping, Action::Replace, 0, 1, null), context,
+                         "NULL when its group has values");
+        require_detected(*witnessed_counted(schema, rows(), grouping, Action::Replace, 1, 1, Value{std::int64_t{0}}),
+                         context, "not NULL when it has none");
+    }
+    require(context.memory().used_bytes() == 0, "NULL checks leaked witness memory");
+}
+
 void test_check_validation() {
     auto state = std::make_shared<WitnessState>();
     require_throws<std::invalid_argument>([&] {
@@ -152,6 +222,23 @@ void test_check_validation() {
     require_throws<std::invalid_argument>([&] {
         WitnessPlan plan{scan(1), state, WitnessCheck::distinct(SortKey{KeyColumn{3}})};
     }, "out-of-range distinct key accepted");
+    const SortKey key{KeyColumn{0}};
+    require_throws<std::invalid_argument>([&] {
+        WitnessPlan plan{std::make_unique<SortPlan>(scan(1), key, Grouping::distinct()), state, WitnessCheck::distinct(key)};
+    }, "a distinct witness without row counts accepted");
+    const std::vector<Aggregate> no_rows{Aggregate::count(1, "c"), Aggregate::max(2, "m")};
+    require_throws<std::invalid_argument>([&] {
+        WitnessPlan plan{std::make_unique<SortPlan>(scan(1), key, Grouping::aggregate(no_rows)), state,
+                         WitnessCheck::grouping(key, no_rows)};
+    }, "a grouping witness without COUNT(*) accepted");
+    const std::vector<Aggregate> unpaired{Aggregate::count_rows("n"), Aggregate::sum(1, "s")};
+    require_throws<std::invalid_argument>([&] {
+        WitnessPlan plan{std::make_unique<SortPlan>(scan(1), key, Grouping::aggregate(unpaired)), state,
+                         WitnessCheck::grouping(key, unpaired)};
+    }, "a nullable SUM without its COUNT accepted");
+    const auto counted = with_witness_counts(make_schema(), Grouping::aggregate(unpaired));
+    require(counted.aggregates.size() == 3 && counted.aggregates[2].function == AggregateFunction::Count &&
+            counted.aggregates[2].column == 1, "with_witness_counts did not pair the nullable SUM");
 }
 }
 
@@ -160,6 +247,8 @@ int main() {
         {"correct results pass", test_correct_results_pass},
         {"grouping corruptions are detected", test_grouping_corruptions_are_detected},
         {"distinct corruptions are detected", test_distinct_corruptions_are_detected},
+        {"counts catch errors at any cardinality", test_counts_catch_errors_at_any_cardinality},
+        {"NULL aggregates are verified", test_null_aggregates_are_verified},
         {"check validation", test_check_validation},
     });
 }

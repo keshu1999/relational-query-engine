@@ -161,15 +161,15 @@ std::unique_ptr<Plan> make_pipeline(const PipelineSpec& spec, const QueryOptions
             const auto aggregates = distinct ? std::vector<Aggregate>{}
                                              : parse_aggregates(spec.aggregates, plan->schema());
             const Grouping grouping = distinct ? Grouping::distinct() : Grouping::aggregate(aggregates);
-            const auto check = distinct ? WitnessCheck::distinct(key) : WitnessCheck::grouping(key, aggregates);
             if (spec.placement == Placement::InSort) {
-                plan = witness_operator(std::move(plan), options, check, [&](std::unique_ptr<Plan> input) {
-                    return std::make_unique<SortPlan>(std::move(input), key, grouping);
+                plan = witnessed_grouping(std::move(plan), options, key, grouping,
+                                          [&](std::unique_ptr<Plan> input, const Grouping& run) {
+                    return std::make_unique<SortPlan>(std::move(input), key, run);
                 });
             } else {
-                plan = witness_operator(witnessed_sort(std::move(plan), options, key), options, check,
-                                        [&](std::unique_ptr<Plan> input) {
-                    return std::make_unique<InStreamPlan>(std::move(input), key, grouping);
+                plan = witnessed_grouping(witnessed_sort(std::move(plan), options, key), options, key, grouping,
+                                          [&](std::unique_ptr<Plan> input, const Grouping& run) {
+                    return std::make_unique<InStreamPlan>(std::move(input), key, run);
                 });
             }
             break;

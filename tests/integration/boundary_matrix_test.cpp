@@ -326,15 +326,38 @@ std::uint64_t largest_holding(std::uint64_t low, const std::function<bool(std::u
     return high;
 }
 
+// The same search below a cap, or nothing when the predicate still holds at the cap.
+std::optional<std::uint64_t> largest_within(std::uint64_t cap, const std::function<bool(std::uint64_t)>& holds) {
+    if (holds(cap)) {
+        return std::nullopt;
+    }
+    std::uint64_t high = 1;
+    std::uint64_t failing = cap;
+    while (failing - high > 1) {
+        const std::uint64_t middle = high + (failing - high) / 2;
+        if (holds(middle)) {
+            high = middle;
+        } else {
+            failing = middle;
+        }
+    }
+    return high;
+}
+
 struct Boundaries {
     std::uint64_t fit = 0;
     std::uint64_t single_merge = 0;
 };
 
 // The largest input a plain sort keeps in memory and the largest it merges in one step under the budget.
+// Each shape is searched once, since its boundaries do not depend on the directory.
 Boundaries find_boundaries(Shape shape, const std::filesystem::path& directory) {
+    static std::map<Shape, Boundaries> found;
+    if (const auto known = found.find(shape); known != found.end()) {
+        return known->second;
+    }
     const SortKey key = make_key(false);
-    Boundaries boundaries;
+    Boundaries& boundaries = found[shape];
     boundaries.fit = largest_holding(1, [&](std::uint64_t rows) {
         return execute(*plain_sort(shape, rows, key), directory).sorts.back().initial_run_count == 0;
     });
@@ -373,6 +396,16 @@ std::vector<std::vector<Tuple>> key_groups(const std::vector<Tuple>& sorted_tupl
 const std::vector<Aggregate> aggregates{
     Aggregate::count_rows("n"), Aggregate::count(1, "k2_count"), Aggregate::sum(2, "seq_sum"),
     Aggregate::min(3, "payload_min"), Aggregate::max(2, "seq_max"), Aggregate::average(2, "seq_avg")};
+
+std::string group_text(const std::vector<Tuple>& group, bool compound);
+
+std::vector<std::string> grouping_oracle(Shape shape, std::uint64_t rows, const SortKey& key, bool distinct) {
+    std::vector<std::string> expected;
+    for (const auto& group : key_groups(stable_sorted(make_tuples(shape, rows, 0), key), key)) {
+        expected.push_back(distinct ? text(group.front()) : group_text(group, key.size() > 1));
+    }
+    return expected;
+}
 
 std::string group_text(const std::vector<Tuple>& group, bool compound) {
     std::int64_t k2_count = 0;
@@ -434,35 +467,35 @@ void test_sort_distinct_and_grouping() {
                     }
                 });
                 check_case("Sort distinct " + name, [&] {
-                    const auto plan = witness_operator(relation(shape, rows, 0), options, WitnessCheck::distinct(key),
-                                                       [&](std::unique_ptr<Plan> child) {
-                        return std::make_unique<SortPlan>(std::move(child), key, Grouping::distinct());
+                    const auto plan = witnessed_grouping(relation(shape, rows, 0), options, key, Grouping::distinct(),
+                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
+                        return std::make_unique<SortPlan>(std::move(child), key, grouping);
                     });
                     require(execute(*plan, directory.path()).rows == expected_distinct,
                             "in-sort distinct differs from the oracle");
                 });
                 check_case("InStream distinct " + name, [&] {
-                    const auto plan = witness_operator(plain_sort(shape, rows, key), options,
-                                                       WitnessCheck::distinct(key), [&](std::unique_ptr<Plan> child) {
-                        return std::make_unique<InStreamPlan>(std::move(child), key, Grouping::distinct());
+                    const auto plan = witnessed_grouping(plain_sort(shape, rows, key), options, key, Grouping::distinct(),
+                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
+                        return std::make_unique<InStreamPlan>(std::move(child), key, grouping);
                     });
                     require(execute(*plan, directory.path()).rows == expected_distinct,
                             "in-stream distinct differs from the oracle");
                 });
                 check_case("Sort grouping " + name, [&] {
-                    const auto plan = witness_operator(relation(shape, rows, 0), options,
-                                                       WitnessCheck::grouping(key, aggregates),
-                                                       [&](std::unique_ptr<Plan> child) {
-                        return std::make_unique<SortPlan>(std::move(child), key, Grouping::aggregate(aggregates));
+                    const auto plan = witnessed_grouping(relation(shape, rows, 0), options, key,
+                                                         Grouping::aggregate(aggregates),
+                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
+                        return std::make_unique<SortPlan>(std::move(child), key, grouping);
                     });
                     require(execute(*plan, directory.path()).rows == expected_groups,
                             "in-sort grouping differs from the oracle");
                 });
                 check_case("InStream grouping " + name, [&] {
-                    const auto plan = witness_operator(plain_sort(shape, rows, key), options,
-                                                       WitnessCheck::grouping(key, aggregates),
-                                                       [&](std::unique_ptr<Plan> child) {
-                        return std::make_unique<InStreamPlan>(std::move(child), key, Grouping::aggregate(aggregates));
+                    const auto plan = witnessed_grouping(plain_sort(shape, rows, key), options, key,
+                                                         Grouping::aggregate(aggregates),
+                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
+                        return std::make_unique<InStreamPlan>(std::move(child), key, grouping);
                     });
                     require(execute(*plan, directory.path()).rows == expected_groups,
                             "in-stream grouping differs from the oracle");
@@ -535,6 +568,66 @@ std::vector<std::string> join_oracle(const std::vector<Tuple>& left, const std::
     return sorted(rows);
 }
 
+// In-sort distinct and grouping hold collapsed groups rather than input rows, so their own plans are searched for the largest input that writes no run.
+// Shapes with few keys collapse to a handful of groups and must never spill, however large the input.
+void test_in_sort_grouping_boundaries() {
+    rqe::test::TemporaryDirectory directory;
+    const auto options = witnessed();
+    const SortKey key = make_key(false);
+    for (const auto shape : shapes) {
+        const std::uint64_t cap = 16 * find_boundaries(shape, directory.path()).fit;
+        const bool few_keys = shape == Shape::Duplicates || shape == Shape::Constant || shape == Shape::Nulls;
+        for (const bool distinct : {true, false}) {
+            const Grouping grouping = distinct ? Grouping::distinct() : Grouping::aggregate(aggregates);
+            const auto run = [&](std::uint64_t rows) {
+                const auto plan = witnessed_grouping(relation(shape, rows, 0), options, key, grouping,
+                                                     [&](std::unique_ptr<Plan> child, const Grouping& counted) {
+                    return std::make_unique<SortPlan>(std::move(child), key, counted);
+                });
+                return execute(*plan, directory.path());
+            };
+            const auto fit = largest_within(cap, [&](std::uint64_t rows) {
+                return run(rows).sorts.back().initial_run_count == 0;
+            });
+            const std::string name = std::string{distinct ? "Sort distinct " : "Sort grouping "} + shape_name(shape);
+            std::cout << name << ": " << (fit ? "in memory up to " + std::to_string(*fit) + " rows"
+                                              : "never spilled up to " + std::to_string(cap) + " rows") << '\n';
+            check_case(name + " memory boundary", [&] {
+                require(fit.has_value() != few_keys, few_keys ? "a grouping with few keys spilled" :
+                                                                 "a grouping over many keys never spilled");
+                for (const auto rows : fit ? std::vector<std::uint64_t>{*fit, *fit + 1} : std::vector<std::uint64_t>{cap}) {
+                    const auto outcome = run(rows);
+                    require(outcome.rows == grouping_oracle(shape, rows, key, distinct),
+                            "in-sort grouping at its memory boundary differs from the oracle");
+                    require((outcome.sorts.back().initial_run_count > 0) == (fit && rows > *fit),
+                            "in-sort grouping spilled on the wrong side of its boundary");
+                }
+            });
+        }
+    }
+}
+
+// Requires rows ordered by the key columns at the front of each row's text, with no ties when strict.
+void require_key_order(const std::vector<std::string>& rows, const SortKey& key, bool strict) {
+    const auto leading = [](const std::string& row) {
+        Tuple tuple;
+        const auto first = row.find('|');
+        if (const auto k1 = row.substr(0, first); k1 != "NULL") {
+            tuple.k1 = std::stoll(k1);
+        }
+        if (first != std::string::npos) {
+            if (const auto k2 = row.substr(first + 1, row.find('|', first + 1) - first - 1); k2 != "NULL") {
+                tuple.k2 = k2;
+            }
+        }
+        return tuple;
+    };
+    for (std::size_t i = 1; i < rows.size(); i++) {
+        const int order = compare_keys(leading(rows[i - 1]), leading(rows[i]), key);
+        require(order < 0 || (!strict && order == 0), "result rows are out of key order");
+    }
+}
+
 void test_merge_join_modes() {
     rqe::test::TemporaryDirectory directory;
     const auto options = witnessed();
@@ -556,7 +649,12 @@ void test_merge_join_modes() {
                                                          witnessed_sort(relation(shape, right_rows, right_salt),
                                                                         options, key),
                                                          key, key, mode, options);
-                        require(sorted(execute(*plan, directory.path()).rows) == join_oracle(left, right, key, mode),
+                        const auto rows = execute(*plan, directory.path()).rows;
+                        // Padded right and full outer rows carry their key on either side, so only the other modes promise an order.
+                        if (mode != MergeJoinMode::RightOuter && mode != MergeJoinMode::FullOuter) {
+                            require_key_order(rows, key, false);
+                        }
+                        require(sorted(rows) == join_oracle(left, right, key, mode),
                                 "join result differs from the nested-loop oracle");
                     });
                 }
@@ -601,8 +699,9 @@ void test_set_operations() {
                             witnessed_sort(key_relation(shape, left_rows, 0, compound), options, key),
                             witnessed_sort(key_relation(shape, right_rows, right_salt, compound), options, key),
                             key, key, mode, options);
-                        require(sorted(execute(*plan, directory.path()).rows) == expected,
-                                "set operation result differs from the set oracle");
+                        const auto rows = execute(*plan, directory.path()).rows;
+                        require_key_order(rows, key, true);
+                        require(sorted(rows) == expected, "set operation result differs from the set oracle");
                     });
                 }
             }
@@ -615,6 +714,7 @@ void test_set_operations() {
 int main() {
     const int result = rqe::test::run_tests({
         {"sort, distinct and grouping over the boundary matrix", test_sort_distinct_and_grouping},
+        {"in-sort grouping memory boundaries", test_in_sort_grouping_boundaries},
         {"every merge join mode over the boundary matrix", test_merge_join_modes},
         {"set operations over the boundary matrix", test_set_operations},
     });

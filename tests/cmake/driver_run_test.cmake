@@ -120,6 +120,18 @@ expect_rejected(1 "line 3: invalid value 'x' in column id"
     --input "${work}/bad.csv" --schema "id:int64,name:string,dept:string?,salary:double?")
 expect_rejected(1 "Cannot open CSV input" --input "${work}/missing.csv" --schema "id:int64")
 
+# A command whose standard output cannot be written fails instead of reporting success.
+if(UNIX)
+    foreach(arguments IN ITEMS "run;--input;${work}/large.csv;--schema;k:int64,v:string;--sort;k;--memory;65536")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "TMPDIR=${temp}" sh -c "\"\$0\" \"\$@\" 1</dev/null"
+                                "${DRIVER}" ${arguments}
+            RESULT_VARIABLE result ERROR_VARIABLE error TIMEOUT 120)
+        if(NOT result EQUAL 1 OR NOT error MATCHES "Cannot write to standard output")
+            message(FATAL_ERROR "${arguments} with unwritable stdout: exit ${result}\n${error}")
+        endif()
+    endforeach()
+endif()
+
 file(GLOB leftovers "${temp}/*")
 if(leftovers)
     message(FATAL_ERROR "run left temporary files behind: ${leftovers}")

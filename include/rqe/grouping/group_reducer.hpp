@@ -14,7 +14,7 @@ namespace rqe {
 
 // Moves rows through three formats shared by Sort and InStream: input, intermediate (partial aggregates that Sort spills and merges), and output.
 // Combining merges partial states rather than counting rows.
-// In Distinct mode all three formats are the input row itself.
+// In Distinct mode all three formats are the input row itself, followed by the row count when Grouping names one.
 class GroupReducer {
 public:
     // Throws invalid_argument for out-of-range columns or an aggregate the column type cannot support.

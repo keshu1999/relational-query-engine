@@ -18,17 +18,18 @@ std::unique_ptr<Plan> make_query_5(std::unique_ptr<Plan> relation, const QueryOp
     constexpr std::size_t column_a = 0;
     constexpr std::size_t column_b = 1;
     const SortKey by_b{KeyColumn{column_b}};
-    const std::vector<Aggregate> count_a{Aggregate::count(column_a, "count_a")};
-    const auto check = WitnessCheck::grouping(by_b, count_a);
+    const Grouping count_a = Grouping::aggregate({Aggregate::count(column_a, "count_a")});
 
     if (options.placement == Placement::InSort) {
-        return witness_operator(std::move(relation), options, check, [&](std::unique_ptr<Plan> input) {
-            return std::make_unique<SortPlan>(std::move(input), by_b, Grouping::aggregate(count_a));
+        return witnessed_grouping(std::move(relation), options, by_b, count_a,
+                                  [&](std::unique_ptr<Plan> input, const Grouping& grouping) {
+            return std::make_unique<SortPlan>(std::move(input), by_b, grouping);
         });
     }
     auto sorted = witnessed_sort(std::move(relation), options, by_b);
-    return witness_operator(std::move(sorted), options, check, [&](std::unique_ptr<Plan> input) {
-        return std::make_unique<InStreamPlan>(std::move(input), by_b, Grouping::aggregate(count_a));
+    return witnessed_grouping(std::move(sorted), options, by_b, count_a,
+                              [&](std::unique_ptr<Plan> input, const Grouping& grouping) {
+        return std::make_unique<InStreamPlan>(std::move(input), by_b, grouping);
     });
 }
 

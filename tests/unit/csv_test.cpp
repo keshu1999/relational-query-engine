@@ -5,9 +5,12 @@
 #include "common/file_helpers.hpp"
 #include "common/test_helpers.hpp"
 
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -17,6 +20,25 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+// Budgeted memory uses aligned operator new, so counting the plain form measures what the scan allocates outside the budget.
+std::atomic<std::size_t> unbudgeted_bytes{0};
+
+void* operator new(std::size_t size) {
+    unbudgeted_bytes += size;
+    if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+        return pointer;
+    }
+    throw std::bad_alloc{};
+}
+
+void operator delete(void* pointer) noexcept {
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept {
+    std::free(pointer);
+}
 
 namespace {
 
@@ -159,6 +181,33 @@ void test_malformed_input_is_rejected() {
     require_rejected(header + "\"\",a,2,true\n", "invalid value '' in column id");
 }
 
+void test_wide_records_stay_in_budget() {
+    // A record of a million empty fields against a one-column schema is counted, not stored, so a 1 KiB budget holds.
+    rqe::test::TemporaryDirectory directory;
+    const auto path = directory.path() / "wide.csv";
+    write_file(path, "x\n" + std::string(1000000, ',') + "\n");
+    ExecutionContext context{ExecutionOptions{1024, directory.path(), 42, false}};
+    const CsvScanPlan plan{Schema{{{"x", DataType::String, true}}}, path, {}, 64};
+    auto iterator = plan.make_iterator(context);
+    const std::size_t before = unbudgeted_bytes;
+    iterator->open();
+    Row row;
+    try {
+        (void)iterator->next(row);
+        throw std::runtime_error("a record wider than the schema was accepted");
+    } catch (const std::invalid_argument& error) {
+        require(std::string{error.what()}.find("expected 1 fields, found 1000001") != std::string::npos,
+                "a wide record was rejected for the wrong reason");
+    }
+    iterator->close();
+    require(unbudgeted_bytes - before < 16384, "a wide record allocated memory outside the budget");
+    require(context.memory().peak_bytes() <= 1024 && context.memory().used_bytes() == 0,
+            "a wide record exceeded or leaked its budget");
+    write_file(path, "x,y\n1,2\n");
+    require_throws<std::invalid_argument>([&] { iterator->open(); }, "a header wider than the schema was accepted");
+    iterator->close();
+}
+
 void test_lifecycle_and_failed_writes() {
     rqe::test::TemporaryDirectory directory;
     const auto path = directory.path() / "data.csv";
@@ -193,6 +242,7 @@ int main() {
         {"round trip preserves every value", test_round_trip_preserves_every_value},
         {"line endings and options", test_line_endings_and_options},
         {"malformed input is rejected", test_malformed_input_is_rejected},
+        {"wide records stay in budget", test_wide_records_stay_in_budget},
         {"lifecycle and failed writes", test_lifecycle_and_failed_writes},
     });
 }

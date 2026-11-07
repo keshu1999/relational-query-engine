@@ -101,6 +101,14 @@ void emit(std::ostream& out, const std::string& report, bool color) {
     }
 }
 
+// std::cout does not throw when a write fails, so every command checks it before reporting success.
+void require_stdout() {
+    std::cout.flush();
+    if (!std::cout) {
+        throw std::runtime_error("Cannot write to standard output");
+    }
+}
+
 void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
            << "       Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound]\n"
@@ -766,25 +774,15 @@ void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::Exe
     } else if (arguments.output) {
         rows = rqe::write_result(plan, *arguments.output, context, buffer_bytes).row_count;
     } else {
-        if (csv.header) {
-            std::cout << rqe::csv_header(plan.schema(), csv) << '\n';
-        }
-        auto iterator = plan.make_iterator(context);
         try {
-            iterator->open();
-            rqe::Row row;
-            while (iterator->next(row)) {
-                std::cout << rqe::csv_record(row, csv) << '\n';
-                rows++;
+            rows = rqe::write_csv(plan, std::cout, context, csv, buffer_bytes);
+        } catch (const std::runtime_error& error) {
+            // A rejected write to std::cout reports the same failure as every other command.
+            if (!std::cout) {
+                throw std::runtime_error("Cannot write to standard output");
             }
-        } catch (...) {
-            try {
-                iterator->close();
-            } catch (...) {}
             throw;
         }
-        iterator->close();
-        std::cout.flush();
     }
     if (arguments.stats) {
         const auto& stats = context.stats();
@@ -822,6 +820,7 @@ int run_command(int argc, char* argv[]) {
     try {
         rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
         run_pipeline(arguments, *plan, context, buffer_bytes);
+        require_stdout();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << paint("ERROR: ", "\x1b[1;31m", use_color(2)) << error.what() << '\n';
@@ -1021,12 +1020,10 @@ int main(int argc, char* argv[]) {
     } catch (const std::invalid_argument& error) {
         return argument_error(error.what());
     }
-    if (mode == "--help") {
-        print_usage(std::cout);
-        return 0;
-    }
     try {
-        if (query) {
+        if (mode == "--help") {
+            print_usage(std::cout);
+        } else if (query) {
             run_query(*query_arguments);
         } else if (sweep) {
             run_sort_sweep(*sort_arguments);
@@ -1041,6 +1038,7 @@ int main(int argc, char* argv[]) {
         } else {
             run_demo(mode);
         }
+        require_stdout();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << paint("ERROR: ", "\x1b[1;31m", use_color(2)) << error.what() << '\n';
