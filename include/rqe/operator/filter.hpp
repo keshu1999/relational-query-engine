@@ -12,11 +12,12 @@
 
 namespace rqe {
 
-// Row predicate; returning true means the row passes.
+// A row predicate, where returning true means the row passes.
 // SQL three-valued logic is the predicate's duty: an UNKNOWN outcome must return false.
 using RowPredicate = std::function<bool(const Row&)>;
 
-// SQL equality between one column and a non-NULL literal; a NULL column value never matches.
+// SQL equality between one column and a non-NULL literal.
+// A NULL column value never matches.
 // Rejects an out-of-range column, a NULL literal, or a literal whose type differs from the column.
 [[nodiscard]] RowPredicate column_equals(std::size_t column, Value literal, const Schema& schema);
 

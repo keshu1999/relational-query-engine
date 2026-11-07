@@ -288,7 +288,7 @@ void test_partial_string_decode_failure_cleanup() {
         const auto partial = Row{{Value{std::string(4096, 'a')}, Value{""}}}.clone(calibration);
         partial_charge = calibration.used_bytes();
     }
-    // Value array and first string fit; constructing the second string fails.
+    // The value array and first string fit, but constructing the second string fails.
     MemoryBudget budget{partial_charge};
     require_throws<std::bad_alloc>([&] { (void)RowCodec::decode(encoded, schema, budget); },
                                   "second string unexpectedly fit");

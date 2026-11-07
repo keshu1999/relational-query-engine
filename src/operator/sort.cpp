@@ -484,7 +484,8 @@ private:
         return RunWriter::metadata_bytes(schema_, path_length_) + path_charge_bytes(path_length_);
     }
 
-    // Merges runs during run formation to bound the charged descriptors; best-effort, since siblings may hold the memory a merge needs.
+    // Merges runs during run formation to bound the charged descriptors.
+    // It is best-effort, since siblings may hold the memory a merge needs.
     void merge_early(std::size_t target, std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
         std::size_t buffer = io_buffer_bytes;
         while (buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, true) < 2) {

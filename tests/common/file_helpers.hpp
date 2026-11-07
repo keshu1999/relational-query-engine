@@ -8,7 +8,7 @@
 
 namespace rqe::test {
 
-// Each test owns a separate directory; cleanup never targets the shared temp root.
+// Each test owns a separate directory, so cleanup never targets the shared temp root.
 class TemporaryDirectory {
 public:
     TemporaryDirectory() {

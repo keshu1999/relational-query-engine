@@ -151,7 +151,7 @@ void test_comparison_bound() {
     const auto ids = drain_ids(tree);
     require(ids.size() == 4 * per_source, "merge lost rows");
 
-    // Build plays K-1 matches; each output replays one root path of ceil(log2 K).
+    // Build plays K-1 matches, and each output replays one root path of ceil(log2 K) matches.
     const std::uint64_t bound = 3 + 4 * per_source * 2;
     require(stats.row_comparisons <= bound, "merge exceeded the comparison bound");
     require(stats.row_comparisons > 0, "merge reported no comparisons");

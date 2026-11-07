@@ -34,7 +34,8 @@ public:
 
     // A failed append/finish makes this writer terminal and releases its buffers.
     void append(const Row& row);
-    // Writes the footer, flushes and closes; idempotent after success, and not an fsync durability guarantee.
+    // Writes the footer, flushes and closes.
+    // It is idempotent after success, and since it does not fsync it gives no durability guarantee.
     [[nodiscard]] RunFileInfo finish();
 
 private:
@@ -42,7 +43,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// The file must stay unchanged and the context alive while reading; buffers, decoded rows and bookkeeping are charged.
+// The file must stay unchanged and the context alive while reading.
+// Buffers, decoded rows and bookkeeping are charged to the context budget.
 // Errors: invalid_argument (format), filesystem_error (I/O), bad_alloc (budget).
 class RunReader {
 public:
@@ -60,7 +62,8 @@ public:
     // A failure is terminal, and an explicit close() also makes next() invalid.
     [[nodiscard]] bool next(Row& output);
     void close();
-    // Running totals, fully verified only at EOF; file_bytes is the size at open.
+    // Running totals, fully verified only at EOF.
+    // file_bytes is the size at open.
     [[nodiscard]] const RunFileInfo& info() const noexcept;
 
 private:

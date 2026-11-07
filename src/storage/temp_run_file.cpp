@@ -47,7 +47,8 @@ TempRunFile TempRunFile::create(const std::filesystem::path& directory) {
             std::make_error_code(std::errc::not_a_directory));
     }
 
-    // Independent of query data seeds; exclusive creation is the collision guard.
+    // Names are independent of query data seeds.
+    // Exclusive creation is the collision guard.
     std::random_device entropy;
     constexpr int max_attempts = 64;
     for (int attempt = 0; attempt < max_attempts; attempt++) {
@@ -102,7 +103,7 @@ TempRunFile::~TempRunFile() noexcept {
     try {
         remove();
     } catch (...) {
-        // Explicit remove() reports failures; destruction cannot propagate them.
+        // Explicit remove() reports failures, but destruction cannot propagate them.
     }
 }
 

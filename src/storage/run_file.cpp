@@ -59,7 +59,7 @@ std::uint64_t checksum(std::span<const std::byte> bytes) {
     return hash;
 }
 
-// One explicit budgeted buffer; stdio's data buffering is disabled.
+// One explicit budgeted buffer, with stdio's own data buffering disabled.
 class BufferedFile {
 public:
     // The owner's bookkeeping estimate is charged with the buffer and released with it when the file closes.

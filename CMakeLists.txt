@@ -116,7 +116,8 @@ add_custom_target(run-file-sort
     VERBATIM
 )
 
-# A 64 KiB budget makes 20,000 generated rows spill and merge; the sweep shows the in-memory and single-merge transitions.
+# A 64 KiB budget makes 20,000 generated rows spill and merge.
+# The sweep shows the in-memory and single-merge transitions.
 add_custom_target(run-sort-spill
     COMMAND $<TARGET_FILE:rqe_driver> sort 20000 65536
     DEPENDS rqe_driver

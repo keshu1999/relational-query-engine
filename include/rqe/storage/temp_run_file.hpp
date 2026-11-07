@@ -19,10 +19,11 @@ public:
     TempRunFile& operator=(const TempRunFile&) = delete;
 
     TempRunFile(TempRunFile&& other) noexcept;
-    // Removes the current file first; failure leaves both owners unchanged.
+    // Removes the current file first, and a failure leaves both owners unchanged.
     TempRunFile& operator=(TempRunFile&& other);
 
-    // Best-effort cleanup; use remove() when deletion errors must be reported.
+    // Best-effort cleanup.
+    // Use remove() when deletion errors must be reported.
     ~TempRunFile() noexcept;
 
     // Empty after a successful remove or move from this object.

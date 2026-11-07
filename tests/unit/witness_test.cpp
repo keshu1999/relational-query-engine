@@ -183,7 +183,7 @@ void test_long_string_clone_failure_and_destructor_cleanup() {
     WitnessPlan plan{std::move(input), state, WitnessRole::Output, SortKey{KeyColumn{0}}, true};
     auto iterator = plan.make_iterator(context);
     iterator->open();
-    // The child row and retained Value array fit; the retained string buffer fails.
+    // The child row and retained Value array fit, but the retained string buffer does not.
     auto occupied = context.memory().reserve(
         context.memory().remaining_bytes() - row_charge - array_charge);
     Row output{{Value{"sentinel"}}};

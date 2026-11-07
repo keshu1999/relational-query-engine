@@ -6,7 +6,7 @@ BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort sort-spill sort-sweep query-1 query-2 query-3 query-4 query-5 query-6 help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort sort-spill sort-sweep query-1 query-2 query-3 query-4 query-5 query-6 help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -31,6 +31,9 @@ test-join: all
 
 test-witness: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L witness --output-on-failure
+
+test-boundaries: all
+	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L boundary --output-on-failure --verbose
 
 test-queries: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L queries --output-on-failure
@@ -102,9 +105,10 @@ help:
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
 	  'make test-join    Run MergeJoin, set operation, and join witness tests' \
 	  'make test-witness Run the input/output witness tests' \
+	  'make test-boundaries Run every operator through its witnesses over the boundary-input matrix' \
 	  'make test-queries Run the six query plan tests and the query driver checks' \
 	  'make test-query-N Run query N'"'"'s own test file (N = 1 to 6)' \
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
 	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2' \
-	  'SQL parsing and the extra-credit features are not ready yet.'
+	  'SQL parsing and the planned sort optimizations are not available yet.'

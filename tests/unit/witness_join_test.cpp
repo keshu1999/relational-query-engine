@@ -213,7 +213,8 @@ std::unique_ptr<Plan> witnessed_rows(Schema schema, std::vector<Row> left, std::
 }
 
 void test_repairing_within_a_group_is_detected() {
-    // The correct pairs are (a,x), (a,y), (b,x), (b,y); emitting (a,x), (a,x), (b,y), (b,y) keeps every row's frequency.
+    // The correct pairs are (a,x), (a,y), (b,x), (b,y).
+    // Emitting (a,x), (a,x), (b,y), (b,y) instead keeps every row's frequency.
     Schema schema{{{"k", DataType::Int64}, {"v", DataType::String}}};
     const std::vector<Row> left{Row{{Value{1}, Value{"a"}}}, Row{{Value{1}, Value{"b"}}}};
     const std::vector<Row> right{Row{{Value{1}, Value{"x"}}}, Row{{Value{1}, Value{"y"}}}};

@@ -9,7 +9,8 @@
 
 namespace rqe::test {
 
-// Small caller-owned fixtures only; production result paths use streaming sinks.
+// For small caller-owned fixtures only.
+// Real result paths use streaming sinks.
 inline void write_run_fixture(const TempRunFile& file, const Schema& schema,
                               std::span<const Row> rows, std::size_t buffer_bytes = 8) {
     ExecutionContext context{ExecutionOptions{1024 * 1024, file.path().parent_path(), 42, false}};

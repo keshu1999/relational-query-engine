@@ -25,7 +25,7 @@ enum class MergeJoinMode {
 
 // Merges two inputs sorted on their keys, whose columns pair up in order, and rejects input that is out of order.
 // Joins use SQL equality, so a NULL key never matches, and anti joins keep such rows as NOT EXISTS does.
-// Join output is the left columns then the right columns, with the padded side nullable in outer joins; semi and anti joins return their own side's rows.
+// Join output is the left columns then the right columns (the padded side nullable in outer joins), and semi and anti joins return their own side's rows.
 // Set operations use DISTINCT semantics with NULLs equal, require keys covering every column of union-compatible inputs, and return left column names.
 class MergeJoinPlan final : public Plan {
 public:

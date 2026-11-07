@@ -39,7 +39,8 @@ enum class KeyDistribution {
 // sort_input(key INT64 nullable, seq INT64, payload STRING), where seq is each row's input position.
 [[nodiscard]] Schema sort_relation_schema();
 
-// Rows carry 20 to 60 payload bytes; Duplicates draws keys from ten values, and Nulls makes every fourth key NULL.
+// Rows carry 20 to 60 payload bytes.
+// Duplicates draws keys from ten values, and Nulls makes every fourth key NULL.
 [[nodiscard]] std::unique_ptr<Plan> generated_sort_relation(std::uint64_t rows, KeyDistribution distribution);
 
 // The sort key on key ascending with NULLs last, and for a compound key then seq descending.
@@ -95,15 +96,19 @@ enum class KeyDistribution {
 // Thirteen unsorted rows covering duplicates, NULL A values, a group whose A values are all NULL, and a NULL B group.
 [[nodiscard]] std::vector<Row> grouping_relation_fixture();
 
-// A generated relation of any size; every 19th B and every 5th A is NULL, and group "b0" has only NULL A values.
+// A generated relation of any size.
+// Every 19th B and every 5th A is NULL, and group "b0" has only NULL A values.
 [[nodiscard]] std::unique_ptr<Plan> generated_grouping_relation(std::uint64_t rows, std::uint64_t groups);
 
-// Query 5: count(A) group by B as (B, count_a), NULL B last; an all-NULL group still reports zero.
-// InStream sorts on B and groups in InStream; InSort groups inside Sort.
+// Query 5: count(A) group by B as (B, count_a), with NULL B last.
+// A group whose A values are all NULL still reports zero.
+// InStream sorts on B and groups in InStream, while InSort groups inside Sort.
 [[nodiscard]] std::unique_ptr<Plan> make_query_5(std::unique_ptr<Plan> relation, const QueryOptions& options);
 
-// Query 6: count(distinct A) group by B as (B, count_distinct_a), NULL B last; an all-NULL group reports zero.
-// InSort is the two-operator plan (Sort distinct on (B, A), then InStream count); InStream uses Sort, InStream distinct, InStream count.
+// Query 6: count(distinct A) group by B as (B, count_distinct_a), with NULL B last.
+// A group whose A values are all NULL reports zero.
+// InSort is the two-operator plan: a Sort distinct on (B, A), then an InStream count.
+// InStream uses a Sort, an InStream distinct and an InStream count.
 [[nodiscard]] std::unique_ptr<Plan> make_query_6(std::unique_ptr<Plan> relation, const QueryOptions& options);
 
 }

@@ -11,7 +11,7 @@
 
 namespace rqe {
 
-// A cursor yielding rows in nondecreasing comparator order; false at end.
+// A cursor yielding rows in nondecreasing comparator order, returning false at the end.
 class MergeSource {
 public:
     virtual ~MergeSource() = default;
@@ -22,7 +22,7 @@ public:
 };
 
 // Stable multiway merge of pre-sorted sources, where tied keys resolve to the lower source index, so callers must pass sources in original input order.
-// Tree bookkeeping is reserved against the budget; each source's current row carries its own storage charges.
+// Tree bookkeeping is reserved against the budget, and each source's current row carries its own storage charges.
 // The comparator must outlive the tree.
 // A source or allocation failure is terminal and leaves output unspecified.
 class LoserTree {

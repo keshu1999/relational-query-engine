@@ -134,7 +134,8 @@ rqe::RunFileInfo file_sort(const std::filesystem::path& input, const std::filesy
     return rqe::write_result(output_witness, output, context, SSD_PAGE_SIZE);
 }
 
-// Prints the most recent Sort pass's measurements; lists are comma-separated and empty when their phase did not occur.
+// Prints the most recent Sort pass's measurements.
+// Lists are comma-separated and stay empty when their phase did not occur.
 void print_sort_metrics(std::ostream& output, const rqe::ExecutionStats& stats) {
     if (stats.sort_metrics.empty()) {
         return;
@@ -308,7 +309,8 @@ std::optional<std::size_t> parse_memory(std::string_view text) {
     return static_cast<std::size_t>(*memory);
 }
 
-// sort takes ROWS and MEMORY_BYTES first and sort-sweep MEMORY_BYTES; the optional words may come in any order.
+// sort takes ROWS and MEMORY_BYTES first, and sort-sweep takes MEMORY_BYTES first.
+// The optional words after them may come in any order.
 std::optional<SortArguments> parse_sort_arguments(bool sweep, int argc, char* argv[]) {
     const std::vector<std::string_view> rest(argv + 2, argv + argc);
     const std::size_t required = sweep ? 1 : 2;
@@ -459,7 +461,8 @@ void run_sort(const SortArguments& arguments) {
               << "PASS: sort\n";
 }
 
-// Largest row count in [low, max_rows] that holds, given that low holds; assumes holding is monotone.
+// Largest row count in [low, max_rows] that holds, given that low holds.
+// It assumes that holding is monotone in the row count.
 template <typename Holds>
 std::uint64_t largest_holding(std::uint64_t low, std::uint64_t max_rows, Holds&& holds) {
     std::uint64_t high = std::max<std::uint64_t>(low, 1);

@@ -13,7 +13,8 @@
 namespace rqe {
 
 // Moves rows through three formats shared by Sort and InStream: input, intermediate (partial aggregates that Sort spills and merges), and output.
-// Combining merges partial states rather than counting rows; in Distinct mode all three formats are the input row.
+// Combining merges partial states rather than counting rows.
+// In Distinct mode all three formats are the input row itself.
 class GroupReducer {
 public:
     // Throws invalid_argument for out-of-range columns or an aggregate the column type cannot support.
@@ -41,7 +42,8 @@ private:
     SortKey intermediate_key_;
     Schema intermediate_schema_;
     Schema output_schema_;
-    // First intermediate column of each aggregate; Average uses two, its sum and then its count.
+    // First intermediate column of each aggregate.
+    // Average uses two columns, its sum and then its count.
     std::vector<std::size_t> state_columns_;
     bool has_average_ = false;
 };

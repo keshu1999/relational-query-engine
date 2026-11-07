@@ -373,7 +373,7 @@ void test_physical_truncation_after_open() {
     write_bytes(run.path(), integer_fixture());
     ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
     RunReader reader{run.path(), integer_schema(), context, 1};
-    // External mutation violates the normal contract; still exercise a short physical read.
+    // External mutation violates the normal contract, but this still exercises a short physical read.
     fs::resize_file(run.path(), 15);
     Row output{{Value{99}}};
     require_throws<std::invalid_argument>([&] { (void)reader.next(output); }, "short physical read accepted");

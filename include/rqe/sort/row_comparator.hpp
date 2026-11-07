@@ -25,7 +25,7 @@ public:
     void validate_row(const Row& row) const;
 
     // Returns -1, 0, or 1 on sort keys only (not whole-row or SQL equality), updating the borrowed statistics.
-    // Checks only row widths and visited key columns; validate_row() does full validation.
+    // Checks only row widths and visited key columns, while validate_row() does full validation.
     [[nodiscard]] int compare(const Row& left, const Row& right) const;
 
     // Equivalent to compare(left, right) < 0, including its statistics updates.

@@ -37,7 +37,8 @@ std::vector<std::string> oracle(const std::vector<Row>& students, const std::vec
 }
 
 void test_fixture() {
-    // Juniors Ann, Bea and Cy each have one D; Di's NULL year, Bob's senior year and the NULL-id D never qualify.
+    // Juniors Ann, Bea and Cy each have one D.
+    // Di's NULL year, Bob's senior year and the NULL-id D never qualify.
     const auto expected = oracle(students_fixture(), enrollment_fixture());
     require(expected.size() == 3, "oracle disagrees with the documented fixture result");
     for (const bool witnessed : {true, false}) {

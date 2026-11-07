@@ -15,10 +15,10 @@
 
 namespace rqe {
 
-// RightInput is the second input of a binary operator such as MergeJoin; Input is its first.
+// Input is an operator's first input, and RightInput is the second input of a binary operator such as MergeJoin.
 enum class WitnessRole { Input, RightInput, Output };
 
-// The check an output witness runs at normal exhaustion; Multiset and Filter require exactly the (qualifying) input rows.
+// The check an output witness runs at normal exhaustion, where Multiset and Filter require exactly the (qualifying) input rows.
 // Distinct and Grouping require strictly increasing keys and equal bit-vector key filters, so a match is probabilistic evidence and a mismatch proves an error.
 // Grouping also reconciles key-weighted COUNT and Int64 SUM totals and finds every MIN and MAX in its group's input.
 // Join pairs per-key group facts from both sorted inputs to predict every result row, then compares fingerprints.
@@ -32,10 +32,11 @@ struct WitnessCheck {
     };
 
     Kind kind;
-    // Key columns in the input schema, with the order the operator sorted them in; for Join, the left input's key.
+    // Key columns in the input schema, with the order the operator sorted them in, or for Join the left input's key.
     SortKey input_key;
     std::vector<Aggregate> aggregates;
-    // Size of each bit-vector filter, a power of two of at least 64; larger filters detect errors on more keys.
+    // Size of each bit-vector filter, a power of two of at least 64.
+    // Larger filters detect errors on more keys.
     std::size_t filter_bits = std::size_t{1} << 15;
     RowPredicate predicate;
     MergeJoinMode join_mode = MergeJoinMode::Inner;
@@ -88,7 +89,8 @@ public:
                 WitnessRole role, std::optional<SortKey> order_key = std::nullopt,
                 bool verify_multiset = false);
 
-    // An output witness running an operator-specific result check; Distinct and Grouping derive their strict key order from the check.
+    // An output witness running an operator-specific result check.
+    // Distinct and Grouping derive their strict key order from the check.
     WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessState> state, WitnessCheck check);
 
     [[nodiscard]] const Schema& schema() const noexcept override;

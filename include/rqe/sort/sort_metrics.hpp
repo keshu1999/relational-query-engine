@@ -21,10 +21,11 @@ struct MergeMetrics {
 
 // Measurements of one Sort pass, registered when open() succeeds.
 // output_rows and collapsed_rows grow while the consumer streams and are final only after exhaustion.
-// Initial runs are the spilled parts of batches and of rows held after open(); in_memory_rows counts rows never written.
+// Initial runs are the spilled parts of batches and of rows held after open().
+// in_memory_rows counts the rows that were never written.
 // With in-sort grouping, collapsed_rows counts rows absorbed into an earlier tied row, so input_rows equals output_rows plus collapsed_rows at exhaustion.
 struct SortMetrics {
-    // The lists keep their first entries; the totals below stay exact.
+    // The lists keep only their first entries, while the totals below stay exact.
     static constexpr std::size_t listed_entries_limit = 1024;
 
     std::uint64_t input_rows = 0;
@@ -46,7 +47,7 @@ struct SortMetrics {
     void record_intermediate_merge(const MergeMetrics& merge);
 };
 
-// log2(N!), the comparison lower bound for sorting N distinct keys; 0 for N <= 1.
+// log2(N!), the comparison lower bound for sorting N distinct keys, which is 0 for N <= 1.
 // Computed with lgamma, so it is a close floating-point approximation, not an exact count.
 [[nodiscard]] double log2_factorial(std::uint64_t n);
 

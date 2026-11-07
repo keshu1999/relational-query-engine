@@ -187,12 +187,14 @@ struct WitnessState::JoinFacts {
         bool null_key = false;
         std::uint64_t key_hash = 0;
         Summary rows{};
-        // Sum of the rows' pair factors; the product of two matched groups' sums predicts all their pairings.
+        // Sum of the rows' pair factors.
+        // The product of two matched groups' sums predicts all their pairings.
         std::uint64_t factor_sum = 0;
         std::uint64_t all_null_rows = 0;
     };
 
-    // Joined-pair count and sums; product_sum ties each left row to its partners, so re-pairing inside a group is caught.
+    // Joined-pair count and sums.
+    // product_sum ties each left row to its partners, so re-pairing inside a group is caught.
     struct Pairs {
         std::uint64_t count = 0;
         std::uint64_t key_sum = 0;

@@ -255,7 +255,7 @@ void test_destructor_cleanup_failure_does_not_throw() {
         obstruct_removal(path);
     }
     require(read_text(path / "keep") == "obstruction", "destructor recursively removed obstruction");
-    // The test fixture cleans up the obstruction; the owner cannot guarantee deletion on OS failure.
+    // The test fixture cleans up the obstruction, because the owner cannot guarantee deletion on OS failure.
 }
 
 }

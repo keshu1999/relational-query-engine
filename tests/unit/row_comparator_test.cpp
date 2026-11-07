@@ -28,7 +28,7 @@ using rqe::test::check_rows;
 using rqe::test::require;
 using rqe::test::require_throws;
 
-// A comparator-specific fixture; each instance owns the referenced statistics.
+// A comparator-specific fixture whose instances each own the referenced statistics.
 struct SingleKeyFixture {
     ExecutionStats stats{};
     RowComparator comparator;

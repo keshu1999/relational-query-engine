@@ -141,6 +141,13 @@ endforeach()
 set_tests_properties(query_1 query_2 query_3 query_4 PROPERTIES LABELS "queries;join")
 set_tests_properties(query_5 query_6 PROPERTIES LABELS "queries;grouping")
 
+add_executable(rqe_boundary_matrix_test integration/boundary_matrix_test.cpp)
+target_link_libraries(rqe_boundary_matrix_test
+    PRIVATE rqe_test_support rqe_query_plans rqe_project_options rqe_project_warnings
+)
+add_test(NAME boundary_matrix COMMAND rqe_boundary_matrix_test)
+set_tests_properties(boundary_matrix PROPERTIES LABELS "boundary;sort;grouping;join;witness")
+
 add_executable(rqe_witness_test unit/witness_test.cpp)
 target_link_libraries(rqe_witness_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME witness_operator COMMAND rqe_witness_test)

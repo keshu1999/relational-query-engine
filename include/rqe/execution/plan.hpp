@@ -15,7 +15,7 @@ class Plan {
 public:
     virtual ~Plan() = default;
 
-    // Returns metadata owned by this plan; the reference must not outlive it.
+    // Returns metadata owned by this plan, so the reference must not outlive it.
     [[nodiscard]] virtual const Schema& schema() const noexcept = 0;
 
     // Returns a non-null, initially closed iterator with independent execution state.
