@@ -406,19 +406,29 @@ SortMetrics sort_rows(std::int64_t count, std::size_t budget, const std::filesys
     return context.stats().sort_metrics.back();
 }
 
-void test_spilling_grows_with_the_excess() {
-    // Input one row beyond memory writes only part of it, and writes grow steadily with the excess instead of jumping to the whole input.
-    rqe::test::TemporaryDirectory directory;
-    constexpr std::size_t budget = 262144;
+// The largest input this budget sorts entirely in memory, found by search because row sizes depend on the standard library.
+std::int64_t largest_in_memory(std::size_t budget, const std::filesystem::path& directory) {
     std::int64_t fit = 1;
-    while (sort_rows(2 * fit, budget, directory.path()).initial_run_count == 0) {
+    while (sort_rows(2 * fit, budget, directory).initial_run_count == 0) {
         fit *= 2;
     }
     std::int64_t failing = 2 * fit;
     while (failing - fit > 1) {
         const std::int64_t middle = fit + (failing - fit) / 2;
-        (sort_rows(middle, budget, directory.path()).initial_run_count == 0 ? fit : failing) = middle;
+        if (sort_rows(middle, budget, directory).initial_run_count == 0) {
+            fit = middle;
+        } else {
+            failing = middle;
+        }
     }
+    return fit;
+}
+
+void test_spilling_grows_with_the_excess() {
+    // Input one row beyond memory writes only part of it, and writes grow steadily with the excess instead of jumping to the whole input.
+    rqe::test::TemporaryDirectory directory;
+    constexpr std::size_t budget = 262144;
+    const std::int64_t fit = largest_in_memory(budget, directory.path());
     const auto just_beyond = sort_rows(fit + 1, budget, directory.path());
     require(just_beyond.initial_run_count > 0 && just_beyond.in_memory_rows > 0, "input just beyond memory kept no rows resident");
     require(just_beyond.initial_run_rows < static_cast<std::uint64_t>(fit) / 2, "input just beyond memory wrote most of its rows");
@@ -437,7 +447,8 @@ void test_spilling_grows_with_the_excess() {
 void test_release_memory_keeps_order() {
     // Releasing memory moves the tail of the held rows to runs, in memory-only and resident cases, without changing the output.
     rqe::test::TemporaryDirectory directory;
-    for (const std::int64_t count : {300, 760}) {
+    const std::int64_t fit = largest_in_memory(262144, directory.path());
+    for (const std::int64_t count : {fit / 2, fit + 1}) {
         SortPlan plan{std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{0}}};
         ExecutionContext context{ExecutionOptions{262144, directory.path(), 42, false}};
         auto iterator = plan.make_iterator(context);
@@ -450,7 +461,7 @@ void test_release_memory_keeps_order() {
         const std::size_t freed = iterator->release_memory(used / 2);
         require(freed > 0 && context.memory().used_bytes() + freed <= used, "release freed nothing");
         // Only held rows can move, so a sort with merge readers frees less than one holding everything in memory.
-        require(count != 300 || freed >= used / 4, "an in-memory sort released too little");
+        require(count > fit || freed >= used / 4, "an in-memory sort released too little");
         (void)iterator->release_memory(std::size_t{1} << 30);
         const auto& metrics = context.stats().sort_metrics.back();
         // Rows already passed to the merge or the consumer stay unwritten.

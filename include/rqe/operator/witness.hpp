@@ -21,14 +21,15 @@ enum class WitnessRole { Input, RightInput, Output };
 // The check an output witness runs at normal exhaustion, where Multiset and Filter require exactly the (qualifying) input rows.
 // Distinct and Grouping require strictly increasing keys and equal bit-vector key filters, so a match is probabilistic evidence and a mismatch proves an error.
 // Grouping also reconciles key-weighted COUNT and Int64 SUM totals and finds every MIN and MAX in its group's input.
-// Join pairs per-key group facts from both sorted inputs to predict every result row, then compares fingerprints.
+// Join pairs per-key group facts from both sorted inputs to predict every result row, and Project requires exactly the input rows' chosen columns.
 struct WitnessCheck {
     enum class Kind {
         Multiset,
         Distinct,
         Grouping,
         Filter,
-        Join
+        Join,
+        Project
     };
 
     Kind kind;
@@ -41,12 +42,15 @@ struct WitnessCheck {
     RowPredicate predicate;
     MergeJoinMode join_mode = MergeJoinMode::Inner;
     SortKey right_key;
+    // For Project, the input columns each output row holds, in order.
+    std::vector<std::size_t> columns;
 
     [[nodiscard]] static WitnessCheck multiset();
     [[nodiscard]] static WitnessCheck distinct(SortKey input_key);
     [[nodiscard]] static WitnessCheck grouping(SortKey input_key, std::vector<Aggregate> aggregates);
     [[nodiscard]] static WitnessCheck filter(RowPredicate predicate);
     [[nodiscard]] static WitnessCheck join(MergeJoinMode mode, SortKey left_key, SortKey right_key);
+    [[nodiscard]] static WitnessCheck projection(std::vector<std::size_t> columns);
 };
 
 // Single-threaded: one input may join an output session during a child pull.

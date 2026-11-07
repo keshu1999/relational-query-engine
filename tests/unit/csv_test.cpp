@@ -1,0 +1,198 @@
+#include "rqe/operator/csv_scan.hpp"
+#include "rqe/execution/execution_context.hpp"
+#include "rqe/operator/scan.hpp"
+#include "rqe/storage/csv.hpp"
+#include "common/file_helpers.hpp"
+#include "common/test_helpers.hpp"
+
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace {
+
+using namespace rqe;
+using rqe::test::require;
+using rqe::test::require_throws;
+
+Schema schema() {
+    return Schema{{{"id", DataType::Int64}, {"name", DataType::String, true}, {"score", DataType::Double, true},
+                   {"active", DataType::Boolean, true}}};
+}
+
+void write_file(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream out{path, std::ios::binary};
+    out << text;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in{path, std::ios::binary};
+    return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+
+std::vector<Row> read_csv(const std::filesystem::path& path, ExecutionContext& context, CsvOptions options = {},
+                          std::size_t buffer_bytes = 65536, const Schema& columns = schema()) {
+    const CsvScanPlan plan{columns, path, options, buffer_bytes};
+    auto iterator = plan.make_iterator(context);
+    std::vector<Row> rows;
+    iterator->open();
+    Row row;
+    while (iterator->next(row)) {
+        rows.push_back(row.clone(*std::make_unique<MemoryBudget>(1 << 20)));
+    }
+    iterator->close();
+    return rows;
+}
+
+// Exact comparison, including NaN payloads and signed zero.
+bool same(const Value& left, const Value& right) {
+    if (left.type() != right.type() || left.is_null() != right.is_null()) {
+        return false;
+    }
+    if (const auto* real = std::get_if<double>(&left.storage())) {
+        return std::bit_cast<std::uint64_t>(*real) == std::bit_cast<std::uint64_t>(std::get<double>(right.storage()));
+    }
+    return left.storage() == right.storage();
+}
+
+std::vector<Row> tricky_rows() {
+    return {
+        Row{{Value{1}, Value{"plain"}, Value{1.5}, Value{true}}},
+        Row{{Value{-2}, Value{""}, Value{-0.0}, Value{false}}},
+        Row{{Value{3}, Value::null(DataType::String), Value::null(DataType::Double), Value::null(DataType::Boolean)}},
+        Row{{Value{4}, Value{"comma, \"quote\" and\nnewline\r\n"}, Value{std::numeric_limits<double>::quiet_NaN()},
+             Value{true}}},
+        Row{{Value{std::numeric_limits<std::int64_t>::min()}, Value{" spaces "},
+             Value{std::numeric_limits<double>::infinity()}, Value{false}}},
+        Row{{Value{std::numeric_limits<std::int64_t>::max()}, Value{"semi;colon"}, Value{1e-300}, Value{true}}},
+    };
+}
+
+void test_round_trip_preserves_every_value() {
+    rqe::test::TemporaryDirectory directory;
+    const auto path = directory.path() / "out.csv";
+    const ScanPlan source{schema(), tricky_rows()};
+    ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+    require(write_csv(source, path, context) == tricky_rows().size(), "write_csv reported the wrong row count");
+    const auto text = read_file(path);
+    require(text.rfind("id,name,score,active\n1,plain,1.5,true\n-2,\"\",-0,false\n3,,,\n", 0) == 0,
+            "the CSV text is not in the expected form");
+    for (const std::size_t buffer : {std::size_t{65536}, std::size_t{1}, std::size_t{7}}) {
+        const auto rows = read_csv(path, context, {}, buffer);
+        const auto expected = tricky_rows();
+        require(rows.size() == expected.size(), "the round trip changed the row count");
+        for (std::size_t i = 0; i < rows.size(); i++) {
+            for (std::size_t j = 0; j < 4; j++) {
+                require(same(rows[i].value(j), expected[i].value(j)), "the round trip changed a value");
+            }
+        }
+    }
+    require(context.memory().used_bytes() == 0, "CSV reading or writing leaked memory");
+    require_throws<std::filesystem::filesystem_error>([&] { (void)write_csv(source, path, context); },
+                                                      "write_csv replaced an existing file");
+}
+
+void test_line_endings_and_options() {
+    rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+    const auto crlf = directory.path() / "crlf.csv";
+    write_file(crlf, "id,name,score,active\r\n1,a,2,TRUE\r\n2,\"b\r\nc\",,0");
+    const auto rows = read_csv(crlf, context);
+    require(rows.size() == 2 && std::get<bool>(rows[0].value(3).storage()) && rows[1].value(2).is_null(),
+            "CRLF records or a missing final line break were misread");
+    const auto& quoted = std::get<ValueString>(rows[1].value(1).storage());
+    require(std::string{quoted.data(), quoted.size()} == "b\r\nc", "a quoted line break was not kept");
+    const auto tabs = directory.path() / "tabs.tsv";
+    write_file(tabs, "7\tx\t0.25\tfalse\n");
+    CsvOptions tsv;
+    tsv.delimiter = '\t';
+    tsv.header = false;
+    const auto tab_rows = read_csv(tabs, context, tsv);
+    require(tab_rows.size() == 1 && std::get<double>(tab_rows[0].value(2).storage()) == 0.25,
+            "a headerless tab-separated file was misread");
+    const ScanPlan source{schema(), tricky_rows()};
+    CsvOptions semicolons;
+    semicolons.delimiter = ';';
+    const auto out = directory.path() / "semicolons.csv";
+    (void)write_csv(source, out, context, semicolons);
+    require(read_file(out).find("\"semi;colon\"") != std::string::npos, "a field holding the delimiter was not quoted");
+    require(read_csv(out, context, semicolons).size() == tricky_rows().size(), "a semicolon file did not read back");
+}
+
+void require_rejected(const std::string& text, const char* reason) {
+    rqe::test::TemporaryDirectory directory;
+    const auto path = directory.path() / "bad.csv";
+    write_file(path, text);
+    ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+    try {
+        (void)read_csv(path, context);
+    } catch (const std::invalid_argument& error) {
+        require(std::string{error.what()}.find(reason) != std::string::npos,
+                (std::string{"malformed CSV was rejected for the wrong reason: "} + error.what()).c_str());
+        return;
+    }
+    throw std::runtime_error(std::string{"malformed CSV was accepted: "} + reason);
+}
+
+void test_malformed_input_is_rejected() {
+    const std::string header = "id,name,score,active\n";
+    require_rejected("", "missing header");
+    require_rejected("id,name,score\n", "header does not match");
+    require_rejected(header + "1,a,2\n", "line 2: expected 4 fields, found 3");
+    require_rejected(header + "1,a,2,true\n2,b,3,true,extra\n", "line 3: expected 4 fields, found 5");
+    require_rejected(header + ",a,2,true\n", "empty value in non-nullable column id");
+    require_rejected(header + "x,a,2,true\n", "invalid value 'x' in column id");
+    require_rejected(header + "1,a,2.5.1,true\n", "invalid value '2.5.1' in column score");
+    require_rejected(header + "1,a,2,yes\n", "invalid BOOLEAN value 'yes' in column active");
+    require_rejected(header + "1,a\"b,2,true\n", "quote inside an unquoted field");
+    require_rejected(header + "1,\"ab\"c,2,true\n", "unexpected character after a closing quote");
+    require_rejected(header + "1,\"open,2,true\n", "unterminated quoted field");
+    require_rejected(header + "\"\",a,2,true\n", "invalid value '' in column id");
+}
+
+void test_lifecycle_and_failed_writes() {
+    rqe::test::TemporaryDirectory directory;
+    const auto path = directory.path() / "data.csv";
+    write_file(path, "id,name,score,active\n1,a,2,true\nbad,b,3,true\n");
+    ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+    const CsvScanPlan plan{schema(), path};
+    auto iterator = plan.make_iterator(context);
+    Row row;
+    require_throws<std::logic_error>([&] { (void)iterator->next(row); }, "next before open succeeded");
+    iterator->open();
+    require(iterator->next(row), "the first record was not read");
+    require_throws<std::invalid_argument>([&] { (void)iterator->next(row); }, "a bad record was accepted");
+    require_throws<std::logic_error>([&] { (void)iterator->next(row); }, "a failed scan kept reading");
+    iterator->close();
+    iterator->open();
+    require(iterator->next(row) && std::get<std::int64_t>(row.value(0).storage()) == 1, "reopening did not restart");
+    iterator->close();
+    row = Row{};
+    // A plan that fails partway must not publish its output.
+    const auto out = directory.path() / "partial.csv";
+    require_throws<std::invalid_argument>([&] { (void)write_csv(plan, out, context); }, "a failing plan was written");
+    require(!std::filesystem::exists(out), "a failed write published its file");
+    require(context.memory().used_bytes() == 0, "a failed scan or write leaked memory");
+    require_throws<std::invalid_argument>([] { CsvScanPlan bad{schema(), "x.csv", CsvOptions{'"', true}}; },
+                                          "a quote delimiter was accepted");
+}
+
+}
+
+int main() {
+    return rqe::test::run_tests({
+        {"round trip preserves every value", test_round_trip_preserves_every_value},
+        {"line endings and options", test_line_endings_and_options},
+        {"malformed input is rejected", test_malformed_input_is_rejected},
+        {"lifecycle and failed writes", test_lifecycle_and_failed_writes},
+    });
+}

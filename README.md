@@ -7,6 +7,7 @@ A C++20 query execution engine for memory-constrained relational processing. Pla
 - **In-sort and in-stream aggregation:** Duplicate removal and `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`, inside the sort or over sorted input.
 - **Merge-join family:** Inner, outer, semi, and anti joins, and intersection, union, and difference, with SQL NULL semantics.
 - **Runtime verification:** Input/output witnesses fail a query whose operator produced a wrong result.
+- **Your own data:** CSV input and output, typed WHERE conditions, projection, and a `run` command that chains them with any operator.
 
 ## Quick Start
 
@@ -17,6 +18,7 @@ make                                      # configure and build (Debug) into bui
 make test                                 # run every test suite
 ./build/Test.exe sort 100000 1048576      # sort 100,000 generated rows in 1 MiB
 ./build/Test.exe query-4                  # a three-way join over sample data
+make demo-run                             # group a CSV file by department
 ```
 
 For an optimized build, use `make BUILD_DIR=out/release BUILD_TYPE=Release`. CMake also works directly:
@@ -37,6 +39,7 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound]` | Sort generated rows under a budget and report the sort's measurements |
 | `Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single\|compound] [MAX_ROWS]` | Find the largest in-memory and single-merge inputs and tabulate sorts around both |
+| `Test.exe run --input FILE --schema SPEC [options]` | Run a filter, sort, distinct, grouping, join, or projection over CSV or run files (see below) |
 | `Test.exe query-1` ... `query-4 [ROWS MEMORY_BYTES]` | Run a join example on sample data, or on generated data under a budget |
 | `Test.exe query-5\|query-6 [in-stream\|in-sort] [ROWS MEMORY_BYTES]` | Run a grouping example with the aggregation in a streaming operator or inside the sort |
 | `Test.exe file-demo OUTPUT` | Write a small run file, sort it through witnesses, and save the result |
@@ -73,6 +76,38 @@ PASS: sort
 - `sort-sweep` prints one table row per input size, with runs, rows written, merges, and comparisons per log2(N!).
 - Commands exit with 0 on success, 1 on a runtime error, and 2 on invalid arguments.
 
+### Running on Your Own Data
+
+`run` reads a CSV file (`.csv`, or tab-separated `.tsv`) or a run file under a declared schema, applies the steps you ask for, and writes CSV to standard output:
+
+```sh
+./build/Test.exe run --input examples/data/employees.csv \
+  --schema "id:int64,name:string,dept:string?,salary:double?" \
+  --where "salary >= 80 and dept <> 'hr'" --sort "salary desc" --select "name, salary"
+
+./build/Test.exe run --input examples/data/employees.csv \
+  --schema "id:int64,name:string,dept:string?,salary:double?" \
+  --join examples/data/departments.csv --join-schema "dept:string,floor:int64" \
+  --on "dept = dept" --mode left --select "name, left.dept, floor"
+```
+
+| Option | Meaning |
+|---|---|
+| `--input FILE`, `--schema SPEC` | The input and its columns as `name:type`, with `int64`, `double`, `boolean`, or `string`, and a trailing `?` for a nullable column |
+| `--where CONDITION` | Keep rows for which the condition is true, using `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`, and parentheses |
+| `--sort KEYS` | Sort on columns, each optionally `asc` or `desc` and `nulls first` or `nulls last` |
+| `--distinct [KEYS]` | Keep the first row of each key, or of each distinct row when no key is given |
+| `--group KEYS --agg AGGREGATES` | Group with `count(*)`, `count`, `sum`, `min`, `max`, and `avg`, each optionally `as name` |
+| `--join FILE --join-schema SPEC --on PAIRS --mode MODE` | Merge join on `left = right` pairs, where `MODE` is `inner` (default), `left`, `right`, `full`, `left-semi`, `right-semi`, `left-anti`, or `right-anti` |
+| `--join FILE --join-schema SPEC --mode intersect\|union\|except` | Set operation over every column of two inputs with the same column types |
+| `--in-stream` | Remove duplicates or group in a streaming operator after a sort, instead of inside the sort |
+| `--select COLUMNS` | Keep and reorder columns. After a join, `left.name` and `right.name` pick a side |
+| `--output FILE` | Write a new `.csv`, `.tsv`, or run file instead of printing |
+| `--memory BYTES`, `--stats` | Set the budget, and print the measurements to standard error |
+| `--no-header`, `--no-witness` | CSV files without a header line, and running without witnesses |
+
+Every step runs between witnesses unless `--no-witness` is given. In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument and condition errors exit with 2 before anything runs, and a failure while running, such as a malformed record, exits with 1 after the rows printed so far.
+
 ### Make Targets
 
 | Target | Purpose |
@@ -88,6 +123,7 @@ PASS: sort
 | `make test-storage`, `make test-driver` | Codec, run files, and result writing. Driver commands and exit codes |
 | `make sort-spill`, `make sort-sweep` | Sort 20,000 rows under 64 KiB. Sweep the sort's boundaries at 1 MiB |
 | `make query-1` ... `make query-6` | Run each example query on its sample data |
+| `make demo-run` | Group the example employees CSV by department |
 | `make demo-scan`, `demo-sort`, `demo-witness`, `demo-file-sort` | The four-row and file demonstrations |
 
 - `make help` lists all targets.
@@ -183,8 +219,9 @@ MergeJoin  e.no = c.no
 
 | Operator | Role |
 |---|---|
-| `Scan` | Rows from memory, a deterministic generator, or a run file |
-| `Filter` | Rows satisfying a typed predicate. A NULL comparison never passes |
+| `Scan` | Rows from memory, a deterministic generator, a run file, or a CSV file |
+| `Filter` | Rows for which a condition is true. A NULL comparison is unknown and never passes |
+| `Project` | Chosen columns of each row in a given order |
 | `Sort` | Stable internal or external merge sort, optionally removing duplicates or grouping |
 | `InStream` | Duplicate removal or grouping over input already sorted on the key |
 | `MergeJoin` | Join and set-operation modes over inputs sorted on paired keys |
@@ -236,9 +273,16 @@ A witness pair shares state between the input and the output of one operator. Th
 | Sort | Key order and preservation of every input row |
 | Distinct, grouping | Strictly increasing keys, equal input and output key sets, per-group `COUNT(*)`, `COUNT`, and integer `SUM`, and `MIN`/`MAX` values that occur in their group |
 | Filter | Output equal to the input rows that satisfy the predicate |
+| Project | Output equal to the input rows' chosen columns |
 | MergeJoin | Joined pairs, including which rows pair with which, unmatched rows, semi and anti rows, and set rows, predicted from both inputs' key groups |
 
 Floating-point `SUM` and `AVG`, and whether `MIN`/`MAX` are the true extremes, are not witnessed. The oracle tests cover them.
+
+### Conditions and CSV
+
+Conditions compare a column with a literal of its type, or two columns of the same type, and combine with `AND`, `OR`, and `NOT` under SQL's three-valued logic: a comparison with NULL is unknown, `NOT` keeps unknown unknown, and a filter passes only rows whose condition is true. `IS [NOT] NULL` is never unknown. The C++ interface is `Condition` in `include/rqe/expression/condition.hpp`, and `include/rqe/expression/parse.hpp` turns the text forms above into conditions, sort keys, column lists, aggregates, and schemas.
+
+CSV follows RFC 4180. Quoted fields may hold the delimiter, line breaks, and quotes written as `""`, and lines may end in LF or CRLF. Every field must parse as its column's type, and the header, when present, must name the schema's columns. The writer quotes a field only when needed and writes doubles in their shortest exact form, so a file it writes reads back to the same rows, and it never replaces an existing file.
 
 ### Run Files
 
@@ -283,6 +327,10 @@ ctest --test-dir build-asan --output-on-failure
 
 **`MergeJoin left input is not sorted on its key` or `InStream input is not sorted on its key`.** A plan assembled in C++ fed unsorted input. Sort each input on the same key, with the same directions and NULL order, first.
 
+**`Invalid run arguments: ...` (exit code 2).** A flag, schema, condition, key, or aggregate did not parse or named an unknown column. The message quotes the text and, for unknown columns, lists the ones available. After a join, a column on both sides must be written `left.name` or `right.name`.
+
+**`CSV FILE line N: ...` errors.** A record has the wrong number of fields, a value that does not parse as its column's type, an empty value in a non-nullable column, or a stray quote. Fix the line, or declare the column nullable with `?` if empty values are expected.
+
 **`Run file: ...` errors.** A run or input file was truncated, modified while in use, or not written by this engine. The message names the check, such as a checksum mismatch, a truncated record, or mismatched footer totals. Do not clean the temporary directory while queries run, and give `file-sort` only files the engine wrote.
 
 **`Aggregate integer overflow`.** An integer `COUNT` or `SUM` left the 64-bit range. The engine reports it rather than wrapping.
@@ -298,13 +346,29 @@ ctest --test-dir build-asan --output-on-failure
 - All eight join modes and the three set operations
 - Witnesses for every operator
 - The six example queries
+- CSV input and output, typed conditions, projection, and the `run` command
+
+**Optimizations** (all implemented):
+
+- Graceful degradation: When input first exceeds memory, Sort spills only part of the batch and merges the rest straight from memory, so data written grows with the excess instead of jumping to the whole input
+- Growing spills: Each spill frees at least twice what merging its run will cost, and later spills grow with the data already written, so runs quickly reach full batch size
+- Loser-tree merging: One comparison per tree level for each output row, with ties resolved by run order so the sort stays stable
+- Fan-in planned from the largest row seen, not the average, so a planned merge never runs out of memory partway through
+- Size-aware intermediate merges: When runs outnumber the final fan-in, the smallest contiguous runs merge first, sized so every later merge uses the full fan-in
+- Adaptive I/O buffers: Buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass
+- Early merging: Once run descriptors would take an eighth of the budget, Sort merges runs during run formation
+- In-sort aggregation: Tied keys collapse in memory before any spill and again in every merge, so a grouping whose result fits in memory never writes a run
+- Cooperative memory: A finished sort moves the rows it holds to temporary storage when a sibling needs the memory, and a merge join keeps half the budget for its right input
+- Spilling join groups: A many-to-many key group that outgrows memory is replayed from a run file instead of failing
+- Filters before sorts: Query 2 filters each input before it is sorted, so the sorts see only qualifying rows
+- Bounded verification: The join witness settles each key group as soon as its outcome is certain, so verification memory stays small even with skewed keys
 
 **Partial**:
 
 - Memory release moves the rows an operator holds, but not a running merge's buffers, so very small budgets can still fail in multi-sort plans.
 - Witnesses are probabilistic, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests.
 - Set operations implement DISTINCT semantics only. The ALL variants are not available.
-- `Filter` predicates are typed C++ functions with column-equals-literal provided. There is no general expression language yet.
+- Conditions compare columns and literals but have no arithmetic or functions, and `run` applies one operation per invocation.
 
 **Planned**:
 
@@ -314,7 +378,7 @@ ctest --test-dir build-asan --output-on-failure
 - adaptive sorting that exploits pre-sorted input
 - hash join as an alternative to merge join
 - merge sorting across memory, SSD, and HDD tiers
-- general predicates and projection, and CSV import and export
+- arithmetic expressions in conditions and projections
 - a catalog with durable tables and `INSERT`, `UPDATE`, and `DELETE`
 - a SQL parser, planner, and optimizer producing these same physical plans
 
@@ -328,7 +392,8 @@ ctest --test-dir build-asan --output-on-failure
 ```text
 include/rqe/            Public interfaces
 src/                    Implementations
-examples/query_plans/   Example plan builders and their relations
+examples/query_plans/   Example plan builders, their relations, and the run pipeline
+examples/data/          Example CSV files
 tests/unit/             Component tests
 tests/plans/            One test file per example query
 tests/integration/      The boundary-input matrix over every operator

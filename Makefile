@@ -6,7 +6,7 @@ BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort sort-spill sort-sweep query-1 query-2 query-3 query-4 query-5 query-6 help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run sort-spill sort-sweep query-1 query-2 query-3 query-4 query-5 query-6 help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -60,6 +60,9 @@ demo-witness: configure
 demo-file-sort: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-file-sort --parallel "$(JOBS)"
 
+demo-run: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-demo-run --parallel "$(JOBS)"
+
 sort-spill: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-spill --parallel "$(JOBS)"
 
@@ -91,6 +94,7 @@ help:
 	  'make demo-sort    Run and verify Scan + standalone stable merge sort' \
 	  'make demo-witness Run Scan + Sort with input/output witnesses' \
 	  'make demo-file-sort Write a witnessed file-sort demo (destination must be new)' \
+	  'make demo-run     Group the example employees CSV by department with the run command' \
 	  'make sort-spill   Sort 20,000 generated rows under 64 KiB, spilling and merging runs' \
 	  'make sort-sweep   Tabulate sorts around the in-memory and single-merge boundaries at 1 MiB' \
 	  'make query-1      Run students joined with enrollment on id' \

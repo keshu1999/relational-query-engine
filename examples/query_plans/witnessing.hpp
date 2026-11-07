@@ -5,11 +5,14 @@
 
 #include "rqe/operator/filter.hpp"
 #include "rqe/operator/merge_join.hpp"
+#include "rqe/operator/project.hpp"
 #include "rqe/operator/sort.hpp"
 #include "rqe/operator/witness.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace rqe::queries {
 
@@ -43,6 +46,15 @@ inline std::unique_ptr<Plan> witnessed_filter(std::unique_ptr<Plan> child, const
     return witness_operator(std::move(child), options, WitnessCheck::filter(predicate),
                             [&](std::unique_ptr<Plan> input) {
         return std::make_unique<FilterPlan>(std::move(input), predicate);
+    });
+}
+
+// A projection is witnessed by requiring its output to be exactly the input rows' chosen columns.
+inline std::unique_ptr<Plan> witnessed_project(std::unique_ptr<Plan> child, const QueryOptions& options,
+                                               const std::vector<std::size_t>& columns) {
+    return witness_operator(std::move(child), options, WitnessCheck::projection(columns),
+                            [&](std::unique_ptr<Plan> input) {
+        return std::make_unique<ProjectPlan>(std::move(input), columns);
     });
 }
 

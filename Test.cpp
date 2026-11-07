@@ -1,4 +1,5 @@
 #include "MemHierarchy.h"
+#include "pipeline.hpp"
 #include "query_plans.hpp"
 #include "rqe/data/column.hpp"
 #include "rqe/data/data_type.hpp"
@@ -7,6 +8,7 @@
 #include "rqe/data/value.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "rqe/execution/plan.hpp"
+#include "rqe/expression/parse.hpp"
 #include "rqe/operator/file_scan.hpp"
 #include "rqe/operator/scan.hpp"
 #include "rqe/operator/sort.hpp"
@@ -16,6 +18,7 @@
 #include "rqe/sort/row_comparator.hpp"
 #include "rqe/sort/sort_key.hpp"
 #include "rqe/sort/sort_metrics.hpp"
+#include "rqe/storage/csv.hpp"
 #include "rqe/storage/result_writer.hpp"
 #include "rqe/storage/run_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
@@ -45,6 +48,12 @@ void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
            << "       Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound]\n"
            << "       Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single|compound] [MAX_ROWS]\n"
+           << "       Test.exe run --input FILE --schema SPEC [--where CONDITION] [OPERATION]\n"
+           << "                    [--select COLUMNS] [--memory BYTES] [--output FILE] [--stats]\n"
+           << "                    [--no-header] [--no-witness]\n"
+           << "           OPERATION is --sort KEYS, --distinct [KEYS], --group KEYS --agg AGGREGATES,\n"
+           << "           or --join FILE --join-schema SPEC [--on PAIRS] [--mode MODE], and --in-stream\n"
+           << "           moves distinct or grouping out of the sort.\n"
            << "       Test.exe file-demo OUTPUT\n"
            << "       Test.exe file-sort INPUT OUTPUT\n"
            << "       Test.exe query-1|query-2|query-3|query-4 [ROWS MEMORY_BYTES]\n"
@@ -62,7 +71,11 @@ void print_usage(std::ostream& output) {
            << "T(A INT64, B STRING). Every operator in a query runs between witnesses.\n"
            << "Without ROWS a query runs its fixture and verifies the printed rows;\n"
            << "with ROWS it generates input under MEMORY_BYTES (at most MEMORY_SIZE),\n"
-           << "so small budgets show spilled runs and merges.\n";
+           << "so small budgets show spilled runs and merges.\n"
+           << "run reads CSV (.csv, .tsv) or run files as SPEC, such as id:int64,name:string?\n"
+           << "where ? marks a nullable column, and writes CSV to standard output unless\n"
+           << "--output names a .csv, .tsv or run file. MODE is inner (default), left, right,\n"
+           << "full, left-semi, right-semi, left-anti, right-anti, intersect, union or except.\n";
 }
 
 std::vector<rqe::Row> demo_rows() {
@@ -522,6 +535,205 @@ void run_sort_sweep(const SortArguments& arguments) {
     std::cout << report.str();
 }
 
+struct RunArguments {
+    rqe::queries::PipelineSpec spec;
+    std::size_t memory_bytes = MEMORY_SIZE;
+    std::optional<std::filesystem::path> output;
+    bool stats = false;
+    bool witnessed = true;
+};
+
+rqe::MergeJoinMode parse_mode(std::string_view text) {
+    static const std::array<std::pair<std::string_view, rqe::MergeJoinMode>, 11> modes{{
+        {"inner", rqe::MergeJoinMode::Inner}, {"left", rqe::MergeJoinMode::LeftOuter},
+        {"right", rqe::MergeJoinMode::RightOuter}, {"full", rqe::MergeJoinMode::FullOuter},
+        {"left-semi", rqe::MergeJoinMode::LeftSemi}, {"right-semi", rqe::MergeJoinMode::RightSemi},
+        {"left-anti", rqe::MergeJoinMode::LeftAnti}, {"right-anti", rqe::MergeJoinMode::RightAnti},
+        {"intersect", rqe::MergeJoinMode::Intersect}, {"union", rqe::MergeJoinMode::Union},
+        {"except", rqe::MergeJoinMode::Except}}};
+    for (const auto& [name, mode] : modes) {
+        if (name == text) {
+            return mode;
+        }
+    }
+    throw std::invalid_argument("unknown join mode '" + std::string{text} + "'");
+}
+
+// Flags may come in any order, and every flag takes one value except the switches and --distinct, whose key is optional.
+RunArguments parse_run_arguments(int argc, char* argv[]) {
+    namespace queries = rqe::queries;
+    RunArguments arguments;
+    auto& spec = arguments.spec;
+    std::optional<std::string> input;
+    std::optional<std::string> schema;
+    std::optional<std::string> join_input;
+    std::optional<std::string> join_schema;
+    std::optional<std::string> mode;
+    bool header = true;
+    bool in_stream = false;
+    int operations = 0;
+    for (int i = 2; i < argc; i++) {
+        const std::string_view flag = argv[i];
+        const auto value = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                throw std::invalid_argument(std::string{flag} + " needs a value");
+            }
+            return argv[++i];
+        };
+        const auto operation = [&](queries::Operation chosen) {
+            spec.operation = chosen;
+            operations++;
+        };
+        if (flag == "--input") {
+            input = value();
+        } else if (flag == "--schema") {
+            schema = value();
+        } else if (flag == "--where") {
+            spec.where = value();
+        } else if (flag == "--sort") {
+            operation(queries::Operation::Sort);
+            spec.keys = value();
+        } else if (flag == "--distinct") {
+            operation(queries::Operation::Distinct);
+            if (i + 1 < argc && !std::string_view{argv[i + 1]}.starts_with("--")) {
+                spec.keys = argv[++i];
+            }
+        } else if (flag == "--group") {
+            operation(queries::Operation::Group);
+            spec.keys = value();
+        } else if (flag == "--agg") {
+            spec.aggregates = value();
+        } else if (flag == "--join") {
+            operation(queries::Operation::Join);
+            join_input = value();
+        } else if (flag == "--join-schema") {
+            join_schema = value();
+        } else if (flag == "--on") {
+            spec.on = value();
+        } else if (flag == "--mode") {
+            mode = value();
+        } else if (flag == "--select") {
+            spec.select = value();
+        } else if (flag == "--memory") {
+            const auto memory = parse_memory(value());
+            if (!memory) {
+                throw std::invalid_argument("--memory must be between 1 and " + std::to_string(MEMORY_SIZE));
+            }
+            arguments.memory_bytes = *memory;
+        } else if (flag == "--output") {
+            arguments.output = value();
+        } else if (flag == "--in-stream") {
+            in_stream = true;
+        } else if (flag == "--no-header") {
+            header = false;
+        } else if (flag == "--stats") {
+            arguments.stats = true;
+        } else if (flag == "--no-witness") {
+            arguments.witnessed = false;
+        } else {
+            throw std::invalid_argument("unknown flag '" + std::string{flag} + "'");
+        }
+    }
+    if (!input || !schema) {
+        throw std::invalid_argument("run needs --input and --schema");
+    }
+    if (operations > 1) {
+        throw std::invalid_argument("choose at most one of --sort, --distinct, --group and --join");
+    }
+    const bool joining = spec.operation == queries::Operation::Join;
+    if (!spec.aggregates.empty() && spec.operation != queries::Operation::Group) {
+        throw std::invalid_argument("--agg needs --group");
+    }
+    if (!joining && (join_schema || !spec.on.empty() || mode)) {
+        throw std::invalid_argument("--join-schema, --on and --mode need --join");
+    }
+    if (in_stream && spec.operation != queries::Operation::Distinct && spec.operation != queries::Operation::Group) {
+        throw std::invalid_argument("--in-stream needs --distinct or --group");
+    }
+    if (joining && !join_schema) {
+        throw std::invalid_argument("--join needs --join-schema");
+    }
+    spec.input = queries::Source{*input, rqe::parse_schema(*schema), header};
+    if (joining) {
+        spec.right = queries::Source{*join_input, rqe::parse_schema(*join_schema), header};
+        spec.mode = mode ? parse_mode(*mode) : rqe::MergeJoinMode::Inner;
+    }
+    spec.placement = in_stream ? rqe::queries::Placement::InStream : rqe::queries::Placement::InSort;
+    return arguments;
+}
+
+// Streams the result as CSV to standard output, or to the --output file, and reports measurements on standard error.
+void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::ExecutionContext& context,
+                  std::size_t buffer_bytes) {
+    rqe::CsvOptions csv;
+    csv.header = arguments.spec.input.header;
+    std::uint64_t rows = 0;
+    if (arguments.output && rqe::queries::is_csv(*arguments.output)) {
+        csv.delimiter = arguments.output->extension() == ".tsv" ? '\t' : ',';
+        rows = rqe::write_csv(plan, *arguments.output, context, csv, buffer_bytes);
+    } else if (arguments.output) {
+        rows = rqe::write_result(plan, *arguments.output, context, buffer_bytes).row_count;
+    } else {
+        if (csv.header) {
+            std::cout << rqe::csv_header(plan.schema(), csv) << '\n';
+        }
+        auto iterator = plan.make_iterator(context);
+        try {
+            iterator->open();
+            rqe::Row row;
+            while (iterator->next(row)) {
+                std::cout << rqe::csv_record(row, csv) << '\n';
+                rows++;
+            }
+        } catch (...) {
+            try {
+                iterator->close();
+            } catch (...) {}
+            throw;
+        }
+        iterator->close();
+        std::cout.flush();
+    }
+    if (arguments.stats) {
+        const auto& stats = context.stats();
+        std::cerr << "rows_scanned=" << stats.rows_scanned << '\n'
+                  << "rows_output=" << rows << '\n'
+                  << "row_comparisons=" << stats.row_comparisons << '\n'
+                  << "sort_passes=" << stats.sort_metrics.size() << '\n';
+        print_sort_metrics(std::cerr, stats);
+        std::cerr << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
+                  << "bytes_read=" << stats.bytes_read << '\n'
+                  << "bytes_written=" << stats.bytes_written << '\n';
+    }
+}
+
+// Argument and plan errors exit with 2 before anything runs, and failures while running exit with 1.
+int run_command(int argc, char* argv[]) {
+    RunArguments arguments;
+    std::unique_ptr<rqe::Plan> plan;
+    rqe::queries::QueryOptions options;
+    std::size_t buffer_bytes = 0;
+    try {
+        arguments = parse_run_arguments(argc, argv);
+        options.witnessed = arguments.witnessed;
+        options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
+                                                              std::size_t{1} << 15);
+        buffer_bytes = std::clamp<std::size_t>(arguments.memory_bytes / 16, 64, SSD_PAGE_SIZE);
+        plan = rqe::queries::make_pipeline(arguments.spec, options, buffer_bytes);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "Invalid run arguments: " << error.what() << "\nRun Test.exe --help for usage.\n";
+        return 2;
+    }
+    try {
+        rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
+        run_pipeline(arguments, *plan, context, buffer_bytes);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "ERROR: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 // Each fixture query's exact output in order, one tab-separated line per row.
 std::vector<std::string_view> expected_fixture_lines(int query) {
     static const std::vector<std::string_view> query_1{
@@ -677,6 +889,9 @@ void run_query(const QueryArguments& arguments) {
 
 int main(int argc, char* argv[]) {
     const std::string_view mode = argc >= 2 ? argv[1] : "sort";
+    if (mode == "run") {
+        return run_command(argc, argv);
+    }
     const bool query = is_query_mode(mode);
     const auto query_arguments = query ? parse_query_arguments(mode, argc, argv) : std::nullopt;
     // sort without arguments stays the fixed four-row demo.

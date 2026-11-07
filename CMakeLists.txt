@@ -37,6 +37,9 @@ add_library(rqe
     src/operator/in_stream.cpp
     src/operator/merge_join.cpp
     src/operator/witness.cpp
+    src/operator/project.cpp
+    src/expression/condition.cpp
+    src/expression/parse.cpp
     src/grouping/grouping.cpp
     src/grouping/group_reducer.cpp
     src/sort/row_comparator.cpp
@@ -48,6 +51,8 @@ add_library(rqe
     src/storage/temp_run_file.cpp
     src/storage/run_file.cpp
     src/storage/result_writer.cpp
+    src/storage/csv.cpp
+    src/operator/csv_scan.cpp
 )
 
 target_compile_features(rqe PUBLIC cxx_std_20)
@@ -75,6 +80,7 @@ add_library(rqe_query_plans
     examples/query_plans/query_5.cpp
     examples/query_plans/query_6.cpp
     examples/query_plans/sort_relation.cpp
+    examples/query_plans/pipeline.cpp
 )
 target_include_directories(rqe_query_plans PUBLIC ${PROJECT_SOURCE_DIR}/examples/query_plans)
 target_link_libraries(rqe_query_plans
@@ -126,6 +132,16 @@ add_custom_target(run-sort-spill
 )
 add_custom_target(run-sort-sweep
     COMMAND $<TARGET_FILE:rqe_driver> sort-sweep 1048576
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+
+# Average salary per department over the bundled example data.
+add_custom_target(run-demo-run
+    COMMAND $<TARGET_FILE:rqe_driver> run --input "${PROJECT_SOURCE_DIR}/examples/data/employees.csv"
+            --schema "id:int64,name:string,dept:string?,salary:double?" --where "salary is not null"
+            --group dept --agg "count(*), avg(salary) as mean_salary"
     DEPENDS rqe_driver
     USES_TERMINAL
     VERBATIM

@@ -1,0 +1,166 @@
+#include "rqe/storage/csv.hpp"
+#include "rqe/execution/budget_allocator.hpp"
+#include "rqe/storage/result_writer.hpp"
+#include "rqe/storage/temp_run_file.hpp"
+
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+#include <string_view>
+#include <system_error>
+#include <variant>
+
+namespace rqe {
+
+namespace {
+
+template <typename Text>
+void append_text(Text& out, std::string_view text, char delimiter) {
+    bool quote = text.empty();
+    for (const char c : text) {
+        quote = quote || c == delimiter || c == '"' || c == '\n' || c == '\r';
+    }
+    if (!quote) {
+        out.append(text.data(), text.size());
+        return;
+    }
+    out.push_back('"');
+    for (const char c : text) {
+        if (c == '"') {
+            out.push_back('"');
+        }
+        out.push_back(c);
+    }
+    out.push_back('"');
+}
+
+template <typename Text>
+void append_value(Text& out, const Value& value, char delimiter) {
+    if (value.is_null()) {
+        return;
+    }
+    std::array<char, 32> digits{};
+    std::string_view text;
+    if (const auto* integer = std::get_if<std::int64_t>(&value.storage())) {
+        const auto result = std::to_chars(digits.data(), digits.data() + digits.size(), *integer);
+        text = {digits.data(), static_cast<std::size_t>(result.ptr - digits.data())};
+    } else if (const auto* real = std::get_if<double>(&value.storage())) {
+        const auto result = std::to_chars(digits.data(), digits.data() + digits.size(), *real);
+        text = {digits.data(), static_cast<std::size_t>(result.ptr - digits.data())};
+    } else if (const auto* flag = std::get_if<bool>(&value.storage())) {
+        text = *flag ? "true" : "false";
+    } else {
+        const auto& string = std::get<ValueString>(value.storage());
+        text = {string.data(), string.size()};
+    }
+    append_text(out, text, delimiter);
+}
+
+template <typename Text>
+void append_record(Text& out, const Row& row, const CsvOptions& options) {
+    for (std::size_t i = 0; i < row.column_count(); i++) {
+        if (i > 0) {
+            out.push_back(options.delimiter);
+        }
+        append_value(out, row.value(i), options.delimiter);
+    }
+}
+
+template <typename Text>
+void append_header(Text& out, const Schema& schema, const CsvOptions& options) {
+    for (std::size_t i = 0; i < schema.column_count(); i++) {
+        if (i > 0) {
+            out.push_back(options.delimiter);
+        }
+        append_text(out, schema.column(i).name, options.delimiter);
+    }
+}
+
+[[noreturn]] void io_error(const char* message, const std::filesystem::path& path, int error) {
+    throw std::filesystem::filesystem_error(message, path,
+        error ? std::error_code{error, std::generic_category()} : std::make_error_code(std::errc::io_error));
+}
+
+}
+
+std::string csv_record(const Row& row, const CsvOptions& options) {
+    std::string out;
+    append_record(out, row, options);
+    return out;
+}
+
+std::string csv_header(const Schema& schema, const CsvOptions& options) {
+    std::string out;
+    append_header(out, schema, options);
+    return out;
+}
+
+std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destination, ExecutionContext& context,
+                        const CsvOptions& options, std::size_t buffer_bytes) {
+    if (buffer_bytes == 0) {
+        throw std::invalid_argument("CSV writer requires a positive buffer size");
+    }
+    const auto resolved = checked_destination(destination);
+    auto staging = TempRunFile::create(resolved.parent_path());
+    errno = 0;
+#ifdef _WIN32
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{::_wfopen(staging.path().c_str(), L"wb"), &std::fclose};
+#else
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{std::fopen(staging.path().c_str(), "wb"), &std::fclose};
+#endif
+    if (!file) {
+        io_error("Cannot open CSV output", staging.path(), errno);
+    }
+    ValueString buffer{BudgetAllocator<char>{context.memory()}};
+    buffer.reserve(buffer_bytes);
+    const auto flush = [&] {
+        errno = 0;
+        if (std::fwrite(buffer.data(), 1, buffer.size(), file.get()) != buffer.size()) {
+            io_error("Cannot write CSV output", staging.path(), errno);
+        }
+        context.stats().bytes_written += buffer.size();
+        buffer.clear();
+    };
+    if (options.header) {
+        append_header(buffer, plan.schema(), options);
+        buffer.push_back('\n');
+    }
+    auto iterator = plan.make_iterator(context);
+    if (!iterator) {
+        throw std::logic_error("CSV writer child returned a null iterator");
+    }
+    std::uint64_t rows = 0;
+    try {
+        iterator->open();
+        Row row;
+        while (iterator->next(row)) {
+            append_record(buffer, row, options);
+            buffer.push_back('\n');
+            rows++;
+            if (buffer.size() >= buffer_bytes) {
+                flush();
+            }
+        }
+        iterator->close();
+    } catch (...) {
+        try {
+            iterator->close();
+        } catch (...) {
+            // Preserve the original execution failure.
+        }
+        throw;
+    }
+    flush();
+    errno = 0;
+    if (std::fclose(file.release()) != 0) {
+        io_error("Cannot close CSV output", staging.path(), errno);
+    }
+    // Atomically publish without replacing an existing destination.
+    std::filesystem::create_hard_link(staging.path(), resolved);
+    return rows;
+}
+
+}

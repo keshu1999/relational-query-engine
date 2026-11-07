@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -55,14 +56,15 @@ const ValueStorage& Value::storage() const noexcept {
 }
 
 Value Value::clone(MemoryBudget& budget) const {
-    if (const auto* text = std::get_if<ValueString>(&storage_)) {
-        return Value{
-            std::string_view{text->data(), text->size()},
-            budget
-        };
-    }
-
-    return *this;
+    // Copying only the active scalar, not the whole variant, keeps GCC's optimizer from warning about the string member.
+    return std::visit([&](const auto& value) -> Value {
+        using Stored = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<Stored, ValueString>) {
+            return Value{std::string_view{value.data(), value.size()}, budget};
+        } else {
+            return Value{type_, ValueStorage{value}};
+        }
+    }, storage_);
 }
 
 }

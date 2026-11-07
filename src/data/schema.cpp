@@ -2,6 +2,8 @@
 #include "rqe/data/row.hpp"
 
 #include <cstddef>
+#include <optional>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -18,6 +20,15 @@ std::size_t Schema::column_count() const noexcept {
 
 const Column& Schema::column(std::size_t index) const {
     return columns_.at(index);
+}
+
+std::optional<std::size_t> Schema::find(std::string_view name) const {
+    for (std::size_t i = 0; i < columns_.size(); i++) {
+        if (columns_[i].name == name) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 // Checks the value count, each value's declared type, and that NULL appears only in nullable columns.

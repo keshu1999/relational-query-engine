@@ -543,7 +543,7 @@ void test_merge_join_modes() {
                            MergeJoinMode::LeftAnti, MergeJoinMode::RightAnti};
     for (const auto shape : shapes) {
         const auto boundaries = find_boundaries(shape, directory.path());
-        for (const auto [left_rows, right_rows] : join_sizes(boundaries)) {
+        for (const auto& [left_rows, right_rows] : join_sizes(boundaries)) {
             for (const bool compound : {false, true}) {
                 const SortKey key = make_key(compound);
                 const auto left = make_tuples(shape, left_rows, 0);
@@ -570,7 +570,7 @@ void test_set_operations() {
     const auto options = witnessed();
     for (const auto shape : shapes) {
         const auto boundaries = find_boundaries(shape, directory.path());
-        for (const auto [left_rows, right_rows] : join_sizes(boundaries)) {
+        for (const auto& [left_rows, right_rows] : join_sizes(boundaries)) {
             for (const bool compound : {false, true}) {
                 const SortKey key = make_key(compound);
                 std::set<std::string> left;

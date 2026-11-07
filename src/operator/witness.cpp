@@ -94,6 +94,16 @@ std::uint64_t fingerprint(const Row& row) {
     return fingerprint_columns(row, 0, row.column_count());
 }
 
+// Hashes the chosen columns exactly as a row holding only those columns, in that order.
+std::uint64_t fingerprint_selected(const Row& row, const std::vector<std::size_t>& columns) {
+    Fnv fnv;
+    fnv.integer(columns.size());
+    for (const auto column : columns) {
+        fnv.value(row.value(column), false);
+    }
+    return fnv.hash();
+}
+
 bool columns_all_null(const Row& row, std::size_t begin, std::size_t count) {
     for (std::size_t i = begin; i < begin + count; i++) {
         if (!row.value(i).is_null()) {
@@ -485,6 +495,13 @@ WitnessCheck WitnessCheck::filter(RowPredicate predicate) {
     return check;
 }
 
+WitnessCheck WitnessCheck::projection(std::vector<std::size_t> columns) {
+    WitnessCheck check{};
+    check.kind = Kind::Project;
+    check.columns = std::move(columns);
+    return check;
+}
+
 WitnessCheck WitnessCheck::join(MergeJoinMode mode, SortKey left_key, SortKey right_key) {
     WitnessCheck check{};
     check.kind = Kind::Join;
@@ -663,10 +680,13 @@ public:
 
 private:
     static void add_row(WitnessState::Summary& summary, const Row& row) {
+        add_hash(summary, fingerprint(row));
+    }
+
+    static void add_hash(WitnessState::Summary& summary, std::uint64_t hash) {
         if (summary.count == std::numeric_limits<std::uint64_t>::max()) {
             throw std::overflow_error("Witness row count overflow");
         }
-        const auto hash = fingerprint(row);
         summary.count++;
         summary.sum += hash;
         summary.sum_of_squares += hash * hash;
@@ -776,6 +796,10 @@ private:
             }
             return;
         }
+        if (check.kind == WitnessCheck::Kind::Project) {
+            add_hash(state_->input_summary_, fingerprint_selected(row, check.columns));
+            return;
+        }
         record(check, state_->input_summary_, state_->input_facts_.get(), row, false);
     }
 
@@ -791,6 +815,10 @@ private:
             add_row(output_summary_, row);
             return;
         }
+        if (check_->kind == WitnessCheck::Kind::Project) {
+            add_row(output_summary_, row);
+            return;
+        }
         record(*check_, output_summary_, output_facts_.get(), row, true);
     }
 
@@ -800,10 +828,13 @@ private:
              (!state_->right_input_claimed_ || !state_->right_input_complete_))) {
             throw std::runtime_error("Witness input did not reach normal EOF, so the result cannot be verified");
         }
-        if (check_->kind == WitnessCheck::Kind::Multiset || check_->kind == WitnessCheck::Kind::Filter) {
+        if (check_->kind == WitnessCheck::Kind::Multiset || check_->kind == WitnessCheck::Kind::Filter ||
+            check_->kind == WitnessCheck::Kind::Project) {
             if (!(state_->input_summary_ == output_summary_)) {
                 throw std::runtime_error(check_->kind == WitnessCheck::Kind::Filter ?
                                              "Witness filter output differs from the qualifying input rows" :
+                                         check_->kind == WitnessCheck::Kind::Project ?
+                                             "Witness projection output differs from the input rows' chosen columns" :
                                              "Witness input/output multiset verification failed");
             }
             return;
@@ -906,6 +937,7 @@ std::optional<SortKey> result_order(const WitnessCheck& check) {
     switch (check.kind) {
         case WitnessCheck::Kind::Multiset:
         case WitnessCheck::Kind::Filter:
+        case WitnessCheck::Kind::Project:
             return std::nullopt;
         case WitnessCheck::Kind::Distinct:
             return check.input_key;
@@ -951,6 +983,10 @@ WitnessPlan::WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessSta
     }
     if (check.kind == WitnessCheck::Kind::Filter && !check.predicate) {
         throw std::invalid_argument("Filter witness requires a predicate");
+    }
+    if (check.kind == WitnessCheck::Kind::Project &&
+        (check.columns.empty() || output.column_count() != check.columns.size())) {
+        throw std::invalid_argument("Projection witness output must hold one column per chosen input column");
     }
     if (check.kind == WitnessCheck::Kind::Join && check.input_key.size() != check.right_key.size()) {
         throw std::invalid_argument("Join witness keys must have the same number of columns");

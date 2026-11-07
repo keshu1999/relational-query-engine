@@ -6,9 +6,7 @@
 
 namespace rqe {
 
-namespace {
-
-std::filesystem::path result_path(const std::filesystem::path& destination) {
+std::filesystem::path checked_destination(const std::filesystem::path& destination) {
     namespace fs = std::filesystem;
     if (
         destination.empty() ||
@@ -32,14 +30,12 @@ std::filesystem::path result_path(const std::filesystem::path& destination) {
     return resolved;
 }
 
-}
-
 RunFileInfo write_result(const Plan& plan, const std::filesystem::path& destination,
                           ExecutionContext& context, std::size_t buffer_bytes) {
     if (buffer_bytes == 0) {
         throw std::invalid_argument("Result writer requires a positive buffer size");
     }
-    const auto resolved = result_path(destination);
+    const auto resolved = checked_destination(destination);
     auto staging = TempRunFile::create(resolved.parent_path());
     RunWriter writer{staging, plan.schema(), context, buffer_bytes};
     auto iterator = plan.make_iterator(context);
