@@ -344,3 +344,19 @@ add_test(NAME driver_queries
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_query_test.cmake"
 )
 set_tests_properties(driver_queries PROPERTIES LABELS "driver;queries")
+
+# The make targets the README lists for each feature, run through the top-level Makefile against this build.
+# They share this build directory, so the test runs alone, and the slow full-budget sweep is left to run by hand.
+find_program(RQE_MAKE_PROGRAM NAMES gmake make)
+if(RQE_MAKE_PROGRAM AND NOT WIN32)
+    add_test(NAME make_targets
+        COMMAND ${CMAKE_COMMAND}
+            "-DMAKE_PROGRAM=${RQE_MAKE_PROGRAM}"
+            "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+            "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
+            "-DBUILD_TYPE=$<CONFIG>"
+            "-DFIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/make_targets"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/make_targets_test.cmake"
+    )
+    set_tests_properties(make_targets PROPERTIES LABELS "driver;make" RUN_SERIAL TRUE TIMEOUT 3600)
+endif()

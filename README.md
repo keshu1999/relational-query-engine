@@ -124,7 +124,7 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | `make test-witness` | Witnesses, including rejection of tampered results |
 | `make test-boundaries` | Every operator over the boundary-input matrix |
 | `make test-queries`, `make test-query-1` ... `test-query-6` | The example queries' tests, together or one at a time |
-| `make test-storage`, `make test-driver` | Codec, run files, and result writing. Driver commands and exit codes |
+| `make test-storage`, `make test-driver` | Codec, run files, and result writing. Driver commands, exit codes, and the feature targets below |
 | `make sort-in-memory` | Sort 1,000 rows at the full budget, entirely in memory |
 | `make sort-spill`, `make sort-sweep` | Sort 20,000 rows under 64 KiB. Sweep the sort's boundaries at 1 MiB |
 | `make sort-sweep-full` | Sweep at the full 100 MB budget up to 700,000 rows. Run it with `BUILD_DIR=out/release BUILD_TYPE=Release`, about 15 seconds |
@@ -324,6 +324,10 @@ The boundary-input matrix (`make test-boundaries`) runs Sort, duplicate removal 
 - the largest right key group a join holds in memory and one row more, for every mode that pairs rows
 - join and set results in the key order each mode promises, with right and full outer rows ordered by whichever side is present, before the rows are compared with the oracle
 
+The driver tests also hold the sort to its reported measurements. For every distribution and both key forms, in memory at the full budget, spilling under 64 KiB, and across many runs under 1 MiB, the listed run sizes must add up to the reported sums, written and resident rows must add up to the input, and comparisons must stay within 1.15 times log2(N!), or within 0.15 times for keys already in order.
+
+The `make_targets` test runs every feature, query, and demo target in Make Targets, except `sort-sweep-full`, through the Makefile against the current build. Each self-checking command must print exactly its expected PASS lines, and the example-data demos must print their expected rows. It shares the build directory, so it runs alone.
+
 For a sanitizer build:
 
 ```sh
@@ -399,6 +403,7 @@ ctest --test-dir build-asan --output-on-failure
 **Partial**:
 
 - Memory release moves the rows an operator holds, but not a running merge's buffers, so very small budgets can still fail in multi-sort plans.
+- Once run descriptors fill their eighth of the budget, early merges during run formation keep re-merging one growing run, so input far beyond the budget pays extra comparisons and writes. 100,000 rows under 64 KiB take 2.0 times log2(N!) comparisons, against 1.1 times under 256 KiB.
 - For distinct and grouping inside Sort, the witness filters that check kept rows and `MIN`/`MAX` values are probabilistic and weaken as they fill, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests. InStream checks all of them exactly.
 - Set operations implement DISTINCT semantics only. The ALL variants are not available.
 - Conditions compare columns and literals but have no arithmetic or functions, and `run` applies one operation per invocation.

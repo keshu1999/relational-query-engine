@@ -1,0 +1,50 @@
+== inner join
+id,name,dept,salary,dept,floor
+3,Cy,eng,120.5,eng,3
+2,Bo,eng,110,eng,3
+6,Flo,hr,82,hr,2
+1,Ann,ops,90,ops,1
+5,"Ed, Jr.",ops,,ops,1
+== left join
+id,name,dept,salary,dept,floor
+3,Cy,eng,120.5,eng,3
+2,Bo,eng,110,eng,3
+6,Flo,hr,82,hr,2
+1,Ann,ops,90,ops,1
+5,"Ed, Jr.",ops,,ops,1
+4,Di,,75,,
+== right join
+id,name,dept,salary,dept,floor
+3,Cy,eng,120.5,eng,3
+2,Bo,eng,110,eng,3
+6,Flo,hr,82,hr,2
+,,,,legal,4
+1,Ann,ops,90,ops,1
+5,"Ed, Jr.",ops,,ops,1
+== full join
+id,name,dept,salary,dept,floor
+3,Cy,eng,120.5,eng,3
+2,Bo,eng,110,eng,3
+6,Flo,hr,82,hr,2
+,,,,legal,4
+1,Ann,ops,90,ops,1
+5,"Ed, Jr.",ops,,ops,1
+4,Di,,75,,
+== left-semi join
+id,name,dept,salary
+3,Cy,eng,120.5
+2,Bo,eng,110
+6,Flo,hr,82
+1,Ann,ops,90
+5,"Ed, Jr.",ops,
+== right-semi join
+dept,floor
+eng,3
+hr,2
+ops,1
+== left-anti join
+id,name,dept,salary
+4,Di,,75
+== right-anti join
+dept,floor
+legal,4

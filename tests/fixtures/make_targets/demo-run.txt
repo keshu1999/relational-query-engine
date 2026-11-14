@@ -1,0 +1,5 @@
+dept,count,mean_salary
+eng,2,115.25
+hr,1,82
+ops,1,90
+,1,75

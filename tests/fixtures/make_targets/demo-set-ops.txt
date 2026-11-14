@@ -1,0 +1,13 @@
+== intersect
+city
+Boston
+Chicago
+== union
+city
+Austin
+Boston
+Chicago
+Denver
+== except
+city
+Austin
