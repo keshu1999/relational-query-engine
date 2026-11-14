@@ -330,12 +330,11 @@ private:
 
 CsvScanPlan::CsvScanPlan(Schema schema, std::filesystem::path input, CsvOptions options, std::size_t buffer_bytes)
     : schema_(std::move(schema)), options_(options), buffer_bytes_(buffer_bytes) {
-    if (input.empty() || buffer_bytes == 0) {
-        throw std::invalid_argument("CsvScan requires a nonempty path and a positive buffer size");
+    if (input.empty() || buffer_bytes == 0 ||
+        input.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos) {
+        throw std::invalid_argument("CsvScan requires a nonempty path without NUL and a positive buffer size");
     }
-    if (options.delimiter == '"' || options.delimiter == '\n' || options.delimiter == '\r') {
-        throw std::invalid_argument("CSV delimiter cannot be a quote or a line break");
-    }
+    check_csv_options(options);
     input_ = std::filesystem::absolute(input);
 }
 

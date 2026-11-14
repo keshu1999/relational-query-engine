@@ -132,8 +132,15 @@ std::uint64_t stream_csv(const Plan& plan, ExecutionContext& context, const CsvO
 
 }
 
+void check_csv_options(const CsvOptions& options) {
+    if (options.delimiter == '"' || options.delimiter == '\n' || options.delimiter == '\r') {
+        throw std::invalid_argument("CSV delimiter cannot be a quote or a line break");
+    }
+}
+
 std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destination, ExecutionContext& context,
                         const CsvOptions& options, std::size_t buffer_bytes) {
+    check_csv_options(options);
     if (buffer_bytes == 0) {
         throw std::invalid_argument("CSV writer requires a positive buffer size");
     }
@@ -170,6 +177,7 @@ std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destinati
 
 std::uint64_t write_csv(const Plan& plan, std::ostream& out, ExecutionContext& context, const CsvOptions& options,
                         std::size_t buffer_bytes) {
+    check_csv_options(options);
     const std::uint64_t rows = stream_csv(plan, context, options, buffer_bytes, [&](std::string_view bytes) {
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         if (!out) {

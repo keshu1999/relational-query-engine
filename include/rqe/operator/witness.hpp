@@ -19,8 +19,8 @@ namespace rqe {
 enum class WitnessRole { Input, RightInput, Output };
 
 // The check an output witness runs at normal exhaustion, where Multiset and Filter require exactly the (qualifying) input rows.
-// Distinct and Grouping require strictly increasing keys and reconcile key-weighted row counts, read from Distinct's trailing row count column or Grouping's COUNT(*), so a lost, added or miscounted key fails at any number of keys.
-// Grouping also reconciles COUNT and Int64 SUM and requires NULL results exactly where the paired COUNT(column) is zero, and bit-vector filters, which weaken as they fill, check that kept rows and MIN and MAX values occur in the input.
+// Distinct and Grouping require strictly increasing keys and reconcile row counts, read from Distinct's trailing row count column or Grouping's COUNT(*), exactly and as sums weighted by the key hash and its square, which catch any error confined to one group and independent errors with high probability, while errors correlated across several groups can still cancel, so a match is evidence rather than proof.
+// Grouping also reconciles COUNT and Int64 SUM, rejects counts outside their group's range, and requires NULL results exactly where the paired COUNT(column) is zero, and bit-vector filters, which weaken as they fill, check that kept rows and MIN and MAX values occur in the input.
 // Join pairs per-key group facts from both sorted inputs to predict every result row, and Project requires exactly the input rows' chosen columns.
 struct WitnessCheck {
     enum class Kind {
@@ -39,6 +39,10 @@ struct WitnessCheck {
     // Size of each bit-vector filter, a power of two of at least 64.
     // Larger filters detect errors on more keys.
     std::size_t filter_bits = std::size_t{1} << 15;
+    // For Distinct and Grouping over input sorted on the key, where the operator emits each group right after its input rows, as InStream does.
+    // The witness then also checks every group exactly: the kept row is the first, counts and integer sums are exact, double sums and averages match bit for bit except that any NaN matches any NaN, and MIN and MAX are the true extremes.
+    // An operator that reads past a group before emitting it, as Sort does with more than one group, fails this check.
+    bool streamed = false;
     RowPredicate predicate;
     MergeJoinMode join_mode = MergeJoinMode::Inner;
     SortKey right_key;
@@ -76,6 +80,7 @@ private:
     };
     struct Facts;
     struct JoinFacts;
+    struct StreamedGroups;
     bool input_open_ = false;
     bool right_input_open_ = false;
     bool output_open_ = false;
@@ -89,6 +94,7 @@ private:
     std::shared_ptr<const WitnessCheck> check_;
     std::unique_ptr<Facts> input_facts_;
     std::unique_ptr<JoinFacts> join_facts_;
+    std::unique_ptr<StreamedGroups> streamed_groups_;
 };
 
 // Result checks run only at normal exhaustion.

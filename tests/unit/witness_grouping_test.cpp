@@ -6,8 +6,11 @@
 #include "common/tamper_plan.hpp"
 #include "common/test_helpers.hpp"
 
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -18,6 +21,7 @@
 namespace {
 using namespace rqe;
 using rqe::test::Corruption;
+using rqe::test::RewritePlan;
 using rqe::test::TamperPlan;
 using rqe::test::drain;
 using rqe::test::require;
@@ -138,8 +142,9 @@ void test_grouping_corruptions_are_detected() {
         {Action::Drop, 5, 0, std::nullopt, "key sets differ"},
         {Action::Duplicate, 5, 0, std::nullopt, "repeated key"},
         {Action::Swap, 5, 0, std::nullopt, "out-of-order"},
-        {Action::Replace, 5, 1, Value{std::int64_t{999}}, "aggregate values"},
-        {Action::Replace, 5, 2, Value{std::int64_t{1}}, "aggregate values"},
+        {Action::Replace, 5, 1, Value{std::int64_t{999}}, "outside the range"},
+        {Action::Replace, 5, 2, Value{std::int64_t{999}}, "aggregate values"},
+        {Action::Replace, 5, 2, Value{std::int64_t{0}}, "outside the range"},
         {Action::Replace, 5, 3, Value{std::int64_t{-1}}, "aggregate values"},
         {Action::Replace, 5, 4, Value{"tag-0-forged"}, "MIN or MAX"},
         {Action::Replace, 5, 5, Value{"tag-9"}, "MIN or MAX"},
@@ -209,6 +214,197 @@ void test_null_aggregates_are_verified() {
     require(context.memory().used_bytes() == 0, "NULL checks leaked witness memory");
 }
 
+// Twenty groups of three rows with positive and negative values, grouped in a sort with the witness counts, rewriting chosen output rows.
+std::unique_ptr<Plan> rewritten_grouping(const std::vector<Aggregate>& requested, RewritePlan::Rewrite rewrite) {
+    const Schema schema{{{"k", DataType::Int64}, {"v", DataType::Int64}}};
+    std::vector<Row> rows;
+    for (int group = 0; group < 20; group++) {
+        for (int i = 0; i < 3; i++) {
+            rows.push_back(Row{{Value{group * 7919 % 1000003}, Value{(group % 2 == 0 ? 1 : -1) * (group * 31 + i)}}});
+        }
+    }
+    auto state = std::make_shared<WitnessState>();
+    const SortKey key{KeyColumn{0}};
+    const Grouping grouping = with_witness_counts(schema, Grouping::aggregate(requested));
+    auto input = std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, std::move(rows)), state, WitnessRole::Input);
+    auto plan = std::make_unique<RewritePlan>(std::make_unique<SortPlan>(std::move(input), key, grouping), std::move(rewrite));
+    return std::make_unique<WitnessPlan>(std::move(plan), state, WitnessCheck::grouping(key, grouping.aggregates));
+}
+
+void test_high_bit_errors_are_detected() {
+    // Modulo 2^64 an error of 2^63 in two groups cancels for about half of all key pairs, so these all passed before sums were also kept exactly and modulo a prime.
+    ExecutionContext context{ExecutionOptions{1 << 20, ".", 42, false}};
+    const std::int64_t sign = std::numeric_limits<std::int64_t>::min();
+    for (const auto& aggregate : {Aggregate::sum(1, "s"), Aggregate::count_rows("n"), Aggregate::count(1, "c")}) {
+        require(drain(*rewritten_grouping({aggregate}, [](std::size_t, Row&) {}), context) == 20,
+                "a correct grouping was rejected");
+        for (std::size_t a = 0; a < 20; a++) {
+            for (std::size_t b = a + 1; b < 20; b++) {
+                const auto flip = [=](std::size_t index, Row& row) {
+                    if (index == a || index == b) {
+                        row.set_value(1, Value{std::get<std::int64_t>(row.value(1).storage()) ^ sign});
+                    }
+                };
+                require_throws<std::runtime_error>([&] { (void)drain(*rewritten_grouping({aggregate}, flip), context); },
+                                                   "sign bits flipped in two groups were accepted");
+            }
+        }
+    }
+    // Both counts of one replaced by INT64_MIN + 1, and both zero sums by INT64_MIN.
+    const auto replace_all = [](std::int64_t value) {
+        return [=](std::size_t, Row& row) { row.set_value(1, Value{value}); };
+    };
+    for (int second = 1; second < 12; second++) {
+        const Schema schema{{{"k", DataType::Int64}, {"v", DataType::Int64}}};
+        for (const bool sum : {false, true}) {
+            auto state = std::make_shared<WitnessState>();
+            const SortKey key{KeyColumn{0}};
+            const auto aggregate = sum ? Aggregate::sum(1, "s") : Aggregate::count_rows("n");
+            const Grouping grouping = with_witness_counts(schema, Grouping::aggregate({aggregate}));
+            auto input = std::make_unique<WitnessPlan>(
+                std::make_unique<ScanPlan>(schema, std::vector<Row>{Row{{Value{0}, Value{0}}}, Row{{Value{second}, Value{0}}}}), state,
+                WitnessRole::Input);
+            auto plan = std::make_unique<RewritePlan>(std::make_unique<InStreamPlan>(std::move(input), key, grouping),
+                                                      replace_all(sum ? sign : sign + 1));
+            WitnessPlan output{std::move(plan), state, WitnessCheck::grouping(key, grouping.aggregates)};
+            require_throws<std::runtime_error>([&] { (void)drain(output, context); }, "a high-bit forgery was accepted");
+        }
+    }
+    require(context.memory().used_bytes() == 0, "rejected groupings leaked witness memory");
+}
+
+// (k INT64, v DOUBLE nullable, s STRING), sorted on k, with values whose double sum depends on addition order, NULLs, NaN and signed zeros.
+std::vector<Row> streamed_rows() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto null = Value::null(DataType::Double);
+    return {Row{{Value{1}, Value{1e16}, Value{"m"}}}, Row{{Value{1}, Value{1.0}, Value{"a"}}},
+            Row{{Value{1}, Value{-1e16}, Value{"z"}}}, Row{{Value{2}, null, Value{"q"}}},
+            Row{{Value{2}, Value{-0.0}, Value{"b"}}}, Row{{Value{2}, Value{nan}, Value{"c"}}},
+            Row{{Value{3}, null, Value{"x"}}}, Row{{Value{3}, null, Value{"y"}}},
+            Row{{Value{4}, Value{-0.0}, Value{"k"}}}, Row{{Value{4}, Value{0.0}, Value{"j"}}}};
+}
+
+// A streamed witness around InStream or, to show it refuses, Sort, with one output row rewritten.
+std::unique_ptr<Plan> streamed_plan(const Grouping& requested, bool in_stream, RewritePlan::Rewrite rewrite) {
+    const Schema schema{{{"k", DataType::Int64}, {"v", DataType::Double, true}, {"s", DataType::String}}};
+    auto state = std::make_shared<WitnessState>();
+    const SortKey key{KeyColumn{0}};
+    const Grouping grouping = with_witness_counts(schema, requested);
+    auto input = std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, streamed_rows()), state, WitnessRole::Input);
+    std::unique_ptr<Plan> plan;
+    if (in_stream) {
+        plan = std::make_unique<InStreamPlan>(std::move(input), key, grouping);
+    } else {
+        plan = std::make_unique<SortPlan>(std::move(input), key, grouping);
+    }
+    plan = std::make_unique<RewritePlan>(std::move(plan), std::move(rewrite));
+    auto check = grouping.mode == Grouping::Mode::Distinct ? WitnessCheck::distinct(key)
+                                                           : WitnessCheck::grouping(key, grouping.aggregates);
+    check.streamed = true;
+    return std::make_unique<WitnessPlan>(std::move(plan), state, std::move(check));
+}
+
+void test_streamed_groups_are_checked_exactly() {
+    // Each forgery below keeps every count and puts a value that occurs in the group, so only the exact per-group check can see it.
+    const auto aggregates = Grouping::aggregate({Aggregate::sum(1, "sum"), Aggregate::average(1, "avg"), Aggregate::min(1, "min_v"),
+                                                 Aggregate::max(2, "max_s"), Aggregate::min(2, "min_s")});
+    const auto set = [](std::size_t target, std::size_t column, Value value) {
+        return [=](std::size_t index, Row& row) {
+            if (index == target) {
+                row.set_value(column, value);
+            }
+        };
+    };
+    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    require(drain(*streamed_plan(aggregates, true, [](std::size_t, Row&) {}), context) == 4,
+            "a correct streamed grouping with NULLs, NaN and signed zeros was rejected");
+    require(drain(*streamed_plan(Grouping::distinct(), true, [](std::size_t, Row&) {}), context) == 4,
+            "a correct streamed distinct was rejected");
+    const std::vector<std::pair<RewritePlan::Rewrite, const char*>> cases{
+        // In input order 1e16 + 1 rounds back to 1e16, so the true sum is 0, and summing in another order gives 1.
+        {set(0, 1, Value{1.0}), "SUM or AVG"},
+        {set(0, 2, Value{std::nextafter(0.0, 1.0)}), "SUM or AVG"},
+        {set(0, 3, Value{1.0}), "MIN or MAX"},
+        {set(0, 4, Value{"m"}), "MIN or MAX"},
+        {set(3, 3, Value{0.0}), "MIN or MAX"},
+        {set(3, 1, Value{-0.0}), "SUM or AVG"},
+    };
+    for (const auto& [rewrite, reason] : cases) {
+        require_detected(*streamed_plan(aggregates, true, rewrite), context, reason);
+    }
+    // Distinct keeps each key's first row, so another row of the same group is wrong even though it occurs in the input.
+    const auto second_row = [](std::size_t index, Row& row) {
+        if (index == 0) {
+            row.set_value(1, Value{1.0});
+            row.set_value(2, Value{"a"});
+        }
+    };
+    require_detected(*streamed_plan(Grouping::distinct(), true, second_row), context, "first row");
+    require_throws<std::runtime_error>([&] { (void)drain(*streamed_plan(aggregates, false, [](std::size_t, Row&) {}), context); },
+                                       "a streamed witness accepted a sort that emits after reading all its input");
+    require(context.memory().used_bytes() == 0, "streamed witness state leaked memory");
+}
+
+void test_streamed_nan_sums_match_any_payload() {
+    // A NaN sum's payload depends on which operand the hardware keeps, and an optimizing compiler may swap them, so two NaN payloads must count as equal.
+    // Finite values, signed zeros and NaN against a number still have to match exactly.
+    const Schema schema{{{"k", DataType::Int64}, {"v", DataType::Double, true}}};
+    const Value nan_one{std::bit_cast<double>(std::uint64_t{0x7ff8000000000001})};
+    const Value nan_two{std::bit_cast<double>(std::uint64_t{0x7ff8000000000002})};
+    const Value null = Value::null(DataType::Double);
+    const SortKey key{KeyColumn{0}};
+    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    const auto run = [&](std::vector<Row> rows, const Aggregate& aggregate, RewritePlan::Rewrite rewrite) {
+        auto state = std::make_shared<WitnessState>();
+        const Grouping grouping = with_witness_counts(schema, Grouping::aggregate({aggregate}));
+        auto input = std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, std::move(rows)), state, WitnessRole::Input);
+        auto plan = std::make_unique<RewritePlan>(std::make_unique<InStreamPlan>(std::move(input), key, grouping), std::move(rewrite));
+        auto check = WitnessCheck::grouping(key, grouping.aggregates);
+        check.streamed = true;
+        return std::make_unique<WitnessPlan>(std::move(plan), state, std::move(check));
+    };
+    const auto keep = [](std::size_t, Row&) {};
+    for (const auto& aggregate : {Aggregate::sum(1, "s"), Aggregate::average(1, "a"), Aggregate::min(1, "m"), Aggregate::max(1, "x")}) {
+        for (const auto& rows : {std::vector<Row>{Row{{Value{0}, nan_one}}, Row{{Value{0}, nan_two}}},
+                                 std::vector<Row>{Row{{Value{0}, nan_two}}, Row{{Value{0}, nan_one}}},
+                                 std::vector<Row>{Row{{Value{0}, null}}, Row{{Value{0}, nan_one}}, Row{{Value{0}, nan_two}}},
+                                 std::vector<Row>{Row{{Value{0}, nan_one}}, Row{{Value{0}, Value{1.5}}}, Row{{Value{1}, Value{2.5}}}}}) {
+            require(drain(*run(rows, aggregate, keep), context) >= 1, "a valid NaN aggregate was rejected");
+        }
+    }
+    const auto replace = [](Value value) {
+        return [=](std::size_t index, Row& row) {
+            if (index == 0) {
+                row.set_value(1, value);
+            }
+        };
+    };
+    require_detected(*run({Row{{Value{0}, nan_one}}, Row{{Value{0}, Value{1.0}}}}, Aggregate::sum(1, "s"), replace(Value{1.0})),
+                     context, "SUM or AVG");
+    require_detected(*run({Row{{Value{0}, Value{1.0}}}, Row{{Value{0}, Value{2.0}}}}, Aggregate::sum(1, "s"), replace(nan_one)),
+                     context, "SUM or AVG");
+    require(context.memory().used_bytes() == 0, "NaN checks leaked witness memory");
+}
+
+void test_three_group_forgery_is_rejected() {
+    // These errors are differences of the three key hashes, so they cancel the exact total and the key-weighted sum, and only the squared weight sees them.
+    // Other correlated errors can still pass, so this pins one forgery rather than proving a bound.
+    const Schema schema{{{"k", DataType::Int64}, {"v", DataType::Int64}}};
+    auto state = std::make_shared<WitnessState>();
+    const SortKey key{KeyColumn{0}};
+    const Grouping grouping = with_witness_counts(schema, Grouping::aggregate({Aggregate::sum(1, "s")}));
+    auto input = std::make_unique<WitnessPlan>(
+        std::make_unique<ScanPlan>(schema, std::vector<Row>{Row{{Value{0}, Value{0}}}, Row{{Value{2}, Value{0}}}, Row{{Value{3}, Value{0}}}}),
+        state, WitnessRole::Input);
+    auto plan = std::make_unique<RewritePlan>(std::make_unique<SortPlan>(std::move(input), key, grouping), [](std::size_t index, Row& row) {
+        constexpr std::int64_t errors[]{-238857560729124408LL, -763775286717930891LL, 1002632847447055299LL};
+        row.set_value(1, Value{errors[index]});
+    });
+    WitnessPlan output{std::move(plan), state, WitnessCheck::grouping(key, grouping.aggregates)};
+    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    require_detected(output, context, "aggregate values");
+}
+
 void test_check_validation() {
     auto state = std::make_shared<WitnessState>();
     require_throws<std::invalid_argument>([&] {
@@ -249,6 +445,10 @@ int main() {
         {"distinct corruptions are detected", test_distinct_corruptions_are_detected},
         {"counts catch errors at any cardinality", test_counts_catch_errors_at_any_cardinality},
         {"NULL aggregates are verified", test_null_aggregates_are_verified},
+        {"high-bit errors are detected", test_high_bit_errors_are_detected},
+        {"streamed groups are checked exactly", test_streamed_groups_are_checked_exactly},
+        {"streamed NaN sums match any payload", test_streamed_nan_sums_match_any_payload},
+        {"three-group forgery is rejected", test_three_group_forgery_is_rejected},
         {"check validation", test_check_validation},
     });
 }

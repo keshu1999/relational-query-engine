@@ -80,6 +80,17 @@ foreach(case IN ITEMS "sort needs ROWS and MEMORY_BYTES|sort|10"
     endif()
 endforeach()
 
+# Fan-in is capped by a quarter of the open-file limit, so a low limit adds merge passes to a sort that normally needs none.
+if(UNIX)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "TMPDIR=${work}" sh -c "ulimit -n 40 && exec \"\$0\" \"\$@\""
+                            "${DRIVER}" sort 60000 1048576
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 600)
+    string(REPLACE "\r\n" "\n" output "${output}")
+    if(NOT result EQUAL 0 OR NOT output MATCHES "intermediate_merges=([2-9]|[1-9][0-9]+)\n" OR NOT output MATCHES "PASS: sort\n$")
+        message(FATAL_ERROR "sort under a 40-descriptor limit: exit ${result}\n${output}\n${error}")
+    endif()
+endif()
+
 # A command whose standard output cannot be written fails instead of reporting success.
 if(UNIX)
     foreach(arguments IN ITEMS "sort;3000;65536" "sort" "--help")

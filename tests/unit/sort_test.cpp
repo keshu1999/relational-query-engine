@@ -9,10 +9,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -469,16 +473,185 @@ void test_release_memory_keeps_order() {
         require(context.memory().peak_bytes() <= 262144, "releasing memory exceeded the budget");
         (void)iterator->release_memory(std::size_t{1} << 30);
         const auto& metrics = context.stats().sort_metrics.back();
-        // Rows already passed to the merge or the consumer stay unwritten.
-        require(metrics.in_memory_rows <= 2 && metrics.initial_run_rows + metrics.in_memory_rows == static_cast<std::uint64_t>(count),
-                "release did not move every held row to runs");
+        // A run must free twice the memory its path keeps, so the last few rows can stay when the temporary path is long.
+        // The release still has to keep every row exactly once, move most of them, and stop only when no further run would pay.
+        require(metrics.initial_run_rows + metrics.in_memory_rows == static_cast<std::uint64_t>(count),
+                "release lost or duplicated rows");
+        require(metrics.in_memory_rows < static_cast<std::uint64_t>(count) / 10,
+                ("release left too many rows in memory: " + std::to_string(metrics.in_memory_rows) + " of " +
+                 std::to_string(count)).c_str());
+        require(iterator->release_memory(std::size_t{1} << 30) == 0, "a release stopped while another run would still pay");
         require(drain_stable(*iterator) + 1 == static_cast<std::size_t>(count), "release changed the output");
         iterator->close();
         output = Row{};
         require(context.memory().used_bytes() == 0, "release leaked memory");
         require(std::filesystem::is_empty(directory.path()), "release left run files behind");
+
+        // A fresh sort whose first release is unlimited must do all the moving in that one call.
+        SortPlan fresh_plan{std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{0}}};
+        ExecutionContext fresh_context{ExecutionOptions{262144, directory.path(), 42, false}};
+        auto fresh = fresh_plan.make_iterator(fresh_context);
+        fresh->open();
+        require(fresh->next(output), "sort ended early");
+        const auto held = fresh_context.stats().sort_metrics.back().in_memory_rows;
+        (void)fresh->release_memory(std::size_t{1} << 30);
+        const auto& moved = fresh_context.stats().sort_metrics.back();
+        require(moved.in_memory_rows < held / 10,
+                ("an unlimited release left too many rows in memory: " + std::to_string(moved.in_memory_rows) + " of " +
+                 std::to_string(held)).c_str());
+        require(fresh->release_memory(std::size_t{1} << 30) == 0, "an unlimited release stopped while another run would pay");
+        require(drain_stable(*fresh) + 1 == static_cast<std::size_t>(count), "an unlimited release changed the output");
+        fresh->close();
+        output = Row{};
+        require(fresh_context.memory().used_bytes() == 0 && std::filesystem::is_empty(directory.path()),
+                "an unlimited release leaked memory or run files");
     }
 }
+
+void test_release_memory_reports_net_bytes() {
+    // A release returns exactly what it freed after the bookkeeping its runs keep, and never leaves memory use higher, even under pressure.
+    rqe::test::TemporaryDirectory directory;
+    const auto open_sort = [&](ExecutionContext& context, std::size_t width) {
+        std::vector<Row> rows;
+        for (std::int64_t i = 0; i < 20; i++) {
+            rows.push_back(Row{{Value{i % 7}, Value{i}, Value{std::string(width, 'x')}}});
+        }
+        SortPlan plan{std::make_unique<ScanPlan>(tied_schema(), std::move(rows)), SortKey{KeyColumn{0}}};
+        auto iterator = plan.make_iterator(context);
+        iterator->open();
+        return iterator;
+    };
+    const auto release = [](ExecutionContext& context, Iterator& iterator, std::size_t bytes) {
+        const std::size_t before = context.memory().used_bytes();
+        const std::size_t reported = iterator.release_memory(bytes);
+        const std::size_t after = context.memory().used_bytes();
+        require(after <= before && reported == before - after, "release reported other than the bytes it freed");
+    };
+    const auto finish = [&](ExecutionContext& context, Iterator& iterator) {
+        require(drain_stable(iterator) == 20, "release changed the output");
+        iterator.close();
+        require(context.memory().used_bytes() == 0, "release leaked memory");
+        require(std::filesystem::is_empty(directory.path()), "release left run files behind");
+    };
+    for (const std::size_t width : {0, 32, 256, 512}) {
+        for (const std::size_t request : {1, 100, 500, 2000, 8000}) {
+            for (const int earlier : {0, 3, 4, 7}) {
+                ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+                auto iterator = open_sort(context, width);
+                for (int i = 0; i < earlier; i++) {
+                    release(context, *iterator, 1);
+                }
+                release(context, *iterator, request);
+                finish(context, *iterator);
+            }
+        }
+        for (std::size_t spare = 1200; spare <= 5000; spare += 400) {
+            ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+            auto iterator = open_sort(context, width);
+            {
+                auto pressure = context.memory().reserve(context.memory().remaining_bytes() - spare);
+                release(context, *iterator, 1);
+            }
+            finish(context, *iterator);
+        }
+    }
+}
+
+void test_release_under_symlinked_directory() {
+    // Runs land under the resolved directory, so a short symlink to a long path must not make a release cost more than it frees.
+    rqe::test::TemporaryDirectory directory;
+    // The real path stays under 900 characters, within every filesystem's limit, however long the temporary directory already is.
+    auto deep = directory.path();
+    for (int i = 0; i < 4 && deep.native().size() + 181 <= 900; i++) {
+        deep /= std::string(180, static_cast<char>('a' + i));
+    }
+    if (deep == directory.path()) {
+        deep /= "aa";
+    }
+    std::filesystem::create_directories(deep);
+    const auto alias = directory.path() / "short";
+    std::filesystem::create_directory_symlink(deep, alias);
+    for (const std::size_t columns : {1, 2, 3}) {
+        std::vector<Column> schema_columns;
+        for (std::size_t c = 0; c < columns; c++) {
+            schema_columns.emplace_back("c" + std::to_string(c), DataType::Int64);
+        }
+        std::vector<Row> rows;
+        for (std::int64_t i = 0; i < 40; i++) {
+            std::vector<Value> values(columns, Value{i});
+            rows.emplace_back(std::move(values));
+        }
+        SortPlan plan{std::make_unique<ScanPlan>(Schema{schema_columns}, std::move(rows)), SortKey{KeyColumn{0}}};
+        ExecutionContext context{ExecutionOptions{65536, alias, 42, false}};
+        auto iterator = plan.make_iterator(context);
+        iterator->open();
+        const std::size_t before = context.memory().used_bytes();
+        const std::size_t reported = iterator->release_memory(1);
+        const std::size_t after = context.memory().used_bytes();
+        require(after <= before && reported == before - after, "a release through a symlink raised memory use or misreported");
+        Row output;
+        std::int64_t expected = 0;
+        while (iterator->next(output)) {
+            require(std::get<std::int64_t>(output.value(0).storage()) == expected++, "release changed the output");
+        }
+        output = Row{};
+        iterator->close();
+        require(expected == 40 && context.memory().used_bytes() == 0, "release leaked memory");
+        require(std::filesystem::is_empty(deep), "release left run files behind");
+    }
+}
+
+#if !defined(_WIN32)
+// Lowers the open-file limit after a sort has already run, so the cap must be read again, and resident rows must not count as a file.
+void test_descriptor_limit_is_read_per_sort() {
+    rqe::test::TemporaryDirectory directory;
+    const std::size_t budget = 262144;
+    const std::int64_t fit = largest_in_memory(budget, directory.path());
+    const auto sort = [&](std::int64_t count) {
+        SortPlan plan{std::make_unique<ScanPlan>(tied_schema(), tied_rows(count)), SortKey{KeyColumn{0}}};
+        ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
+        auto iterator = plan.make_iterator(context);
+        iterator->open();
+        require(drain_stable(*iterator) == static_cast<std::size_t>(count), "sort lost rows");
+        iterator->close();
+        require(context.memory().used_bytes() == 0 && std::filesystem::is_empty(directory.path()), "sort leaked");
+        return context.stats().sort_metrics.back();
+    };
+    const auto before = sort(40 * fit);
+    // The decisive input has exactly four runs and a resident tail: the runs fill the four-file allowance, and the tail opens no file.
+    // The fourth run must be the end-of-input spill, which holds as many rows as all earlier runs, so that all four exist when the cap is checked.
+    std::optional<std::int64_t> four_runs;
+    for (std::int64_t count = fit + 1; count <= 4 * fit && !four_runs; count += std::max<std::int64_t>(1, fit / 128)) {
+        const auto metrics = sort(count);
+        const auto& runs = metrics.initial_runs;
+        if (runs.size() == 4 && metrics.in_memory_rows > 0 && metrics.intermediate_merge_count == 0 &&
+            runs[3].rows == runs[0].rows + runs[1].rows + runs[2].rows) {
+            four_runs = count;
+        }
+    }
+    require(four_runs.has_value(), "no input with four runs and a resident tail was found");
+    const auto baseline = sort(*four_runs);
+    rlimit saved{};
+    require(getrlimit(RLIMIT_NOFILE, &saved) == 0, "cannot read the open-file limit");
+    rlimit lowered = saved;
+    lowered.rlim_cur = 32;
+    require(setrlimit(RLIMIT_NOFILE, &lowered) == 0, "cannot lower the open-file limit");
+    try {
+        // Four readers are allowed, so the four runs still merge with the resident tail in one step.
+        const auto small = sort(*four_runs);
+        require(small.initial_run_count == 4 && small.in_memory_rows == baseline.in_memory_rows &&
+                small.intermediate_merge_count == 0,
+                "a low descriptor limit spilled resident rows that open no file");
+        const auto large = sort(40 * fit);
+        require(large.final_fan_in <= 5 && large.intermediate_merge_count > before.intermediate_merge_count,
+                "a limit lowered after the first sort was not applied to the next");
+    } catch (...) {
+        (void)setrlimit(RLIMIT_NOFILE, &saved);
+        throw;
+    }
+    require(setrlimit(RLIMIT_NOFILE, &saved) == 0, "cannot restore the open-file limit");
+}
+#endif
 
 void test_join_inputs_share_memory() {
     // Each input alone needs most of the budget, so the join's right sort runs only after the left releases its excess.
@@ -573,6 +746,11 @@ int main() {
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"spilling grows with the excess", test_spilling_grows_with_the_excess},
         {"release memory keeps order", test_release_memory_keeps_order},
+        {"release memory reports net bytes", test_release_memory_reports_net_bytes},
+        {"release under symlinked directory", test_release_under_symlinked_directory},
+#if !defined(_WIN32)
+        {"descriptor limit is read per sort", test_descriptor_limit_is_read_per_sort},
+#endif
         {"join inputs share memory", test_join_inputs_share_memory},
         {"plan validation and lifetime", test_plan_validation_and_lifetime},
         {"child failure cleanup", test_child_failure_cleanup},

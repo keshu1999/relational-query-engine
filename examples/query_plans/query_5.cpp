@@ -21,16 +21,9 @@ std::unique_ptr<Plan> make_query_5(std::unique_ptr<Plan> relation, const QueryOp
     const Grouping count_a = Grouping::aggregate({Aggregate::count(column_a, "count_a")});
 
     if (options.placement == Placement::InSort) {
-        return witnessed_grouping(std::move(relation), options, by_b, count_a,
-                                  [&](std::unique_ptr<Plan> input, const Grouping& grouping) {
-            return std::make_unique<SortPlan>(std::move(input), by_b, grouping);
-        });
+        return witnessed_in_sort(std::move(relation), options, by_b, count_a);
     }
-    auto sorted = witnessed_sort(std::move(relation), options, by_b);
-    return witnessed_grouping(std::move(sorted), options, by_b, count_a,
-                              [&](std::unique_ptr<Plan> input, const Grouping& grouping) {
-        return std::make_unique<InStreamPlan>(std::move(input), by_b, grouping);
-    });
+    return witnessed_in_stream(witnessed_sort(std::move(relation), options, by_b), options, by_b, count_a);
 }
 
 }

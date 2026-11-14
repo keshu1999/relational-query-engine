@@ -142,6 +142,73 @@ std::uint64_t mix(std::uint64_t value) noexcept {
     return value;
 }
 
+// Weighted sums are also kept modulo the prime 2^61 - 1.
+// Modulo 2^64 an error of 2^63 in two groups cancels whenever their key hashes have the same parity, which a prime modulus rules out.
+// Every such sum is still a linear check, so errors correlated across enough groups, or chosen as multiples of the moduli, can cancel all of them.
+constexpr std::uint64_t field_prime = (std::uint64_t{1} << 61) - 1;
+
+std::uint64_t field_reduce(std::uint64_t value) noexcept {
+    value = (value & field_prime) + (value >> 61);
+    return value >= field_prime ? value - field_prime : value;
+}
+
+std::uint64_t field_from(std::int64_t value) noexcept {
+    const std::uint64_t magnitude =
+        field_reduce(value < 0 ? 0 - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value));
+    return value < 0 && magnitude != 0 ? field_prime - magnitude : magnitude;
+}
+
+// Multiplies two field elements through their 122-bit product, assembled from 32-bit partial products, using 2^64 = 8 modulo the prime.
+std::uint64_t field_multiply(std::uint64_t a, std::uint64_t b) noexcept {
+    constexpr std::uint64_t half = 0xffffffffULL;
+    const std::uint64_t low_low = (a & half) * (b & half);
+    const std::uint64_t low_high = (a & half) * (b >> 32);
+    const std::uint64_t high_low = (a >> 32) * (b & half);
+    const std::uint64_t middle = (low_low >> 32) + (low_high & half) + (high_low & half);
+    const std::uint64_t low = (middle << 32) | (low_low & half);
+    const std::uint64_t high = (a >> 32) * (b >> 32) + (low_high >> 32) + (high_low >> 32) + (middle >> 32);
+    return field_reduce(field_reduce(low) + 8 * high);
+}
+
+// An exact signed 128-bit total, so sums of counts and integers compare without wrapping.
+struct ExactTotal {
+    std::uint64_t low = 0;
+    std::uint64_t high = 0;
+
+    void add(std::int64_t value) noexcept {
+        const auto part = static_cast<std::uint64_t>(value);
+        low += part;
+        high += (low < part ? 1 : 0) + (value < 0 ? ~std::uint64_t{0} : 0);
+    }
+
+    bool operator==(const ExactTotal&) const = default;
+};
+
+// Exact equality, so doubles must match bit for bit and strings byte for byte.
+bool same_value(const Value& left, const Value& right) {
+    if (left.is_null() || right.is_null()) {
+        return left.is_null() && right.is_null() && left.type() == right.type();
+    }
+    if (const auto* real = std::get_if<double>(&left.storage())) {
+        const auto* other = std::get_if<double>(&right.storage());
+        return other && std::bit_cast<std::uint64_t>(*real) == std::bit_cast<std::uint64_t>(*other);
+    }
+    return left.type() == right.type() && compare_values(left, right) == 0;
+}
+
+// A NaN sum's payload depends on operand order, which an optimizing compiler may swap, so for arithmetic results any NaN matches any NaN.
+// Everything else, including signed zeros and finite values, still has to match exactly.
+bool same_arithmetic_result(const Value& left, const Value& right) {
+    if (!left.is_null() && !right.is_null()) {
+        const auto* real = std::get_if<double>(&left.storage());
+        const auto* other = std::get_if<double>(&right.storage());
+        if (real && other && std::isnan(*real) && std::isnan(*other)) {
+            return true;
+        }
+    }
+    return same_value(left, right);
+}
+
 // Comparison-normalized hash of key columns, so keys that tie hash alike on either side of a join.
 std::uint64_t normalized_key_hash(const Row& row, const SortKey& key, std::size_t offset) {
     Fnv fnv;
@@ -180,7 +247,25 @@ struct WitnessState::Facts {
         : keys(check.filter_bits / 64, 0, BudgetAllocator<std::uint64_t>{budget}),
           members(check.filter_bits / 64, 0, BudgetAllocator<std::uint64_t>{budget}),
           weighted(sums(check), 0, BudgetAllocator<std::uint64_t>{budget}),
-          totals(sums(check), 0, BudgetAllocator<std::uint64_t>{budget}) {}
+          field_weighted(sums(check), 0, BudgetAllocator<std::uint64_t>{budget}),
+          square_weighted(sums(check), 0, BudgetAllocator<std::uint64_t>{budget}),
+          totals(sums(check), ExactTotal{}, BudgetAllocator<ExactTotal>{budget}) {}
+
+    // Adds one contribution to sum number index, weighted by the key hash and by its square.
+    // The squared weight defeats the three-group forgery whose errors are differences of the key hashes, not every correlated error.
+    void add(std::size_t index, std::uint64_t key, std::int64_t amount) {
+        weighted[index] += key * static_cast<std::uint64_t>(amount);
+        const std::uint64_t reduced_key = field_reduce(key);
+        const std::uint64_t term = field_multiply(reduced_key, field_from(amount));
+        field_weighted[index] = field_reduce(field_weighted[index] + term);
+        square_weighted[index] = field_reduce(square_weighted[index] + field_multiply(reduced_key, term));
+        totals[index].add(amount);
+    }
+
+    [[nodiscard]] bool same_sums(const Facts& other) const {
+        return weighted == other.weighted && field_weighted == other.field_weighted &&
+               square_weighted == other.square_weighted && totals == other.totals;
+    }
 
     // Distinct reconciles one sum, its row counts, and Grouping one per aggregate.
     static std::size_t sums(const WitnessCheck& check) noexcept {
@@ -191,9 +276,185 @@ struct WitnessState::Facts {
     // Bit-vector filters of key hashes, and of full rows (Distinct) or group MIN and MAX values (Grouping).
     WitnessWords keys;
     WitnessWords members;
-    // Per aggregate (or for Distinct its row counts), the modular sums of key hash times contribution, and of the contributions alone.
+    // Per aggregate (or for Distinct its row counts), the sums of key hash times contribution modulo 2^64 and modulo the prime, and the exact sum of the contributions.
     WitnessWords weighted;
-    WitnessWords totals;
+    WitnessWords field_weighted;
+    WitnessWords square_weighted;
+    std::vector<ExactTotal, BudgetAllocator<ExactTotal>> totals;
+};
+
+// For a streamed Distinct or Grouping, the input group being read and the one finished but not yet emitted.
+// Aggregates are recomputed in input order exactly as GroupReducer combines them, so even double sums must match bit for bit, except that any NaN matches any NaN.
+struct WitnessState::StreamedGroups {
+    struct Accumulator {
+        std::uint64_t values = 0;
+        std::int64_t integer = 0;
+        bool overflow = false;
+        double real = 0.0;
+        std::optional<Value> extreme;
+    };
+
+    struct Group {
+        Row first;
+        std::uint64_t rows = 0;
+        std::vector<Accumulator, BudgetAllocator<Accumulator>> aggregates;
+    };
+
+    explicit StreamedGroups(std::shared_ptr<const WitnessCheck> streamed_check) : check(std::move(streamed_check)) {}
+
+    void add(const Row& row, const Schema& schema, const RowComparator& order, MemoryBudget& memory) {
+        if (current) {
+            const int position = order.compare(current->first, row);
+            if (position > 0) {
+                throw std::runtime_error("Witness streamed input is not sorted on its key");
+            }
+            if (position < 0) {
+                finish();
+            }
+        }
+        if (!current) {
+            input = schema;
+            current.emplace(Group{row.clone(memory), 0,
+                                  {check->aggregates.size(), Accumulator{}, BudgetAllocator<Accumulator>{memory}}});
+        }
+        current->rows++;
+        for (std::size_t i = 0; i < check->aggregates.size(); i++) {
+            accumulate(check->aggregates[i], current->aggregates[i], row, current->rows == 1, memory);
+        }
+    }
+
+    // A streamed operator emits a group before reading past the next one, so at most one finished group can wait.
+    void finish() {
+        if (finished) {
+            throw std::runtime_error("Witness streamed operator held a finished group while its input moved on");
+        }
+        finished = std::move(current);
+        current.reset();
+    }
+
+    void check_output(const Row& row) const {
+        if (!finished) {
+            throw std::runtime_error("Witness streamed operator emitted a group before its input group ended");
+        }
+        const Group& group = *finished;
+        const bool distinct = check->kind == WitnessCheck::Kind::Distinct;
+        for (std::size_t i = 0; i < check->input_key.size(); i++) {
+            const auto column = check->input_key[i].index;
+            if (!same_value(row.value(distinct ? column : i), group.first.value(column))) {
+                throw std::runtime_error("Witness group key does not match its input group");
+            }
+        }
+        if (distinct) {
+            const std::size_t columns = row.column_count() - 1;
+            for (std::size_t c = 0; c < columns; c++) {
+                if (!same_value(row.value(c), group.first.value(c))) {
+                    throw std::runtime_error("Witness distinct row is not its group's first row");
+                }
+            }
+            if (std::get<std::int64_t>(row.value(columns).storage()) != static_cast<std::int64_t>(group.rows)) {
+                throw std::runtime_error("Witness distinct row count does not match its group");
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < check->aggregates.size(); i++) {
+            const auto& aggregate = check->aggregates[i];
+            const bool arithmetic = aggregate.function == AggregateFunction::Sum ||
+                                    aggregate.function == AggregateFunction::Average;
+            const Value& actual = row.value(check->input_key.size() + i);
+            const Value wanted = expected(aggregate, group, group.aggregates[i]);
+            if (arithmetic ? !same_arithmetic_result(actual, wanted) : !same_value(actual, wanted)) {
+                throw std::runtime_error(
+                    aggregate.function == AggregateFunction::Min || aggregate.function == AggregateFunction::Max ?
+                        "Witness MIN or MAX is not its group's extreme" :
+                    aggregate.function == AggregateFunction::Sum || aggregate.function == AggregateFunction::Average ?
+                        "Witness SUM or AVG does not match its group's values" :
+                        "Witness COUNT does not match its group");
+            }
+        }
+    }
+
+    void emitted() noexcept {
+        finished.reset();
+    }
+
+    [[nodiscard]] bool settled() const noexcept {
+        return !current && !finished;
+    }
+
+    std::shared_ptr<const WitnessCheck> check;
+    Schema input{{}};
+    std::optional<Group> current;
+    std::optional<Group> finished;
+
+private:
+    static void accumulate(const Aggregate& aggregate, Accumulator& state, const Row& row, bool first_row,
+                           MemoryBudget& memory) {
+        if (aggregate.function == AggregateFunction::CountRows) {
+            return;
+        }
+        const Value& value = row.value(aggregate.column);
+        if (aggregate.function == AggregateFunction::Average) {
+            // GroupReducer starts AVG from the first row and adds 0.0 for each NULL, so the witness does the same.
+            const double term = value.is_null() ? 0.0 : value.type() == DataType::Int64 ?
+                static_cast<double>(std::get<std::int64_t>(value.storage())) : std::get<double>(value.storage());
+            state.real = first_row ? term : state.real + term;
+            state.values += value.is_null() ? 0 : 1;
+            return;
+        }
+        if (value.is_null()) {
+            return;
+        }
+        state.values++;
+        switch (aggregate.function) {
+            case AggregateFunction::Sum:
+                if (value.type() == DataType::Int64) {
+                    const auto term = std::get<std::int64_t>(value.storage());
+                    const bool overflows = (term > 0 && state.integer > std::numeric_limits<std::int64_t>::max() - term) ||
+                                           (term < 0 && state.integer < std::numeric_limits<std::int64_t>::min() - term);
+                    state.overflow = state.overflow || (state.values > 1 && overflows);
+                    state.integer = state.values == 1 ? term : overflows ? state.integer : state.integer + term;
+                } else {
+                    const double term = std::get<double>(value.storage());
+                    state.real = state.values == 1 ? term : state.real + term;
+                }
+                break;
+            case AggregateFunction::Min:
+            case AggregateFunction::Max:
+                if (!state.extreme || (aggregate.function == AggregateFunction::Min ? compare_values(value, *state.extreme) < 0
+                                                                                    : compare_values(value, *state.extreme) > 0)) {
+                    state.extreme = value.clone(memory);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    [[nodiscard]] Value expected(const Aggregate& aggregate, const Group& group, const Accumulator& state) const {
+        switch (aggregate.function) {
+            case AggregateFunction::CountRows:
+                return Value{static_cast<std::int64_t>(group.rows)};
+            case AggregateFunction::Count:
+                return Value{static_cast<std::int64_t>(state.values)};
+            case AggregateFunction::Average:
+                return state.values == 0 ? Value::null(DataType::Double)
+                                         : Value{state.real / static_cast<double>(state.values)};
+            case AggregateFunction::Sum: {
+                const auto type = input.column(aggregate.column).type;
+                if (state.values == 0) {
+                    return Value::null(type);
+                }
+                if (state.overflow) {
+                    throw std::runtime_error("Witness SUM overflowed its group, so no result can be correct");
+                }
+                return type == DataType::Int64 ? Value{state.integer} : Value{state.real};
+            }
+            case AggregateFunction::Min:
+            case AggregateFunction::Max:
+                return state.extreme ? *state.extreme : Value::null(input.column(aggregate.column).type);
+        }
+        throw std::logic_error("Unsupported aggregate");
+    }
 };
 
 // Per-key group facts from both sorted join inputs, paired like a merge to predict every result the join can produce.
@@ -610,6 +871,8 @@ public:
             if (kind == WitnessCheck::Kind::Join) {
                 join_facts = std::make_unique<WitnessState::JoinFacts>(check_);
             }
+            state_->streamed_groups_ = check_ && check_->streamed ? std::make_unique<WitnessState::StreamedGroups>(check_)
+                                                                  : nullptr;
             state_->verifying_ = check_ != nullptr;
             state_->check_ = check_;
             state_->input_facts_ = std::move(input_facts);
@@ -673,6 +936,9 @@ public:
                     complete() = true;
                     if (state_->join_facts_) {
                         state_->join_facts_->end_input(side());
+                    }
+                    if (state_->streamed_groups_ && state_->streamed_groups_->current) {
+                        state_->streamed_groups_->finish();
                     }
                 }
                 if (check_) {
@@ -791,16 +1057,24 @@ private:
             if (count < 1) {
                 throw std::runtime_error("Witness distinct row count is not positive");
             }
-            facts->weighted[0] += key * static_cast<std::uint64_t>(count);
-            facts->totals[0] += static_cast<std::uint64_t>(count);
+            facts->add(0, key, count);
             return;
+        }
+        // A group's COUNT(*) bounds its other counts, and the witness plan guarantees the check has one.
+        std::int64_t group_rows = 0;
+        if (output) {
+            const auto rows = std::find_if(check.aggregates.begin(), check.aggregates.end(),
+                                           [](const Aggregate& aggregate) {
+                return aggregate.function == AggregateFunction::CountRows;
+            });
+            const auto column = check.input_key.size() + static_cast<std::size_t>(rows - check.aggregates.begin());
+            group_rows = std::get<std::int64_t>(row.value(column).storage());
         }
         for (std::size_t i = 0; i < check.aggregates.size(); i++) {
             const auto& aggregate = check.aggregates[i];
             const bool counts_rows = aggregate.function == AggregateFunction::CountRows;
             if (!output && counts_rows) {
-                facts->weighted[i] += key;
-                facts->totals[i] += 1;
+                facts->add(i, key, 1);
                 continue;
             }
             const Value& value = row.value(output ? check.input_key.size() + i : aggregate.column);
@@ -813,14 +1087,17 @@ private:
                     }
                 }
             }
-            std::uint64_t contribution = 0;
+            std::int64_t contribution = 0;
             switch (aggregate.function) {
                 case AggregateFunction::CountRows:
                 case AggregateFunction::Count:
-                    if (output) {
-                        contribution = std::bit_cast<std::uint64_t>(std::get<std::int64_t>(value.storage()));
-                    } else {
+                    if (!output) {
                         contribution = value.is_null() ? 0 : 1;
+                        break;
+                    }
+                    contribution = std::get<std::int64_t>(value.storage());
+                    if (counts_rows ? contribution < 1 : (contribution < 0 || contribution > group_rows)) {
+                        throw std::runtime_error("Witness COUNT is outside the range its group allows");
                     }
                     break;
                 case AggregateFunction::Sum:
@@ -829,7 +1106,7 @@ private:
                         continue;
                     }
                     if (!value.is_null()) {
-                        contribution = std::bit_cast<std::uint64_t>(std::get<std::int64_t>(value.storage()));
+                        contribution = std::get<std::int64_t>(value.storage());
                     }
                     break;
                 case AggregateFunction::Min:
@@ -843,8 +1120,7 @@ private:
                 case AggregateFunction::Average:
                     continue;
             }
-            facts->weighted[i] += key * contribution;
-            facts->totals[i] += contribution;
+            facts->add(i, key, contribution);
         }
     }
 
@@ -871,6 +1147,12 @@ private:
             return;
         }
         record(check, state_->input_summary_, state_->input_facts_.get(), row, false);
+        if (state_->streamed_groups_) {
+            if (!group_order_) {
+                group_order_.emplace(schema_, check.input_key, witness_stats_);
+            }
+            state_->streamed_groups_->add(row, schema_, *group_order_, context_.memory());
+        }
     }
 
     void record_output_row(const Row& row) {
@@ -889,7 +1171,13 @@ private:
             add_row(output_summary_, row);
             return;
         }
+        if (state_->streamed_groups_) {
+            state_->streamed_groups_->check_output(row);
+        }
         record(*check_, output_summary_, output_facts_.get(), row, true);
+        if (state_->streamed_groups_) {
+            state_->streamed_groups_->emitted();
+        }
     }
 
     void verify_result() const {
@@ -926,7 +1214,10 @@ private:
                                          "Witness output row does not occur in the input" :
                                          "Witness MIN or MAX value does not occur in its group");
         }
-        if (input.weighted != output.weighted || input.totals != output.totals) {
+        if (state_->streamed_groups_ && !state_->streamed_groups_->settled()) {
+            throw std::runtime_error("Witness streamed input group has no result");
+        }
+        if (!input.same_sums(output)) {
             throw std::runtime_error(check_->kind == WitnessCheck::Kind::Distinct ?
                                          "Witness distinct row counts do not match the input, so a key was lost or added" :
                                          "Witness aggregate values do not match the input");
@@ -937,6 +1228,7 @@ private:
         state_->verifying_ = false;
         state_->check_.reset();
         state_->input_facts_.reset();
+        state_->streamed_groups_.reset();
         state_->join_facts_.reset();
         output_facts_.reset();
     }
@@ -1078,6 +1370,9 @@ WitnessPlan::WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessSta
             throw std::invalid_argument("Distinct witness output must end with the operator's row count column "
                                         "(see with_witness_counts)");
         }
+    }
+    if (check.streamed && check.kind != WitnessCheck::Kind::Distinct && check.kind != WitnessCheck::Kind::Grouping) {
+        throw std::invalid_argument("Only Distinct and Grouping witnesses can be streamed");
     }
     if (check.kind == WitnessCheck::Kind::Filter && !check.predicate) {
         throw std::invalid_argument("Filter witness requires a predicate");

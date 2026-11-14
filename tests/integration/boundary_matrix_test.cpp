@@ -5,6 +5,7 @@
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/operator/in_stream.hpp"
 #include "rqe/operator/merge_join.hpp"
+#include "rqe/operator/scan.hpp"
 #include "rqe/operator/sort.hpp"
 #include "common/file_helpers.hpp"
 #include "common/test_helpers.hpp"
@@ -258,6 +259,7 @@ std::string text(const Row& row) {
 struct Outcome {
     std::vector<std::string> rows;
     std::vector<SortMetrics> sorts;
+    std::uint64_t bytes_written = 0;
 };
 
 // Drains a witnessed plan under the budget and checks that it stayed within it and left nothing behind.
@@ -277,6 +279,7 @@ Outcome execute(const Plan& plan, const std::filesystem::path& directory) {
     require(context.memory().used_bytes() == 0, "the plan leaked memory");
     require(std::filesystem::is_empty(directory), "the plan left run files behind");
     outcome.sorts = context.stats().sort_metrics;
+    outcome.bytes_written = context.stats().bytes_written;
     return outcome;
 }
 
@@ -467,36 +470,23 @@ void test_sort_distinct_and_grouping() {
                     }
                 });
                 check_case("Sort distinct " + name, [&] {
-                    const auto plan = witnessed_grouping(relation(shape, rows, 0), options, key, Grouping::distinct(),
-                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
-                        return std::make_unique<SortPlan>(std::move(child), key, grouping);
-                    });
+                    const auto plan = witnessed_in_sort(relation(shape, rows, 0), options, key, Grouping::distinct());
                     require(execute(*plan, directory.path()).rows == expected_distinct,
                             "in-sort distinct differs from the oracle");
                 });
                 check_case("InStream distinct " + name, [&] {
-                    const auto plan = witnessed_grouping(plain_sort(shape, rows, key), options, key, Grouping::distinct(),
-                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
-                        return std::make_unique<InStreamPlan>(std::move(child), key, grouping);
-                    });
+                    const auto plan = witnessed_in_stream(plain_sort(shape, rows, key), options, key, Grouping::distinct());
                     require(execute(*plan, directory.path()).rows == expected_distinct,
                             "in-stream distinct differs from the oracle");
                 });
                 check_case("Sort grouping " + name, [&] {
-                    const auto plan = witnessed_grouping(relation(shape, rows, 0), options, key,
-                                                         Grouping::aggregate(aggregates),
-                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
-                        return std::make_unique<SortPlan>(std::move(child), key, grouping);
-                    });
+                    const auto plan = witnessed_in_sort(relation(shape, rows, 0), options, key, Grouping::aggregate(aggregates));
                     require(execute(*plan, directory.path()).rows == expected_groups,
                             "in-sort grouping differs from the oracle");
                 });
                 check_case("InStream grouping " + name, [&] {
-                    const auto plan = witnessed_grouping(plain_sort(shape, rows, key), options, key,
-                                                         Grouping::aggregate(aggregates),
-                                                         [&](std::unique_ptr<Plan> child, const Grouping& grouping) {
-                        return std::make_unique<InStreamPlan>(std::move(child), key, grouping);
-                    });
+                    const auto plan = witnessed_in_stream(plain_sort(shape, rows, key), options, key,
+                                                          Grouping::aggregate(aggregates));
                     require(execute(*plan, directory.path()).rows == expected_groups,
                             "in-stream grouping differs from the oracle");
                 });
@@ -568,41 +558,109 @@ std::vector<std::string> join_oracle(const std::vector<Tuple>& left, const std::
     return sorted(rows);
 }
 
-// In-sort distinct and grouping hold collapsed groups rather than input rows, so their own plans are searched for the largest input that writes no run.
+// Every input between the fit and the single-merge boundary must merge in one step, so the boundaries mark real transitions rather than lucky sizes.
+void test_merge_levels_change_once() {
+    rqe::test::TemporaryDirectory directory;
+    for (const auto shape : shapes) {
+        const auto boundaries = find_boundaries(shape, directory.path());
+        for (const bool compound : {false, true}) {
+            check_case(std::string{"Sort merge levels "} + shape_name(shape) + (compound ? " compound" : " single"), [&] {
+                for (std::uint64_t rows = 1; rows <= boundaries.single_merge; rows++) {
+                    const auto outcome = execute(*plain_sort(shape, rows, make_key(compound)), directory.path());
+                    const auto& metrics = outcome.sorts.back();
+                    require((metrics.initial_run_count > 0) == (rows > boundaries.fit),
+                            "a sort spilled on the wrong side of its fit");
+                    require(metrics.intermediate_merge_count == 0, "a sort merged twice below its single-merge boundary");
+                }
+            });
+        }
+    }
+}
+
+// In-sort distinct and grouping hold collapsed groups rather than input rows, so their own plans are searched, with each key form, for the largest input that writes no run and the largest merged in one step.
 // Shapes with few keys collapse to a handful of groups and must never spill, however large the input.
 void test_in_sort_grouping_boundaries() {
     rqe::test::TemporaryDirectory directory;
     const auto options = witnessed();
-    const SortKey key = make_key(false);
     for (const auto shape : shapes) {
-        const std::uint64_t cap = 16 * find_boundaries(shape, directory.path()).fit;
+        const auto sort_boundaries = find_boundaries(shape, directory.path());
         const bool few_keys = shape == Shape::Duplicates || shape == Shape::Constant || shape == Shape::Nulls;
-        for (const bool distinct : {true, false}) {
-            const Grouping grouping = distinct ? Grouping::distinct() : Grouping::aggregate(aggregates);
-            const auto run = [&](std::uint64_t rows) {
-                const auto plan = witnessed_grouping(relation(shape, rows, 0), options, key, grouping,
-                                                     [&](std::unique_ptr<Plan> child, const Grouping& counted) {
-                    return std::make_unique<SortPlan>(std::move(child), key, counted);
-                });
-                return execute(*plan, directory.path());
-            };
-            const auto fit = largest_within(cap, [&](std::uint64_t rows) {
-                return run(rows).sorts.back().initial_run_count == 0;
-            });
-            const std::string name = std::string{distinct ? "Sort distinct " : "Sort grouping "} + shape_name(shape);
-            std::cout << name << ": " << (fit ? "in memory up to " + std::to_string(*fit) + " rows"
-                                              : "never spilled up to " + std::to_string(cap) + " rows") << '\n';
-            check_case(name + " memory boundary", [&] {
-                require(fit.has_value() != few_keys, few_keys ? "a grouping with few keys spilled" :
-                                                                 "a grouping over many keys never spilled");
-                for (const auto rows : fit ? std::vector<std::uint64_t>{*fit, *fit + 1} : std::vector<std::uint64_t>{cap}) {
-                    const auto outcome = run(rows);
-                    require(outcome.rows == grouping_oracle(shape, rows, key, distinct),
-                            "in-sort grouping at its memory boundary differs from the oracle");
-                    require((outcome.sorts.back().initial_run_count > 0) == (fit && rows > *fit),
-                            "in-sort grouping spilled on the wrong side of its boundary");
+        for (const bool compound : {false, true}) {
+            const SortKey key = make_key(compound);
+            for (const bool distinct : {true, false}) {
+                const Grouping grouping = distinct ? Grouping::distinct() : Grouping::aggregate(aggregates);
+                const auto run = [&](std::uint64_t rows) {
+                    return execute(*witnessed_in_sort(relation(shape, rows, 0), options, key, grouping), directory.path());
+                };
+                const std::string name = std::string{distinct ? "Sort distinct " : "Sort grouping "} + shape_name(shape) +
+                                         (compound ? " compound" : " single");
+                if (shape == Shape::Random) {
+                    // Random keys come from a range that grows with the row count, so earlier keys change with every size and collapse is not monotonic.
+                    // A binary search would print a boundary inside a flip-flopping region, so every size runs instead and the first transitions are reported as samples.
+                    std::optional<std::uint64_t> first_spill;
+                    std::optional<std::uint64_t> first_merge;
+                    check_case(name + " sampled transitions", [&] {
+                        for (std::uint64_t rows = 1; rows <= sort_boundaries.single_merge; rows++) {
+                            const auto outcome = run(rows);
+                            const auto& metrics = outcome.sorts.back();
+                            require(metrics.intermediate_merge_count <= 1,
+                                    "random-key grouping merged three times within the sort's single-merge range");
+                            const bool spilled = metrics.initial_run_count > 0;
+                            const bool merged = metrics.intermediate_merge_count > 0;
+                            if ((spilled && !first_spill) || (merged && !first_merge)) {
+                                require(outcome.rows == grouping_oracle(shape, rows, key, distinct) &&
+                                        run(rows - 1).rows == grouping_oracle(shape, rows - 1, key, distinct),
+                                        "random-key grouping at a sampled transition differs from the oracle");
+                            }
+                            first_spill = first_spill ? first_spill : spilled ? std::optional{rows} : std::nullopt;
+                            first_merge = first_merge ? first_merge : merged ? std::optional{rows} : std::nullopt;
+                        }
+                        require(first_spill && first_merge, "random-key grouping never spilled or never merged twice");
+                    });
+                    std::cout << name << ": sampled, first spill at " << *first_spill << " rows, first second merge pass at "
+                              << *first_merge << " rows (keys vary with size)\n";
+                    continue;
                 }
-            });
+                const std::uint64_t cap = 16 * sort_boundaries.fit;
+                const auto fit = largest_within(cap, [&](std::uint64_t rows) {
+                    return run(rows).sorts.back().initial_run_count == 0;
+                });
+                std::optional<std::uint64_t> single;
+                if (!few_keys) {
+                    single = largest_within(16 * sort_boundaries.single_merge, [&](std::uint64_t rows) {
+                        return run(rows).sorts.back().intermediate_merge_count == 0;
+                    });
+                }
+                std::cout << name << ": " << (fit ? "in memory up to " + std::to_string(*fit) + " rows"
+                                                  : "never spilled up to " + std::to_string(cap) + " rows")
+                          << (single ? ", one merge step up to " + std::to_string(*single) + " rows" : "") << '\n';
+                check_case(name + " memory boundaries", [&] {
+                    require(fit.has_value() != few_keys, few_keys ? "a grouping with few keys spilled" :
+                                                                     "a grouping over many keys never spilled");
+                    require(few_keys || single.has_value(), "a grouping over many keys never merged twice");
+                    std::vector<std::uint64_t> sizes{cap};
+                    if (fit) {
+                        sizes = {*fit, *fit + 1, *single, *single + 1};
+                        // These shapes keep their first rows as the input grows, so between the two boundaries every input spills and merges in one step.
+                        for (std::uint64_t rows = *fit + 2; rows < *single; rows++) {
+                            const auto between = run(rows);
+                            const auto& metrics = between.sorts.back();
+                            require(metrics.initial_run_count > 0 && metrics.intermediate_merge_count == 0,
+                                    "in-sort grouping changed merge level between its boundaries");
+                        }
+                    }
+                    for (const auto rows : sizes) {
+                        const auto outcome = run(rows);
+                        const auto& metrics = outcome.sorts.back();
+                        require(outcome.rows == grouping_oracle(shape, rows, key, distinct),
+                                "in-sort grouping at its memory boundary differs from the oracle");
+                        require((metrics.initial_run_count > 0) == (fit && rows > *fit),
+                                "in-sort grouping spilled on the wrong side of its boundary");
+                        require(!single || (metrics.intermediate_merge_count > 0) == (rows > *single),
+                                "in-sort grouping merged twice on the wrong side of its boundary");
+                    }
+                });
+            }
         }
     }
 }
@@ -628,6 +686,70 @@ void require_key_order(const std::vector<std::string>& rows, const SortKey& key,
     }
 }
 
+// Right and full outer joins order rows by whichever side is present, so padded rows are judged by their right key.
+// A padded row starts with the four NULL left columns, which no input row can match because seq is never NULL.
+std::vector<std::string> populated_side_keys(const std::vector<std::string>& rows) {
+    std::vector<std::string> keys;
+    for (const auto& row : rows) {
+        keys.push_back(row.starts_with(padding + '|') ? row.substr(padding.size() + 1) : row);
+    }
+    return keys;
+}
+
+// Explicit tuples as a relation, for inputs that must arrive already sorted.
+std::unique_ptr<Plan> tuple_relation(const std::vector<Tuple>& tuples) {
+    std::vector<Row> rows;
+    for (const auto& tuple : tuples) {
+        rows.push_back(Row{{tuple.k1 ? Value{*tuple.k1} : Value::null(DataType::Int64),
+                            tuple.k2 ? Value{*tuple.k2} : Value::null(DataType::String), Value{tuple.seq},
+                            Value{tuple.payload}}});
+    }
+    return std::make_unique<ScanPlan>(full_schema(), std::move(rows));
+}
+
+// A join buffers each right key group it pairs, and moves a group that outgrows memory to a run file.
+// With sorted scans as inputs nothing else writes, so the largest group held in memory can be searched directly.
+void test_join_group_spill_boundary() {
+    rqe::test::TemporaryDirectory directory;
+    const auto options = witnessed();
+    const SortKey key = make_key(false);
+    const auto tuples = [](std::initializer_list<std::int64_t> keys, std::uint64_t group, std::uint64_t salt) {
+        std::vector<Tuple> result;
+        for (const auto k : keys) {
+            const std::uint64_t copies = k == 1 ? group : 1;
+            for (std::uint64_t i = 0; i < copies; i++) {
+                const auto seq = static_cast<std::int64_t>(salt + result.size());
+                result.push_back({k, std::string(1, static_cast<char>('a' + seq % 3)), seq,
+                                  std::string(16 + seq % 24, static_cast<char>('a' + seq % 26))});
+            }
+        }
+        return result;
+    };
+    // Three left rows share key 1, so the right group is replayed for each of them.
+    const auto left = [&] { return tuples({0, 1, 1, 1, 2}, 1, 0); };
+    const auto right = [&](std::uint64_t group) { return tuples({0, 1, 3}, group, 1000); };
+    const auto run = [&](std::uint64_t group, MergeJoinMode mode) {
+        return execute(*witnessed_join(tuple_relation(left()), tuple_relation(right(group)), key, key, mode, options),
+                       directory.path());
+    };
+    // Each mode keeps different witness state and output rows beside the group, so each has its own boundary.
+    for (const auto mode : {MergeJoinMode::Inner, MergeJoinMode::LeftOuter, MergeJoinMode::RightOuter, MergeJoinMode::FullOuter}) {
+        const auto fit = largest_within(4096, [&](std::uint64_t group) { return run(group, mode).bytes_written == 0; });
+        std::cout << "MergeJoin " << mode_name(mode) << " key group: in memory up to "
+                  << (fit ? std::to_string(*fit) : "4096+") << " rows\n";
+        check_case(std::string{"MergeJoin key group boundary "} + mode_name(mode), [&] {
+            require(fit.has_value(), "a key group never spilled");
+            for (const auto group : {*fit, *fit + 1}) {
+                const auto outcome = run(group, mode);
+                require((outcome.bytes_written > 0) == (group > *fit), "a key group spilled on the wrong side of its boundary");
+                require_key_order(populated_side_keys(outcome.rows), key, false);
+                require(sorted(outcome.rows) == join_oracle(left(), right(group), key, mode),
+                        "join at its key group boundary differs from the nested-loop oracle");
+            }
+        });
+    }
+}
+
 void test_merge_join_modes() {
     rqe::test::TemporaryDirectory directory;
     const auto options = witnessed();
@@ -650,10 +772,8 @@ void test_merge_join_modes() {
                                                                         options, key),
                                                          key, key, mode, options);
                         const auto rows = execute(*plan, directory.path()).rows;
-                        // Padded right and full outer rows carry their key on either side, so only the other modes promise an order.
-                        if (mode != MergeJoinMode::RightOuter && mode != MergeJoinMode::FullOuter) {
-                            require_key_order(rows, key, false);
-                        }
+                        const bool either_side = mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
+                        require_key_order(either_side ? populated_side_keys(rows) : rows, key, false);
                         require(sorted(rows) == join_oracle(left, right, key, mode),
                                 "join result differs from the nested-loop oracle");
                     });
@@ -715,7 +835,9 @@ int main() {
     const int result = rqe::test::run_tests({
         {"sort, distinct and grouping over the boundary matrix", test_sort_distinct_and_grouping},
         {"in-sort grouping memory boundaries", test_in_sort_grouping_boundaries},
+        {"merge levels change once", test_merge_levels_change_once},
         {"every merge join mode over the boundary matrix", test_merge_join_modes},
+        {"join key group spill boundary", test_join_group_spill_boundary},
         {"set operations over the boundary matrix", test_set_operations},
     });
     std::cout << cases << " witnessed cases checked against oracles\n";

@@ -21,6 +21,9 @@ struct CsvOptions {
     bool header = true;
 };
 
+// Throws invalid_argument for a delimiter CSV cannot use, a quote or a line break, so readers and writers accept the same options.
+void check_csv_options(const CsvOptions& options);
+
 // Fields are quoted only when they are an empty string or hold the delimiter, a quote, or a line break.
 // Doubles use the shortest form that reads back to the same value.
 // Streams the plan's rows to a new CSV file and returns the number of rows written.

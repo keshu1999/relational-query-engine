@@ -10,11 +10,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <new>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -208,6 +210,34 @@ void test_wide_records_stay_in_budget() {
     iterator->close();
 }
 
+void test_readers_and_writers_check_options_alike() {
+    // A path with an embedded NUL would open only its prefix, and a quote or line break cannot separate fields.
+    rqe::test::TemporaryDirectory directory;
+    const auto path = directory.path() / "data.csv";
+    write_file(path, "id,name,score,active\n1,a,2,true\n");
+    std::string with_nul = path.string();
+    with_nul.push_back('\0');
+    with_nul += "other.csv";
+    require_throws<std::invalid_argument>([&] { CsvScanPlan plan{schema(), std::filesystem::path{with_nul}}; },
+                                          "a CSV path with an embedded NUL was accepted");
+    ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+    const ScanPlan source{schema(), tricky_rows()};
+    for (const char delimiter : {'"', '\n', '\r'}) {
+        CsvOptions options;
+        options.delimiter = delimiter;
+        require_throws<std::invalid_argument>([&] { CsvScanPlan plan{schema(), path, options}; },
+                                              "the reader accepted an unusable delimiter");
+        std::ostringstream out;
+        require_throws<std::invalid_argument>([&] { (void)write_csv(source, out, context, options); },
+                                              "the stream writer accepted an unusable delimiter");
+        require(out.str().empty(), "the stream writer wrote before rejecting its delimiter");
+        require_throws<std::invalid_argument>([&] { (void)write_csv(source, directory.path() / "out.csv", context, options); },
+                                              "the file writer accepted an unusable delimiter");
+    }
+    require(std::distance(std::filesystem::directory_iterator{directory.path()}, std::filesystem::directory_iterator{}) == 1,
+            "a rejected writer left files behind");
+}
+
 void test_lifecycle_and_failed_writes() {
     rqe::test::TemporaryDirectory directory;
     const auto path = directory.path() / "data.csv";
@@ -243,6 +273,7 @@ int main() {
         {"line endings and options", test_line_endings_and_options},
         {"malformed input is rejected", test_malformed_input_is_rejected},
         {"wide records stay in budget", test_wide_records_stay_in_budget},
+        {"readers and writers check options alike", test_readers_and_writers_check_options_alike},
         {"lifecycle and failed writes", test_lifecycle_and_failed_writes},
     });
 }

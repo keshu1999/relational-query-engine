@@ -4,6 +4,7 @@
 #include "query_plans.hpp"
 
 #include "rqe/operator/filter.hpp"
+#include "rqe/operator/in_stream.hpp"
 #include "rqe/operator/merge_join.hpp"
 #include "rqe/operator/project.hpp"
 #include "rqe/operator/sort.hpp"
@@ -61,9 +62,10 @@ inline std::unique_ptr<Plan> witnessed_project(std::unique_ptr<Plan> child, cons
 
 // Witnesses a distinct or grouping that build places in a Sort or InStream, calling build with the grouping to run.
 // Witnessed, that grouping also computes the counts with_witness_counts adds, and a witnessed projection removes them afterwards.
+// A streamed witness also checks each group exactly, which needs an operator that emits each group right after its input, as InStream does.
 template <typename Build>
 std::unique_ptr<Plan> witnessed_grouping(std::unique_ptr<Plan> child, const QueryOptions& options, const SortKey& key,
-                                         const Grouping& grouping, Build&& build) {
+                                         const Grouping& grouping, Build&& build, bool streamed = false) {
     if (!options.witnessed) {
         return build(std::move(child), grouping);
     }
@@ -71,6 +73,7 @@ std::unique_ptr<Plan> witnessed_grouping(std::unique_ptr<Plan> child, const Quer
     const Grouping counted = with_witness_counts(input, grouping);
     const bool distinct = grouping.mode == Grouping::Mode::Distinct;
     auto check = distinct ? WitnessCheck::distinct(key) : WitnessCheck::grouping(key, counted.aggregates);
+    check.streamed = streamed;
     auto plan = witness_operator(std::move(child), options, std::move(check), [&](std::unique_ptr<Plan> operator_input) {
         return build(std::move(operator_input), counted);
     });
@@ -82,6 +85,24 @@ std::unique_ptr<Plan> witnessed_grouping(std::unique_ptr<Plan> child, const Quer
     std::vector<std::size_t> columns(requested);
     std::iota(columns.begin(), columns.end(), std::size_t{0});
     return witnessed_project(std::move(plan), options, columns);
+}
+
+// A distinct or grouping inside Sort, witnessed by its counts and filters.
+inline std::unique_ptr<Plan> witnessed_in_sort(std::unique_ptr<Plan> child, const QueryOptions& options,
+                                               const SortKey& key, const Grouping& grouping) {
+    return witnessed_grouping(std::move(child), options, key, grouping,
+                              [&](std::unique_ptr<Plan> input, const Grouping& run) {
+        return std::make_unique<SortPlan>(std::move(input), key, run);
+    });
+}
+
+// A distinct or grouping in InStream over input already sorted on key, witnessed exactly group by group.
+inline std::unique_ptr<Plan> witnessed_in_stream(std::unique_ptr<Plan> child, const QueryOptions& options,
+                                                 const SortKey& key, const Grouping& grouping) {
+    return witnessed_grouping(std::move(child), options, key, grouping,
+                              [&](std::unique_ptr<Plan> input, const Grouping& run) {
+        return std::make_unique<InStreamPlan>(std::move(input), key, run);
+    }, true);
 }
 
 // Places a MergeJoin between left and right input witnesses and a join output witness that share fresh state.

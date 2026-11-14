@@ -18,7 +18,15 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
+#include <variant>
+
+#if defined(_WIN32)
+#include <stdio.h>
+#else
+#include <sys/resource.h>
+#endif
 #include <vector>
 
 namespace rqe {
@@ -28,6 +36,22 @@ namespace {
 // Covers the budget's per-allocation header (24 bytes on this platform) with margin.
 constexpr std::size_t allocation_slack_bytes = 64;
 constexpr std::size_t minimum_buffer_bytes = 64;
+
+// Readers one merge may hold open: a quarter of the process's open-file limit after a reserve, so sorts running side by side and their writers still fit.
+// Each sort reads the limit when it opens, since a program may change it between executions.
+std::size_t descriptor_fan_in_limit() {
+    std::size_t descriptors = 1024;
+#if defined(_WIN32)
+    descriptors = static_cast<std::size_t>(std::max(0, _getmaxstdio()));
+#else
+    rlimit limits{};
+    if (getrlimit(RLIMIT_NOFILE, &limits) == 0 && limits.rlim_cur != RLIM_INFINITY) {
+        descriptors = static_cast<std::size_t>(limits.rlim_cur);
+    }
+#endif
+    constexpr std::size_t reserved = 16;
+    return std::max<std::size_t>(2, (descriptors > reserved ? descriptors - reserved : 0) / 4);
+}
 
 class RunReaderSource final : public MergeSource {
 public:
@@ -47,6 +71,29 @@ std::size_t path_charge_bytes(std::size_t path_length) noexcept {
 }
 
 using RunList = std::vector<RunDescriptor, BudgetAllocator<RunDescriptor>>;
+
+// Run files are created under the resolved directory, so a short symlink must not make their paths look cheaper than they are.
+// A directory that cannot be resolved is estimated as given, since a sort that never spills needs no directory at all.
+std::size_t resolved_directory_length(const std::filesystem::path& directory) {
+    std::error_code error;
+    const auto resolved = std::filesystem::weakly_canonical(directory, error);
+    return (error ? std::filesystem::absolute(directory) : resolved).native().size();
+}
+
+// Strings this long exceed the small-string buffer of every standard library tested, so they hold a separate allocation.
+constexpr std::size_t inline_string_limit = 32;
+
+// A lower bound on the budgeted bytes destroying a row frees: its value array and its long strings' buffers.
+std::size_t freed_bytes_lower_bound(const Row& row) {
+    std::size_t bytes = row.column_count() * sizeof(Value);
+    for (std::size_t i = 0; i < row.column_count(); i++) {
+        const auto* text = std::get_if<ValueString>(&row.value(i).storage());
+        if (text && text->size() > inline_string_limit) {
+            bytes += text->size() + 1;
+        }
+    }
+    return bytes;
+}
 
 // Sorted rows a sort still holds, followed by the runs that releasing memory moved their last rows into, newest first.
 class HeldRows {
@@ -77,19 +124,40 @@ public:
         return end_ - position_;
     }
 
-    // Writes the last count rows still in memory to a run read after the rest, then frees them.
-    RunMetrics spill_tail(std::size_t count, std::size_t buffer_bytes) {
-        // The list grows before the run is written, so a failed growth leaves the rows in memory.
-        if (tail_.size() == tail_.capacity()) {
-            tail_.reserve(std::max<std::size_t>(4, 2 * tail_.capacity()));
+    // The fewest rows from the end whose freed bytes, by the lower bound, reach target, or every row if none do, with their bound.
+    [[nodiscard]] std::pair<std::size_t, std::size_t> rows_freeing(std::size_t target) const {
+        std::size_t count = 0;
+        std::size_t bytes = 0;
+        while (count < memory_rows() && bytes < target) {
+            bytes += freed_bytes_lower_bound(rows_[end_ - 1 - count]);
+            count++;
         }
+        return {count, bytes};
+    }
+
+    // The memory a new tail run keeps for as long as the sort holds it: its path charge and any growth of the run list.
+    [[nodiscard]] std::size_t next_run_cost(std::size_t path_length) const noexcept {
+        const std::size_t growth = tail_.size() < tail_.capacity() ? 0 : next_capacity() - tail_.capacity();
+        return path_charge_bytes(path_length) + growth * sizeof(RunDescriptor);
+    }
+
+    // Writes the last count rows still in memory to a run read after the rest, then frees them.
+    // The run list grows only after the run is complete, so a failure at any step leaves the rows and the memory as they were.
+    RunMetrics spill_tail(std::size_t count, std::size_t buffer_bytes) {
         auto file = TempRunFile::create(context_.options().temporary_directory);
         auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
-        RunWriter writer(file, schema_, context_, buffer_bytes);
-        for (std::size_t i = end_ - count; i < end_; i++) {
-            writer.append(rows_[i]);
+        std::optional<RunFileInfo> info;
+        {
+            RunWriter writer(file, schema_, context_, buffer_bytes);
+            for (std::size_t i = end_ - count; i < end_; i++) {
+                writer.append(rows_[i]);
+            }
+            info = writer.finish();
         }
-        tail_.push_back(RunDescriptor{std::move(file), writer.finish(), std::move(charge)});
+        if (tail_.size() == tail_.capacity()) {
+            tail_.reserve(next_capacity());
+        }
+        tail_.push_back(RunDescriptor{std::move(file), *info, std::move(charge)});
         for (std::size_t i = end_ - count; i < end_; i++) {
             rows_[i] = Row{};
         }
@@ -99,6 +167,10 @@ public:
     }
 
 private:
+    [[nodiscard]] std::size_t next_capacity() const noexcept {
+        return std::max<std::size_t>(4, 2 * tail_.capacity());
+    }
+
     BudgetedRows& rows_;
     std::size_t position_ = 0;
     std::size_t end_;
@@ -139,6 +211,7 @@ public:
         }
 
         metrics_ = {};
+        descriptor_fan_in_ = descriptor_fan_in_limit();
         batch_largest_encoded_ = 0;
         largest_encoded_ = 0;
         batch_sorted_ = false;
@@ -153,7 +226,7 @@ public:
             io_buffer_bytes_ = io_buffer_bytes;
             const std::size_t headroom_bytes = large_budget ? 16384 : std::max<std::size_t>(limit / 8, 1);
             // Estimated until the first run file exists, with room for its name and resolved symlinks.
-            path_length_ = std::filesystem::absolute(context_.options().temporary_directory).native().size() + 64;
+            path_length_ = resolved_directory_length(context_.options().temporary_directory) + 64;
             // Reaching this many runs (descriptors worth an eighth of the budget) merges some early.
             run_limit_ = std::max<std::size_t>(4, limit / 8 / (sizeof(RunDescriptor) + path_charge_bytes(path_length_)));
 
@@ -257,15 +330,23 @@ public:
         failed_ = false;
     }
 
-    // Moves the last rows still held in memory to runs read after the rest, sizing each by what the previous one freed.
+    // Moves the last rows still held in memory to runs read after the rest, and returns the net bytes this freed.
+    // Each run keeps a little memory while the sort holds it, so a run must free at least twice that, which can exceed a small request.
     std::size_t release_memory(std::size_t bytes) override {
         if (!is_open_ || failed_ || !held_) {
             return 0;
         }
-        std::size_t freed = 0;
-        std::size_t row_bytes = decoded_row_bound(largest_encoded_);
-        while (freed < bytes && held_->memory_rows() > 0) {
-            const std::size_t count = std::min(held_->memory_rows(), (bytes - freed) / row_bytes + 1);
+        const std::size_t entry = context_.memory().remaining_bytes();
+        const auto net = [&] {
+            const std::size_t now = context_.memory().remaining_bytes();
+            return now > entry ? now - entry : 0;
+        };
+        while (net() < bytes && held_->memory_rows() > 0) {
+            const std::size_t cost = held_->next_run_cost(path_length_);
+            const auto [count, lower_bound] = held_->rows_freeing(std::max(bytes - net(), 2 * cost));
+            if (lower_bound < 2 * cost) {
+                break;
+            }
             const std::size_t before = context_.memory().remaining_bytes();
             const std::size_t needed = RunWriter::metadata_bytes(schema_, path_length_) + path_charge_bytes(path_length_) +
                                        staging_bytes(largest_encoded_) + allocation_slack_bytes;
@@ -280,14 +361,12 @@ public:
             } catch (const std::bad_alloc&) {
                 break;
             }
-            const std::size_t after = context_.memory().remaining_bytes();
-            if (after <= before) {
+            // A run that kept more than it freed means the estimates are off, so stop rather than make things worse.
+            if (context_.memory().remaining_bytes() <= before) {
                 break;
             }
-            freed += after - before;
-            row_bytes = std::max<std::size_t>(1, (after - before) / count);
         }
-        return freed;
+        return net();
     }
 
 private:
@@ -464,12 +543,17 @@ private:
         const std::size_t before = context_.memory().remaining_bytes();
         const auto first = static_cast<std::size_t>(std::min<std::uint64_t>(rows_.size(), metrics_.initial_run_rows));
         spill_rows(first, io_buffer_bytes, headroom_bytes);
+        // More runs than one merge may open need intermediate merges, which run without resident rows, so the rest spills as well.
+        // The resident rows themselves open no file, so they do not count against the limit.
+        if (!rows_.empty() && runs_.size() > descriptor_fan_in_) {
+            spill_rows(rows_.size(), io_buffer_bytes, headroom_bytes);
+        }
         if (!rows_.empty() && !final_merge_fits(io_buffer_bytes, headroom_bytes)) {
             // One more sorted prefix, sized by what each spilled row freed, makes room to merge every run with the rest.
             const std::size_t after = context_.memory().remaining_bytes();
             const std::size_t freed_per_row = after > before ? (after - before) / first : 0;
-            const auto cost = merge_cost(final_merge_buffer(io_buffer_bytes, headroom_bytes), headroom_bytes, false);
-            const std::size_t needed = cost.fixed + (runs_.size() + 1) * cost.per_reader + new_run_bytes();
+            const std::size_t buffer = final_merge_buffer(io_buffer_bytes, headroom_bytes);
+            const std::size_t needed = final_merge_bytes(runs_.size() + 1, buffer, headroom_bytes) + new_run_bytes();
             const std::size_t count = freed_per_row == 0 ? rows_.size() :
                                       (needed > after ? needed - after : 0) / freed_per_row + 1;
             spill_rows(std::min(count, rows_.size()), io_buffer_bytes, headroom_bytes);
@@ -478,6 +562,14 @@ private:
             }
         }
         metrics_.in_memory_rows = rows_.size();
+    }
+
+    // The free memory a final merge of runs inputs needs, the inverse of permitted_fan_in, where readers get half the spare memory unless the merge is two-way.
+    [[nodiscard]] std::size_t final_merge_bytes(std::size_t runs, std::size_t buffer_bytes,
+                                                std::size_t headroom_bytes) const {
+        const auto cost = merge_cost(buffer_bytes, headroom_bytes, false);
+        const std::size_t readers = runs <= 2 ? runs : 2 * runs;
+        return cost.fixed + readers * cost.per_reader + 1;
     }
 
     [[nodiscard]] bool final_merge_fits(std::size_t io_buffer_bytes, std::size_t headroom_bytes) const {
@@ -549,11 +641,9 @@ private:
             return 0;
         }
         const std::size_t fan_in = (remaining - cost.fixed) / cost.per_reader;
-        if (with_writer) {
-            return fan_in;
-        }
         // The final merge stays allocated while the consumer streams, so it takes half the spare memory, but never less than a two-way merge.
-        return std::max(std::min<std::size_t>(fan_in, 2), fan_in / 2);
+        const std::size_t by_memory = with_writer ? fan_in : std::max(std::min<std::size_t>(fan_in, 2), fan_in / 2);
+        return std::min(by_memory, descriptor_fan_in_);
     }
 
     // Picks the next contiguous window (tie order across runs is their position), sized so later merges use the full fan-in.
@@ -635,7 +725,8 @@ private:
     [[nodiscard]] std::size_t final_merge_buffer(std::size_t io_buffer_bytes, std::size_t headroom_bytes) const {
         std::size_t buffer = io_buffer_bytes;
         const std::size_t page_floor = std::min<std::size_t>(io_buffer_bytes, 16 * 1024);
-        while (buffer / 2 >= page_floor && permitted_fan_in(buffer, headroom_bytes, false) < runs_.size()) {
+        const std::size_t wanted = std::min(runs_.size(), descriptor_fan_in_);
+        while (buffer / 2 >= page_floor && permitted_fan_in(buffer, headroom_bytes, false) < wanted) {
             buffer /= 2;
         }
         return buffer;
@@ -714,6 +805,8 @@ private:
     std::size_t batch_largest_encoded_ = 0;
     std::size_t largest_encoded_ = 0;
     std::size_t path_length_ = 0;
+    // Readers one merge may open, read from the process limit when the sort opens.
+    std::size_t descriptor_fan_in_ = 2;
     // Budget in use once the child opened, so growth beyond it estimates the batch's bytes per row.
     std::size_t opened_used_ = 0;
     std::size_t run_limit_ = 4;

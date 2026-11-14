@@ -21,24 +21,11 @@ std::unique_ptr<Plan> make_query_6(std::unique_ptr<Plan> relation, const QueryOp
     const SortKey by_b{KeyColumn{column_b}};
     const Grouping count_distinct_a = Grouping::aggregate({Aggregate::count(column_a, "count_distinct_a")});
 
-    std::unique_ptr<Plan> distinct;
-    if (options.placement == Placement::InSort) {
-        distinct = witnessed_grouping(std::move(relation), options, by_b_a, Grouping::distinct(),
-                                      [&](std::unique_ptr<Plan> input, const Grouping& grouping) {
-            return std::make_unique<SortPlan>(std::move(input), by_b_a, grouping);
-        });
-    } else {
-        auto sorted = witnessed_sort(std::move(relation), options, by_b_a);
-        distinct = witnessed_grouping(std::move(sorted), options, by_b_a, Grouping::distinct(),
-                                      [&](std::unique_ptr<Plan> input, const Grouping& grouping) {
-            return std::make_unique<InStreamPlan>(std::move(input), by_b_a, grouping);
-        });
-    }
+    auto distinct = options.placement == Placement::InSort
+        ? witnessed_in_sort(std::move(relation), options, by_b_a, Grouping::distinct())
+        : witnessed_in_stream(witnessed_sort(std::move(relation), options, by_b_a), options, by_b_a, Grouping::distinct());
     // Rows sorted on (B, A) are also sorted on B, so the counting InStream needs no second sort.
-    return witnessed_grouping(std::move(distinct), options, by_b, count_distinct_a,
-                              [&](std::unique_ptr<Plan> input, const Grouping& grouping) {
-        return std::make_unique<InStreamPlan>(std::move(input), by_b, grouping);
-    });
+    return witnessed_in_stream(std::move(distinct), options, by_b, count_distinct_a);
 }
 
 }

@@ -25,8 +25,8 @@ public:
     // Safe before open(), after a failed open(), and when already closed.
     virtual void close() = 0;
 
-    // Moves up to bytes of memory this subtree holds between next() calls to temporary storage, without changing its results, so operators beside it can use the memory.
-    // Returns the bytes freed, which may fall short.
+    // Moves memory this subtree holds between next() calls to temporary storage, without changing its results, so operators beside it can use the memory.
+    // Returns the net bytes freed, after any bookkeeping the move keeps, which may fall short of the request or exceed it.
     // By default an iterator holds nothing and frees nothing.
     virtual std::size_t release_memory(std::size_t /*bytes*/) { return 0; }
 };
