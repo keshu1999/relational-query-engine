@@ -147,6 +147,76 @@ add_custom_target(run-demo-run
     VERBATIM
 )
 
+# An in-memory sort at the full budget, the six key distributions with a compound key, and the sweep at the full budget, which is quickest in a Release build.
+add_custom_target(run-sort-in-memory
+    COMMAND $<TARGET_FILE:rqe_driver> sort 1000 100000000
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+set(distribution_commands)
+foreach(distribution IN ITEMS random ascending descending duplicates constant nulls)
+    list(APPEND distribution_commands COMMAND $<TARGET_FILE:rqe_driver> sort 50000 1048576 ${distribution} compound)
+endforeach()
+add_custom_target(run-sort-distributions
+    ${distribution_commands}
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+add_custom_target(run-sort-sweep-full
+    COMMAND $<TARGET_FILE:rqe_driver> sort-sweep 100000000 random single 700000
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+
+# Every join mode over the employees and departments, and the set operations over two years of office cities.
+set(join_commands)
+foreach(mode IN ITEMS inner left right full left-semi right-semi left-anti right-anti)
+    list(APPEND join_commands
+         COMMAND ${CMAKE_COMMAND} -E echo "== ${mode} join"
+         COMMAND $<TARGET_FILE:rqe_driver> run --input "${PROJECT_SOURCE_DIR}/examples/data/employees.csv"
+                 --schema "id:int64,name:string,dept:string?,salary:double?"
+                 --join "${PROJECT_SOURCE_DIR}/examples/data/departments.csv" --join-schema "dept:string,floor:int64"
+                 --on "dept = dept" --mode ${mode})
+endforeach()
+add_custom_target(run-demo-joins
+    ${join_commands}
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+set(set_commands)
+foreach(mode IN ITEMS intersect union except)
+    list(APPEND set_commands
+         COMMAND ${CMAKE_COMMAND} -E echo "== ${mode}"
+         COMMAND $<TARGET_FILE:rqe_driver> run --input "${PROJECT_SOURCE_DIR}/examples/data/offices_2025.csv"
+                 --schema "city:string" --join "${PROJECT_SOURCE_DIR}/examples/data/offices_2026.csv"
+                 --join-schema "city:string" --mode ${mode})
+endforeach()
+add_custom_target(run-demo-set-ops
+    ${set_commands}
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+
+# The example queries on generated data under budgets small enough that every sort spills and merges.
+add_custom_target(run-queries-spill
+    COMMAND $<TARGET_FILE:rqe_driver> query-1 4000 32768
+    COMMAND $<TARGET_FILE:rqe_driver> query-2 4000 32768
+    COMMAND $<TARGET_FILE:rqe_driver> query-3 4000 32768
+    COMMAND $<TARGET_FILE:rqe_driver> query-4 4000 65536
+    COMMAND $<TARGET_FILE:rqe_driver> query-5 in-sort 20000 65536
+    COMMAND $<TARGET_FILE:rqe_driver> query-5 in-stream 20000 65536
+    COMMAND $<TARGET_FILE:rqe_driver> query-6 in-sort 20000 65536
+    COMMAND $<TARGET_FILE:rqe_driver> query-6 in-stream 20000 65536
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+
 foreach(query IN ITEMS 1 2 3 4)
     add_custom_target(run-query-${query}
         COMMAND $<TARGET_FILE:rqe_driver> query-${query}

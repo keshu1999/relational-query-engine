@@ -123,9 +123,15 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | `make test-boundaries` | Every operator over the boundary-input matrix |
 | `make test-queries`, `make test-query-1` ... `test-query-6` | The example queries' tests, together or one at a time |
 | `make test-storage`, `make test-driver` | Codec, run files, and result writing. Driver commands and exit codes |
+| `make sort-in-memory` | Sort 1,000 rows at the full budget, entirely in memory |
 | `make sort-spill`, `make sort-sweep` | Sort 20,000 rows under 64 KiB. Sweep the sort's boundaries at 1 MiB |
+| `make sort-sweep-full` | Sweep at the full 100 MB budget up to 700,000 rows. Run it with `BUILD_DIR=out/release BUILD_TYPE=Release`, about 15 seconds |
+| `make sort-distributions` | Sort 50,000 rows in 1 MiB for each key distribution, with a compound key |
 | `make query-1` ... `make query-6` | Run each example query on its sample data |
+| `make queries-spill` | Run every example query on generated data under budgets small enough that every sort spills |
 | `make demo-run` | Group the example employees CSV by department |
+| `make demo-joins` | Run all eight join modes over the example employees and departments |
+| `make demo-set-ops` | Run intersect, union, and except over `examples/data/offices_2025.csv` and `offices_2026.csv` |
 | `make demo-scan`, `demo-sort`, `demo-witness`, `demo-file-sort` | The twenty-row and file demonstrations |
 
 - `make help` lists all targets.
