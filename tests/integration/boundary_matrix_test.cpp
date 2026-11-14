@@ -30,8 +30,8 @@
 #include <variant>
 #include <vector>
 
-// Runs every operator through its witnesses over the rubric's boundary inputs and checks each result against an independent oracle.
-// Sizes cover the slide sizes and, per key distribution, the largest in-memory input, one row on either side, and the single-merge boundary.
+// Runs every operator through its witnesses over boundary inputs and checks each result against an independent oracle.
+// Sizes cover small fixed sizes and, per key distribution, the largest in-memory input, one row on either side, and the single-merge boundary.
 
 namespace {
 
