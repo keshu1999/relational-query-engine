@@ -351,6 +351,51 @@ void test_seeded_sizes_and_comparison_bound() {
     }
 }
 
+// Rows built from keys, with each row's position as its ID.
+std::vector<Row> rows_with_keys(const std::vector<std::int64_t>& keys) {
+    std::vector<Row> rows;
+    for (std::size_t i = 0; i < keys.size(); i++) {
+        rows.push_back(Row{{Value{keys[i]}, Value{static_cast<std::int64_t>(i)}}});
+    }
+    return rows;
+}
+
+// Sorted and strictly reversed input are one ordered stretch each, so sorting them takes one comparison per row after the first.
+void test_presorted_input_takes_linear_comparisons() {
+    for (const bool reversed : {false, true}) {
+        std::vector<std::int64_t> keys;
+        for (std::int64_t i = 0; i < 1000; i++) {
+            keys.push_back(reversed ? -i : i);
+        }
+        auto rows = rows_with_keys(keys);
+        check_against_standard(integer_schema(), SortKey{KeyColumn{0}}, rows);
+        ExecutionStats stats{};
+        const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
+        stable_merge_sort(rows, comparator);
+        require(stats.row_comparisons == keys.size() - 1, "presorted input took more than one comparison per row");
+    }
+}
+
+// A few ordered stretches keep equal keys in input order, whether they rise with ties, fall strictly, or arrive in reverse block order.
+// The fourth input's second stretch ends on the first one's smallest key, and the fifth repeats one key inside a falling stretch.
+void test_ordered_stretches_stay_stable() {
+    std::vector<std::vector<std::int64_t>> inputs(5);
+    for (std::int64_t block = 0; block < 4; block++) {
+        for (std::int64_t i = 0; i < 160; i++) {
+            inputs[0].push_back(i / 8);
+            inputs[1].push_back(159 - i);
+            inputs[2].push_back((3 - block) * 160 + i);
+        }
+    }
+    for (std::int64_t i = 0; i < 640; i++) {
+        inputs[3].push_back(i < 320 ? 160 + i : i < 481 ? i - 320 : i - 481);
+        inputs[4].push_back(639 - i + (i > 320));
+    }
+    for (const auto& keys : inputs) {
+        check_against_standard(integer_schema(), SortKey{KeyColumn{0}}, rows_with_keys(keys));
+    }
+}
+
 void test_late_compound_key_failure_preserves_rows() {
     check_invalid_input_unchanged(integer_schema(),
         SortKey{KeyColumn{0}, KeyColumn{1}}, {
@@ -514,6 +559,8 @@ int main() {
         {"NULLs, NaNs, infinities and signed zeros", test_nulls_and_special_doubles},
         {"comparison statistics", test_comparison_statistics},
         {"seeded sizes and comparison bound", test_seeded_sizes_and_comparison_bound},
+        {"presorted input takes linear comparisons", test_presorted_input_takes_linear_comparisons},
+        {"ordered stretches stay stable", test_ordered_stretches_stay_stable},
         {"late compound-key failure preserves rows", test_late_compound_key_failure_preserves_rows},
         {"wrong width preserves rows", test_wrong_width_preserves_rows},
         {"invalid non-key column preserves rows", test_invalid_non_key_column_preserves_rows},

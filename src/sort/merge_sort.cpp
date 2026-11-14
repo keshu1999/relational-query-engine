@@ -1,5 +1,7 @@
 #include "rqe/sort/merge_sort.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
 #include <utility>
@@ -71,6 +73,71 @@ void sort_range(
     merge_ranges(rows, scratch, begin, middle, end, comparator);
 }
 
+// A batch with at most this many ordered stretches merges them pairwise, so sorted input costs one comparison per row.
+constexpr std::size_t max_natural_runs = 64;
+
+using RunEnds = std::array<std::size_t, max_natural_runs>;
+
+// Finds the maximal ordered stretches from the front and returns how many there are, or zero once there are more than limit.
+// A strictly descending stretch holds no equal keys, so reversing it in place keeps the sort stable.
+template <typename RowVector>
+std::size_t find_natural_runs(RowVector& rows, std::size_t count, const RowComparator& comparator, RunEnds& ends,
+                              std::size_t limit) {
+    std::size_t runs = 0;
+    std::size_t begin = 0;
+    while (begin < count) {
+        if (runs == limit) {
+            return 0;
+        }
+        std::size_t end = begin + 1;
+        if (end < count && comparator.compare(rows[begin], rows[end]) > 0) {
+            for (end++; end < count && comparator.compare(rows[end - 1], rows[end]) > 0; end++) {
+            }
+            std::reverse(rows.begin() + static_cast<std::ptrdiff_t>(begin), rows.begin() + static_cast<std::ptrdiff_t>(end));
+        } else {
+            for (end = std::min(end + 1, count); end < count && comparator.compare(rows[end - 1], rows[end]) <= 0; end++) {
+            }
+        }
+        ends[runs++] = end;
+        begin = end;
+    }
+    return runs;
+}
+
+// Merges two adjacent sorted stretches, first checking whether they are already in order or entirely in reverse order.
+// Moving the right stretch in front is stable only when its every key is strictly smaller, so equal keys never swap.
+template <typename RowVector>
+void merge_adjacent(RowVector& rows, RowVector& scratch, std::size_t begin, std::size_t middle, std::size_t end,
+                    const RowComparator& comparator) {
+    if (comparator.compare(rows[middle - 1], rows[middle]) <= 0) {
+        return;
+    }
+    if (comparator.compare(rows[end - 1], rows[begin]) < 0) {
+        std::rotate(rows.begin() + static_cast<std::ptrdiff_t>(begin), rows.begin() + static_cast<std::ptrdiff_t>(middle),
+                    rows.begin() + static_cast<std::ptrdiff_t>(end));
+        return;
+    }
+    merge_ranges(rows, scratch, begin, middle, end, comparator);
+}
+
+// Merges neighboring stretches in rounds, always left before right, until one remains.
+template <typename RowVector>
+void merge_natural_runs(RowVector& rows, RowVector& scratch, RunEnds& ends, std::size_t runs,
+                        const RowComparator& comparator) {
+    while (runs > 1) {
+        std::size_t merged = 0;
+        std::size_t begin = 0;
+        for (std::size_t i = 0; i < runs; i += 2) {
+            if (i + 1 < runs) {
+                merge_adjacent(rows, scratch, begin, ends[i], ends[i + 1], comparator);
+            }
+            ends[merged++] = ends[std::min(i + 1, runs - 1)];
+            begin = ends[merged - 1];
+        }
+        runs = merged;
+    }
+}
+
 template <typename RowVector>
 void stable_merge_sort_impl(RowVector& rows, std::size_t count, const RowComparator& comparator) {
     // Validate before any row moves, because a late comparison failure could discard rows already moved into scratch.
@@ -84,6 +151,13 @@ void stable_merge_sort_impl(RowVector& rows, std::size_t count, const RowCompara
 
     RowVector scratch(count, rows.get_allocator());
 
+    // The scan stops once stretches outnumber one per 64 rows (between 2 and 64), about two comparisons per stretch on random keys, and the ordinary merge sort runs.
+    RunEnds ends{};
+    const std::size_t limit = std::clamp<std::size_t>(count / 64, 2, max_natural_runs);
+    if (const std::size_t runs = find_natural_runs(rows, count, comparator, ends, limit); runs > 0) {
+        merge_natural_runs(rows, scratch, ends, runs, comparator);
+        return;
+    }
     sort_range(rows, scratch, 0, count, comparator);
 }
 

@@ -314,6 +314,87 @@ void test_external_sort_skewed_row_sizes() {
     }
 }
 
+// Sorts keys with indexed payloads under a budget, checks order and tie order against a stable sort, and returns the metrics.
+SortMetrics sort_keys_externally(const std::vector<std::int64_t>& keys, const std::string& label, std::size_t budget) {
+    Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
+    std::vector<Row> rows;
+    ExpectedRows expected;
+    for (std::size_t i = 0; i < keys.size(); i++) {
+        std::string payload(200, 'p');
+        const auto digits = std::to_string(i);
+        payload.replace(0, digits.size(), digits);
+        expected.emplace_back(keys[i], payload);
+        rows.push_back(Row{{Value{keys[i]}, Value{payload}}});
+    }
+    std::stable_sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    rqe::test::TemporaryDirectory directory;
+    SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(rows)), SortKey{KeyColumn{0}}};
+    ExecutionContext context{ExecutionOptions{budget, directory.path().string(), 42, false}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row output;
+    for (const auto& [key, payload] : expected) {
+        require(iterator->next(output), (label + ": sort ended early").c_str());
+        const auto* stored = std::get_if<ValueString>(&output.value(1).storage());
+        require(std::get<std::int64_t>(output.value(0).storage()) == key && stored != nullptr &&
+                std::string_view{stored->data(), stored->size()} == payload,
+                (label + ": rows are out of order or ties lost their input order").c_str());
+    }
+    require(!iterator->next(output), (label + ": sort emitted extra rows").c_str());
+    require(context.stats().bytes_written > 0, (label + ": input did not spill").c_str());
+    const SortMetrics metrics = context.stats().sort_metrics.back();
+    iterator->close();
+    output = Row{};
+    require(context.memory().used_bytes() == 0, (label + ": sort leaked memory").c_str());
+    return metrics;
+}
+
+// Runs found in key order are read back to back as one merge input, rising or falling.
+// Past the runs whose descriptors fit in an eighth of the budget, runs merge early, and a merge inside one chain keeps it whole.
+// Falling keys with ties and turns in direction must keep the output exact at every size, wherever a run boundary splits a group of ties.
+void test_presorted_runs_chain() {
+    struct Scenario { std::int64_t rows; std::size_t budget; bool merges_early; };
+    for (const auto& scenario : {Scenario{1500, 65536, false}, Scenario{3000, 16384, true}}) {
+        for (const bool falling : {false, true}) {
+            std::vector<std::int64_t> keys;
+            for (std::int64_t i = 0; i < scenario.rows; i++) {
+                keys.push_back(falling ? scenario.rows - i : i);
+            }
+            const std::string label = std::string{falling ? "falling " : "rising "} + std::to_string(scenario.rows);
+            const auto metrics = sort_keys_externally(keys, label, scenario.budget);
+            require(metrics.initial_run_count >= 8 && metrics.final_fan_in == 1,
+                    (label + " runs were not read as one chain").c_str());
+            require(scenario.merges_early ? metrics.intermediate_merge_count > 0 :
+                                            metrics.intermediate_merge_count == 0 &&
+                                            metrics.chained_runs + 1 == metrics.initial_run_count,
+                    (label + " runs merged on the wrong side of the descriptor limit").c_str());
+        }
+    }
+    // Just past the fit, rows still in memory outnumber those written, so the last spill cuts through them and can split a group of ties.
+    for (std::int64_t count = 129; count <= 300; count++) {
+        for (const std::int64_t group : {3, 7}) {
+            std::vector<std::int64_t> keys;
+            for (std::int64_t i = 0; i < count; i++) {
+                keys.push_back((count - i) / group);
+            }
+            sort_keys_externally(keys, "falling in groups of " + std::to_string(group) + " at " + std::to_string(count) + " rows",
+                                 65536);
+        }
+    }
+    for (std::int64_t count = 200; count <= 900; count += 70) {
+        std::vector<std::vector<std::int64_t>> inputs(3);
+        for (std::int64_t i = 0; i < count; i++) {
+            inputs[0].push_back((count - i) / 3);
+            inputs[1].push_back(i < count / 2 ? count - 2 * i : 2 * i - count);
+            inputs[2].push_back(i < count / 2 ? 2 * i : 2 * (count - i));
+        }
+        const std::string size = " at " + std::to_string(count) + " rows";
+        sort_keys_externally(inputs[0], "falling in threes" + size, 16384);
+        sort_keys_externally(inputs[1], "valley" + size, 16384);
+        sort_keys_externally(inputs[2], "peak" + size, 16384);
+    }
+}
+
 void test_oversized_rows_fail_before_merging() {
     // Rows near a fifth of the budget leave no guaranteed two-way merge, so planning rejects them before any merge starts.
     rqe::test::TemporaryDirectory directory;
@@ -742,6 +823,7 @@ int main() {
         {"external sort spills, merges and reopens", test_external_sort_spills_merges_and_reopens},
         {"external sort duplicate and constant keys", test_external_sort_duplicate_and_constant_keys},
         {"external sort skewed row sizes", test_external_sort_skewed_row_sizes},
+        {"presorted runs chain", test_presorted_runs_chain},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"spilling grows with the excess", test_spilling_grows_with_the_excess},

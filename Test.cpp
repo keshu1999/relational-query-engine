@@ -255,6 +255,7 @@ void print_sort_metrics(std::ostream& output, const rqe::ExecutionStats& stats) 
     list("intermediate_fan_ins", metrics.intermediate_merges, [](const auto& merge) { return merge.fan_in; });
     list("intermediate_run_rows", metrics.intermediate_merges, [](const auto& merge) { return merge.produced.rows; });
     output << "final_fan_in=" << metrics.final_fan_in << '\n'
+           << "chained_runs=" << metrics.chained_runs << '\n'
            << "merge_buffer_bytes=" << metrics.merge_buffer_bytes << '\n';
 }
 

@@ -347,8 +347,15 @@ std::optional<std::uint64_t> largest_within(std::uint64_t cap, const std::functi
     return high;
 }
 
+// Keys that arrive already in order, so the sort's runs form one chain read as a single merge input.
+// A constant first column with a varying second column is not in order on the compound key.
+bool presorted(Shape shape, bool compound) {
+    return shape == Shape::Ascending || shape == Shape::Descending || (shape == Shape::Constant && !compound);
+}
+
 struct Boundaries {
     std::uint64_t fit = 0;
+    // The largest input merged in one step, or for keys presorted in both forms, which never need a second pass, the largest size checked.
     std::uint64_t single_merge = 0;
 };
 
@@ -364,8 +371,14 @@ Boundaries find_boundaries(Shape shape, const std::filesystem::path& directory) 
     boundaries.fit = largest_holding(1, [&](std::uint64_t rows) {
         return execute(*plain_sort(shape, rows, key), directory).sorts.back().initial_run_count == 0;
     });
+    if (presorted(shape, true)) {
+        boundaries.single_merge = 8 * boundaries.fit;
+        return boundaries;
+    }
+    // A constant first column is ordered alone, so its merge boundary comes from the compound key that is not.
+    const SortKey merge_key = make_key(presorted(shape, false));
     boundaries.single_merge = largest_holding(boundaries.fit + 1, [&](std::uint64_t rows) {
-        return execute(*plain_sort(shape, rows, key), directory).sorts.back().intermediate_merge_count == 0;
+        return execute(*plain_sort(shape, rows, merge_key), directory).sorts.back().intermediate_merge_count == 0;
     });
     return boundaries;
 }
@@ -432,7 +445,8 @@ void test_sort_distinct_and_grouping() {
     const auto options = witnessed();
     for (const auto shape : shapes) {
         const auto boundaries = find_boundaries(shape, directory.path());
-        std::cout << shape_name(shape) << ": in memory up to " << boundaries.fit << " rows, one merge step up to "
+        std::cout << shape_name(shape) << ": in memory up to " << boundaries.fit << " rows, "
+                  << (presorted(shape, true) ? "one chained merge input checked up to " : "one merge step up to ")
                   << boundaries.single_merge << " rows\n";
         for (const auto rows : matrix_sizes(boundaries)) {
             for (const bool compound : {false, true}) {
@@ -465,8 +479,12 @@ void test_sort_distinct_and_grouping() {
                     if (rows == boundaries.single_merge && !compound) {
                         require(metrics.intermediate_merge_count == 0, "input within one merge step merged twice");
                     }
-                    if (rows == boundaries.single_merge + 1 && !compound) {
+                    if (rows == boundaries.single_merge + 1 && !compound && !presorted(shape, false)) {
                         require(metrics.intermediate_merge_count > 0, "input beyond one merge step merged once");
+                    }
+                    if (presorted(shape, compound)) {
+                        require(metrics.intermediate_merge_count == 0 && metrics.final_fan_in <= 1,
+                                "presorted runs were merged instead of read as one chain");
                     }
                 });
                 check_case("Sort distinct " + name, [&] {
@@ -564,13 +582,17 @@ void test_merge_levels_change_once() {
     for (const auto shape : shapes) {
         const auto boundaries = find_boundaries(shape, directory.path());
         for (const bool compound : {false, true}) {
+            // Keys presorted in both forms have no single-merge boundary, so their sizes stop at twice the fit, where others reach theirs.
+            const std::uint64_t last = presorted(shape, true) ? 2 * boundaries.fit : boundaries.single_merge;
             check_case(std::string{"Sort merge levels "} + shape_name(shape) + (compound ? " compound" : " single"), [&] {
-                for (std::uint64_t rows = 1; rows <= boundaries.single_merge; rows++) {
+                for (std::uint64_t rows = 1; rows <= last; rows++) {
                     const auto outcome = execute(*plain_sort(shape, rows, make_key(compound)), directory.path());
                     const auto& metrics = outcome.sorts.back();
                     require((metrics.initial_run_count > 0) == (rows > boundaries.fit),
                             "a sort spilled on the wrong side of its fit");
                     require(metrics.intermediate_merge_count == 0, "a sort merged twice below its single-merge boundary");
+                    require(!presorted(shape, compound) || metrics.final_fan_in <= 1,
+                            "presorted runs were merged instead of read as one chain");
                 }
             });
         }
@@ -625,6 +647,24 @@ void test_in_sort_grouping_boundaries() {
                 const auto fit = largest_within(cap, [&](std::uint64_t rows) {
                     return run(rows).sorts.back().initial_run_count == 0;
                 });
+                if (presorted(shape, compound) && !few_keys) {
+                    // Groups of presorted keys arrive in order, so their runs form one chain and never need a second merge pass.
+                    std::cout << name << ": in memory up to " << fit.value_or(0) << " rows, one chained merge input beyond\n";
+                    check_case(name + " presorted chain", [&] {
+                        require(fit.has_value(), "a grouping over many presorted keys never spilled");
+                        for (const auto rows : {*fit, *fit + 1, 4 * *fit}) {
+                            const auto outcome = run(rows);
+                            const auto& metrics = outcome.sorts.back();
+                            require(outcome.rows == grouping_oracle(shape, rows, key, distinct),
+                                    "presorted grouping differs from the oracle");
+                            require((metrics.initial_run_count > 0) == (rows > *fit),
+                                    "presorted grouping spilled on the wrong side of its fit");
+                            require(metrics.intermediate_merge_count == 0 && metrics.final_fan_in <= 1,
+                                    "presorted grouping runs were merged instead of read as one chain");
+                        }
+                    });
+                    continue;
+                }
                 std::optional<std::uint64_t> single;
                 if (!few_keys) {
                     single = largest_within(16 * sort_boundaries.single_merge, [&](std::uint64_t rows) {

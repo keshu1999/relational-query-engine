@@ -192,6 +192,46 @@ private:
     HeldRows& rows_;
 };
 
+// Runs already in key order, read one after another as a single merge input, with the rows still in memory before or after them.
+class ChainSource final : public MergeSource {
+public:
+    using Indexes = std::vector<std::size_t, BudgetAllocator<std::size_t>>;
+
+    ChainSource(const RunList& runs, Indexes order, HeldRows* front, HeldRows* back, const Schema& schema,
+                ExecutionContext& context, std::size_t buffer_bytes)
+        : runs_(runs), order_(std::move(order)), front_(front), back_(back), schema_(schema), context_(context),
+          buffer_bytes_(buffer_bytes) {}
+
+    bool next(Row& output) override {
+        if (front_ && front_->next(output)) {
+            return true;
+        }
+        front_ = nullptr;
+        while (position_ < order_.size()) {
+            if (!reader_) {
+                reader_.emplace(runs_[order_[position_]].file.path(), schema_, context_, buffer_bytes_);
+            }
+            if (reader_->next(output)) {
+                return true;
+            }
+            reader_.reset();
+            position_++;
+        }
+        return back_ && back_->next(output);
+    }
+
+private:
+    const RunList& runs_;
+    Indexes order_;
+    HeldRows* front_;
+    HeldRows* back_;
+    const Schema& schema_;
+    ExecutionContext& context_;
+    std::size_t buffer_bytes_;
+    std::size_t position_ = 0;
+    std::optional<RunReader> reader_;
+};
+
 // With a reducer, stored, spilled and merged rows are intermediate rows, finalized on output.
 class SortIterator final : public Iterator {
 public:
@@ -200,6 +240,7 @@ public:
         : child_(std::move(child)),
           reducer_(std::move(reducer)),
           schema_(std::move(schema)),
+          key_(key),
           comparator_(schema_, std::move(key), context.stats()),
           context_(context),
           rows_(BudgetAllocator<Row>{context.memory()}),
@@ -215,6 +256,7 @@ public:
         batch_largest_encoded_ = 0;
         largest_encoded_ = 0;
         batch_sorted_ = false;
+        descending_arrival_ = false;
         try {
             child_->open();
             opened_used_ = context_.memory().used_bytes();
@@ -438,6 +480,10 @@ private:
         if (batch_sorted_) {
             return;
         }
+        // Before the first run, a newest row below the batch's first tells a grouping that input falls, so it spills from the top.
+        if (reducer_ && runs_.empty() && rows_.size() > 1) {
+            descending_arrival_ = comparator_.compare(rows_.back(), rows_.front()) < 0;
+        }
         stable_merge_sort(rows_, comparator_);
         if (reducer_) {
             collapse_sorted_batch();
@@ -490,15 +536,23 @@ private:
     }
 
     // Spills the first count rows, which hold their keys' earliest rows in the batch, so later runs and resident rows keep ties in input order.
-    void spill_rows(std::size_t count, std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
+    // With from_top it spills the largest sorted rows instead, which keeps a descending chain unbroken.
+    void spill_rows(std::size_t count, std::size_t io_buffer_bytes, std::size_t headroom_bytes, bool from_top = false) {
         if (count == 0) {
             return;
         }
-        if (reducer_ || count == rows_.size()) {
+        if (reducer_ || count == rows_.size() || from_top) {
             sort_batch();
             count = std::min(count, rows_.size());
+            from_top = from_top || (reducer_ && count < rows_.size() && top_continues_chain(count));
         } else if (!batch_sorted_) {
             stable_merge_sort(rows_, count, comparator_);
+        }
+        // Equal keys stay on one side of the cut, so the rows left in memory stay strictly below the run, as a descending chain needs.
+        std::size_t begin = from_top ? rows_.size() - count : 0;
+        while (begin > 0 && from_top && comparator_.compare(rows_[begin - 1], rows_[begin]) == 0) {
+            begin--;
+            count++;
         }
         // Grow the run list before sizing the writer buffer from what remains.
         if (runs_.size() == runs_.capacity()) {
@@ -512,16 +566,25 @@ private:
             buffer /= 2;
         }
 
+        // The run's first and last rows are copied before anything changes, so a failed copy leaves the sort as it was.
+        const RunLink link = link_to_newest(rows_[begin], rows_[begin + count - 1]);
+        Row first = key_row(rows_[begin]);
+        Row last = key_row(rows_[begin + count - 1]);
+
         auto file = TempRunFile::create(context_.options().temporary_directory);
         path_length_ = file.path().native().size();
         auto charge = context_.memory().reserve(path_charge_bytes(path_length_));
         RunWriter writer(file, schema_, context_, buffer);
 
-        for (std::size_t i = 0; i < count; i++) {
+        for (std::size_t i = begin; i < begin + count; i++) {
             writer.append(rows_[i]);
         }
 
         runs_.emplace_back(std::move(file), writer.finish(), std::move(charge));
+        runs_.back().link = link;
+        chain_direction_ = link;
+        newest_first_ = std::move(first);
+        newest_last_ = std::move(last);
         const auto& info = runs_.back().info;
         metrics_.record_initial_run({info.row_count, info.encoded_bytes});
         if (count == rows_.size()) {
@@ -529,7 +592,8 @@ private:
             batch_sorted_ = false;
             release_rows();
         } else {
-            rows_.erase(rows_.begin(), rows_.begin() + static_cast<std::ptrdiff_t>(count));
+            const auto first_spilled = rows_.begin() + static_cast<std::ptrdiff_t>(begin);
+            rows_.erase(first_spilled, first_spilled + static_cast<std::ptrdiff_t>(count));
         }
         if (runs_.size() >= run_limit_) {
             merge_early(run_limit_ / 2, io_buffer_bytes, headroom_bytes);
@@ -540,25 +604,32 @@ private:
     // As many of them spill as runs already hold, so a sort far beyond memory keeps none while its consumer and siblings run.
     void finish_run_formation(std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
         sort_batch();
+        // Rows that continue the newest chain as they are can stay in memory and be read with it, so spilling them would only add writes.
+        if (!rows_.empty() && resident_place() != ResidentPlace::Apart && final_merge_fits(io_buffer_bytes, headroom_bytes)) {
+            metrics_.in_memory_rows = rows_.size();
+            return;
+        }
+        // Rows that would sit before a descending chain spill from the top, so the run and what stays in memory both continue it.
+        const bool from_top = resident_place() == ResidentPlace::Before;
         const std::size_t before = context_.memory().remaining_bytes();
         const auto first = static_cast<std::size_t>(std::min<std::uint64_t>(rows_.size(), metrics_.initial_run_rows));
-        spill_rows(first, io_buffer_bytes, headroom_bytes);
+        spill_rows(first, io_buffer_bytes, headroom_bytes, from_top);
         // More runs than one merge may open need intermediate merges, which run without resident rows, so the rest spills as well.
         // The resident rows themselves open no file, so they do not count against the limit.
-        if (!rows_.empty() && runs_.size() > descriptor_fan_in_) {
-            spill_rows(rows_.size(), io_buffer_bytes, headroom_bytes);
+        if (!rows_.empty() && merge_inputs() > descriptor_fan_in_) {
+            spill_rows(rows_.size(), io_buffer_bytes, headroom_bytes, from_top);
         }
         if (!rows_.empty() && !final_merge_fits(io_buffer_bytes, headroom_bytes)) {
             // One more sorted prefix, sized by what each spilled row freed, makes room to merge every run with the rest.
             const std::size_t after = context_.memory().remaining_bytes();
             const std::size_t freed_per_row = after > before ? (after - before) / first : 0;
             const std::size_t buffer = final_merge_buffer(io_buffer_bytes, headroom_bytes);
-            const std::size_t needed = final_merge_bytes(runs_.size() + 1, buffer, headroom_bytes) + new_run_bytes();
+            const std::size_t needed = final_merge_bytes(merge_inputs() + 1, buffer, headroom_bytes) + new_run_bytes();
             const std::size_t count = freed_per_row == 0 ? rows_.size() :
                                       (needed > after ? needed - after : 0) / freed_per_row + 1;
-            spill_rows(std::min(count, rows_.size()), io_buffer_bytes, headroom_bytes);
+            spill_rows(std::min(count, rows_.size()), io_buffer_bytes, headroom_bytes, from_top);
             if (!rows_.empty() && !final_merge_fits(io_buffer_bytes, headroom_bytes)) {
-                spill_rows(rows_.size(), io_buffer_bytes, headroom_bytes);
+                spill_rows(rows_.size(), io_buffer_bytes, headroom_bytes, from_top);
             }
         }
         metrics_.in_memory_rows = rows_.size();
@@ -574,7 +645,7 @@ private:
 
     [[nodiscard]] bool final_merge_fits(std::size_t io_buffer_bytes, std::size_t headroom_bytes) const {
         return permitted_fan_in(final_merge_buffer(io_buffer_bytes, headroom_bytes), headroom_bytes, false) >=
-               runs_.size();
+               merge_inputs();
     }
 
     [[nodiscard]] std::size_t new_run_bytes() const noexcept {
@@ -707,6 +778,19 @@ private:
         }
         RunDescriptor merged{std::move(file), writer.finish(), std::move(charge)};
         metrics_.record_intermediate_merge({width, {merged.info.row_count, merged.info.encoded_bytes}});
+        // A window inside one chain merges into a run with the same ends, so the chain survives.
+        // Otherwise the merged run's ends are unknown, and the chains around it are cut.
+        const bool one_chain = std::all_of(runs_.begin() + static_cast<std::ptrdiff_t>(begin + 1),
+                                           runs_.begin() + static_cast<std::ptrdiff_t>(begin + width),
+                                           [](const RunDescriptor& run) { return run.link != RunLink::None; });
+        merged.link = one_chain ? runs_[begin].link : RunLink::None;
+        if (!one_chain) {
+            if (begin + width < runs_.size()) {
+                runs_[begin + width].link = RunLink::None;
+            } else {
+                forget_newest();
+            }
+        }
 
         const auto first = runs_.begin() + static_cast<std::ptrdiff_t>(begin);
         runs_.erase(first, first + static_cast<std::ptrdiff_t>(width));
@@ -725,7 +809,7 @@ private:
     [[nodiscard]] std::size_t final_merge_buffer(std::size_t io_buffer_bytes, std::size_t headroom_bytes) const {
         std::size_t buffer = io_buffer_bytes;
         const std::size_t page_floor = std::min<std::size_t>(io_buffer_bytes, 16 * 1024);
-        const std::size_t wanted = std::min(runs_.size(), descriptor_fan_in_);
+        const std::size_t wanted = std::min(merge_inputs(), descriptor_fan_in_);
         while (buffer / 2 >= page_floor && permitted_fan_in(buffer, headroom_bytes, false) < wanted) {
             buffer /= 2;
         }
@@ -744,7 +828,8 @@ private:
             throw std::bad_alloc();
         }
 
-        if (runs_.size() > final_fan_in) {
+        if (merge_inputs() > final_fan_in) {
+            forget_chains();
             while (buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, true) < 2) {
                 buffer /= 2;
             }
@@ -763,18 +848,43 @@ private:
             }
         }
 
-        metrics_.final_fan_in = runs_.size() + (rows_.empty() ? 0 : 1);
         metrics_.merge_buffer_bytes = buffer;
-        std::vector<std::unique_ptr<MergeSource>> sources;
-        sources.reserve(metrics_.final_fan_in);
-        for (const auto& run : runs_) {
-            sources.push_back(std::make_unique<RunReaderSource>(
-                run.file.path(), schema_, context_, buffer));
-        }
         if (!rows_.empty()) {
             held_ = std::make_unique<HeldRows>(rows_, schema_, context_);
+        }
+        const ResidentPlace place = held_ ? resident_place() : ResidentPlace::Apart;
+        HeldRows* resident = place == ResidentPlace::Apart ? nullptr : held_.get();
+        const bool resident_first = place == ResidentPlace::Before;
+        // Chains go in order of their first run, which is also the order of their tied rows.
+        std::vector<std::unique_ptr<MergeSource>> sources;
+        sources.reserve(merge_inputs() + 1);
+        for (std::size_t begin = 0; begin < runs_.size();) {
+            std::size_t end = begin + 1;
+            while (end < runs_.size() && runs_[end].link != RunLink::None) {
+                end++;
+            }
+            const bool newest = end == runs_.size();
+            if (end - begin == 1 && !(newest && resident)) {
+                sources.push_back(std::make_unique<RunReaderSource>(runs_[begin].file.path(), schema_, context_, buffer));
+            } else {
+                ChainSource::Indexes order{BudgetAllocator<std::size_t>{context_.memory()}};
+                order.reserve(end - begin);
+                const bool descending = end - begin > 1 && runs_[begin + 1].link == RunLink::Before;
+                for (std::size_t i = 0; i < end - begin; i++) {
+                    order.push_back(descending ? end - 1 - i : begin + i);
+                }
+                HeldRows* front = newest && resident && resident_first ? resident : nullptr;
+                HeldRows* back = newest && resident && !resident_first ? resident : nullptr;
+                sources.push_back(std::make_unique<ChainSource>(runs_, std::move(order), front, back, schema_, context_,
+                                                                buffer));
+            }
+            metrics_.chained_runs += end - begin - 1;
+            begin = end;
+        }
+        if (held_ && !resident) {
             sources.push_back(std::make_unique<HeldRowsSource>(*held_));
         }
+        metrics_.final_fan_in = sources.size();
         merge_ = std::make_unique<LoserTree>(std::move(sources), comparator_, context_.memory());
     }
 
@@ -787,11 +897,91 @@ private:
     void release_runs() noexcept {
         RunList empty{runs_.get_allocator()};
         runs_.swap(empty);
+        forget_newest();
+    }
+
+    // A copy of the row's key columns alone, NULL elsewhere, since key comparisons read nothing else and wide rows would cost memory.
+    [[nodiscard]] Row key_row(const Row& row) const {
+        RowStorage values{BudgetAllocator<Value>{context_.memory()}};
+        values.reserve(row.column_count());
+        for (std::size_t i = 0; i < row.column_count(); i++) {
+            values.push_back(Value::null(schema_.column(i).type));
+        }
+        for (const auto& column : key_) {
+            values[column.index] = row.value(column.index).clone(context_.memory());
+        }
+        return Row::from_storage(std::move(values));
+    }
+
+    void forget_newest() noexcept {
+        newest_first_.reset();
+        newest_last_.reset();
+        chain_direction_ = RunLink::None;
+    }
+
+    // How a new run with these first and last rows continues the newest run's chain, keeping one direction per chain.
+    // Equal keys may continue upward, because the newer run's rows come after the older run's, but never downward.
+    // A grouping's sorted batch spills its largest rows when they continue a descending chain that its smallest rows would not continue upward.
+    [[nodiscard]] bool top_continues_chain(std::size_t count) const {
+        if (!newest_first_) {
+            return descending_arrival_;
+        }
+        return link_to_newest(rows_[rows_.size() - count], rows_.back()) == RunLink::Before &&
+               link_to_newest(rows_.front(), rows_[count - 1]) != RunLink::After;
+    }
+
+    [[nodiscard]] RunLink link_to_newest(const Row& first, const Row& last) const {
+        if (!newest_first_) {
+            return RunLink::None;
+        }
+        if (chain_direction_ != RunLink::Before && comparator_.compare(*newest_last_, first) <= 0) {
+            return RunLink::After;
+        }
+        if (chain_direction_ != RunLink::After && comparator_.compare(last, *newest_first_) < 0) {
+            return RunLink::Before;
+        }
+        return RunLink::None;
+    }
+
+    enum class ResidentPlace {
+        Apart,
+        After,
+        Before
+    };
+
+    // Where the sorted rows still in memory, which are the newest, can join the newest chain: after it going up, or strictly before it going down.
+    [[nodiscard]] ResidentPlace resident_place() const {
+        if (rows_.empty() || !newest_first_) {
+            return ResidentPlace::Apart;
+        }
+        if (chain_direction_ != RunLink::Before && comparator_.compare(*newest_last_, rows_.front()) <= 0) {
+            return ResidentPlace::After;
+        }
+        if (chain_direction_ != RunLink::After && comparator_.compare(rows_.back(), *newest_first_) < 0) {
+            return ResidentPlace::Before;
+        }
+        return ResidentPlace::Apart;
+    }
+
+    // Inputs the final merge needs for the runs alone, counting each chain as one.
+    [[nodiscard]] std::size_t merge_inputs() const noexcept {
+        return static_cast<std::size_t>(std::count_if(runs_.begin(), runs_.end(), [](const RunDescriptor& run) {
+            return run.link == RunLink::None;
+        }));
+    }
+
+    // Too many chains for one merge pass means intermediate merges, which combine runs by position, so every run becomes its own input.
+    void forget_chains() noexcept {
+        for (auto& run : runs_) {
+            run.link = RunLink::None;
+        }
+        forget_newest();
     }
 
     std::unique_ptr<Iterator> child_;
     std::shared_ptr<const GroupReducer> reducer_;
     Schema schema_;
+    SortKey key_;
     RowComparator comparator_;
     ExecutionContext& context_;
     BudgetedRows rows_;
@@ -805,6 +995,10 @@ private:
     std::size_t batch_largest_encoded_ = 0;
     std::size_t largest_encoded_ = 0;
     std::size_t path_length_ = 0;
+    // The newest run's first and last rows and its chain's direction, so the next run can tell whether it continues the chain.
+    std::optional<Row> newest_first_;
+    std::optional<Row> newest_last_;
+    RunLink chain_direction_ = RunLink::None;
     // Readers one merge may open, read from the process limit when the sort opens.
     std::size_t descriptor_fan_in_ = 2;
     // Budget in use once the child opened, so growth beyond it estimates the batch's bytes per row.
@@ -812,6 +1006,8 @@ private:
     std::size_t run_limit_ = 4;
     std::size_t io_buffer_bytes_ = minimum_buffer_bytes;
     bool batch_sorted_ = false;
+    // Whether a grouping's input fell within its first batch, which decides the end of the sorted batch its first run takes.
+    bool descending_arrival_ = false;
     bool failed_ = false;
     bool is_open_ = false;
 };

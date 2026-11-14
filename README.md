@@ -55,23 +55,25 @@ Sort, query, and file commands report the sort's measurements. An abridged examp
 
 ```text
 rows_output=2000
-row_comparisons=20830
-comparisons_per_log2_factorial=1.09327
+row_comparisons=20940
+comparisons_per_log2_factorial=1.09904
 log2_input_factorial=19053
 in_memory_rows=0
 initial_runs=16
-initial_run_rows=36,36,72,144,157,157,156,157,157,156,153,153,153,152,151,10
+initial_run_rows=36,36,72,144,155,155,155,156,155,154,152,151,151,151,149,28
 summed_run_rows=2000
 summed_run_bytes=166373
 intermediate_merges=2
 intermediate_fan_ins=5,9
 final_fan_in=4
-peak_accounted_bytes=59388
-bytes_written=366505
+chained_runs=0
+peak_accounted_bytes=59667
+bytes_written=366750
 PASS: sort
 ```
 
 - `in_memory_rows` counts rows that were sorted and merged without ever being written.
+- `chained_runs` counts runs the final merge read straight after another run, because their keys already followed in order, and `final_fan_in` counts such a chain as one input.
 - Queries report their last sort in detail and count every sort's runs in `all_sorts_initial_runs`.
 - `sort-sweep` prints one table row per input size, with runs, rows written, merges, and comparisons per log2(N!).
 - `sort-sweep` searches for each boundary with unwitnessed sorts and witnesses every table row. A boundary beyond `MAX_ROWS` (default 200,000) is reported as `at least MAX_ROWS`, and its neighboring rows are left out of the table.
@@ -258,6 +260,14 @@ Sort admits rows while the remaining budget covers the row, sort scratch space, 
 
 Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. Fan-in is also capped at a quarter of the process's open-file limit, less a reserve of sixteen and read when each sort opens, so several sorts can merge at once without running out of descriptors, and further merge passes cover the rest. Resident rows open no file and do not count. Each run descriptor is charged for its full path, so at budgets of a few tens of KiB a long temporary directory path leaves room for fewer runs before early merging starts and raises the bytes written. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
 
+### Adaptive Sorting
+
+Input that arrives in key order, rising or falling, costs little at both levels. Before sorting a batch, the in-memory sort scans it for ordered stretches and reverses the strictly falling ones in place, which keeps ties in input order because such a stretch holds no equal keys. If it finds at most one per 64 rows (at least 2 and at most 64), it merges neighboring stretches instead of sorting from scratch, so a sorted or reversed batch takes one comparison per row. Otherwise the scan stops as soon as the stretches outnumber that limit, which on random keys costs about two comparisons per stretch, and the ordinary merge sort runs.
+
+Each new run is compared with the run before it. A run whose first key is at or above the previous run's last key, or whose last key is strictly below the previous run's first key, extends that run's chain, and a chain keeps one direction. The final merge reads a chain as one input, run after run, in run order when it rises and in reverse when it falls, so its runs are never merged with each other. The strict test for falling chains means equal keys never sit in two runs read out of input order. Rows still in memory at the end join a chain they continue. When they belong before a falling chain, the largest of them spill first, with every row tied to the cut, so the rest still continue it. Distinct and grouping inside Sort spill from whichever end of their sorted batch continues the chain. Only the key columns of each run's first and last rows are kept, so long strings outside the key cost no memory.
+
+Presorted input beyond memory therefore needs no intermediate merge and a final merge of one input. With `Test.exe sort 200000 1048576 ascending`, the sort takes 200,000 comparisons instead of 2,221,919, skips the merge pass, and writes 19.7 MB instead of 32.6 MB, while random keys pay 0.2% more comparisons for the scans. A merge of a contiguous window inside one chain keeps the chain whole, and when chains outnumber the final fan-in they are dropped and the runs merge as usual. Run descriptors still share an eighth of the budget, so at budgets of a few tens of KiB a long presorted input reaches that limit and its runs merge early like any others.
+
 ### Grouping and Duplicate Removal
 
 Grouping moves rows through three formats:
@@ -306,6 +316,7 @@ The boundary-input matrix (`make test-boundaries`) runs Sort, duplicate removal 
 - sizes 0, 1, 2, 3, 7, 10, 29, 100, 576, and 1000
 - the largest input sorted entirely in memory, plus one row less and one row more (no runs at the fit, a spill just past it)
 - the largest input merged in one step and one row more (an intermediate merge just past it), with every size up to it checked to merge in one step
+- ascending, descending, and constant keys, whose runs must form one chain read as a single merge input with no intermediate merge, in Sort and in in-sort distinct and grouping
 - random, ascending, descending, duplicate-heavy, constant, and partly NULL keys
 - a single-column key and a compound key that mixes ascending NULLs-first and descending NULLs-last columns, with NULLs in both
 - join inputs that are empty, single rows, small, at the memory fit, and beyond it
@@ -377,6 +388,7 @@ ctest --test-dir build-asan --output-on-failure
 - Size-aware intermediate merges: When runs outnumber the final fan-in, the smallest contiguous runs merge first, sized so every later merge uses the full fan-in
 - Adaptive I/O buffers: Buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass
 - Early merging: Once run descriptors would take an eighth of the budget, Sort merges runs during run formation
+- Adaptive sorting: Ordered stretches in a batch merge without a full sort, and runs that arrive in key order, rising or falling, are read back to back as one merge input, so presorted input takes one comparison per row in memory and no merge pass beyond it
 - In-sort aggregation: Tied keys collapse in memory before any spill and again in every merge, so a grouping whose result fits in memory never writes a run
 - Cooperative memory: A finished sort moves the rows it holds to temporary storage when a sibling needs the memory, and a merge join keeps half the budget for its right input
 - Spilling join groups: A many-to-many key group that outgrows memory is replayed from a run file instead of failing
@@ -396,7 +408,6 @@ ctest --test-dir build-asan --output-on-failure
 - asynchronous read-ahead with forecasting for merge inputs
 - offset-value coding for cheaper key comparisons
 - cache-sized runs merged into memory-sized runs
-- adaptive sorting that exploits pre-sorted input
 - hash join as an alternative to merge join
 - merge sorting across memory, SSD, and HDD tiers
 - arithmetic expressions in conditions and projections

@@ -38,8 +38,10 @@ struct SortMetrics {
     std::uint64_t initial_run_rows = 0;
     std::uint64_t initial_run_bytes = 0;
     std::uint64_t intermediate_merge_count = 0;
-    // Inputs of the final merge, counting the rows still in memory as one.
+    // Inputs of the final merge, counting the rows still in memory as one and a chain of runs already in key order as one.
     std::size_t final_fan_in = 0;
+    // Runs the final merge read straight after another run of the same chain instead of merging them.
+    std::size_t chained_runs = 0;
     std::size_t merge_buffer_bytes = 0;
 
     void record_initial_run(const RunMetrics& run);
