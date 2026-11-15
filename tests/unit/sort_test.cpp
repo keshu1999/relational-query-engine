@@ -315,12 +315,17 @@ void test_external_sort_skewed_row_sizes() {
 }
 
 // Sorts keys with indexed payloads under a budget, checks order and tie order against a stable sort, and returns the metrics.
-SortMetrics sort_keys_externally(const std::vector<std::int64_t>& keys, const std::string& label, std::size_t budget) {
+SortMetrics sort_keys_externally(
+    const std::vector<std::int64_t>& keys,
+    const std::string& label,
+    std::size_t budget,
+    std::size_t payload_bytes = 200
+) {
     Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
     std::vector<Row> rows;
     ExpectedRows expected;
     for (std::size_t i = 0; i < keys.size(); i++) {
-        std::string payload(200, 'p');
+        std::string payload(payload_bytes, 'p');
         const auto digits = std::to_string(i);
         payload.replace(0, digits.size(), digits);
         expected.emplace_back(keys[i], payload);
@@ -346,7 +351,73 @@ SortMetrics sort_keys_externally(const std::vector<std::int64_t>& keys, const st
     iterator->close();
     output = Row{};
     require(context.memory().used_bytes() == 0, (label + ": sort leaked memory").c_str());
+    require(context.memory().peak_bytes() <= budget, (label + ": sort exceeded its budget").c_str());
+    require(std::filesystem::is_empty(directory.path()), (label + ": sort left run files behind").c_str());
     return metrics;
+}
+
+// Sorts rows whose string key is width bytes, cycling through 23 leading letters or rising, and checks every key byte, row identity and cleanup.
+SortMetrics sort_string_keys(std::size_t budget, std::size_t width, int count, bool rising) {
+    const std::string label = "string keys of " + std::to_string(width) + " bytes under " + std::to_string(budget);
+    Schema schema{{{"key", DataType::String}, {"id", DataType::Int64}}};
+    std::vector<Row> rows;
+    std::vector<std::pair<std::string, std::int64_t>> expected;
+    for (int i = 0; i < count; i++) {
+        std::string key(width, 'x');
+        const auto digits = std::to_string(1000000 + i);
+        rising ? key.replace(0, digits.size(), digits) : key.replace(0, 1, 1, static_cast<char>('a' + i % 23));
+        expected.emplace_back(key, i);
+        rows.push_back(Row{{Value{key}, Value{std::int64_t{i}}}});
+    }
+    std::stable_sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    rqe::test::TemporaryDirectory directory;
+    SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(rows)), SortKey{KeyColumn{0}}};
+    ExecutionContext context{ExecutionOptions{budget, directory.path().string(), 42, false}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row output;
+    for (const auto& [key, id] : expected) {
+        require(iterator->next(output), (label + ": sort ended early").c_str());
+        const auto& stored = std::get<ValueString>(output.value(0).storage());
+        require(std::string_view{stored.data(), stored.size()} == key && std::get<std::int64_t>(output.value(1).storage()) == id,
+                (label + ": rows are out of order, changed or lost their input order").c_str());
+    }
+    require(!iterator->next(output), (label + ": sort emitted extra rows").c_str());
+    const SortMetrics metrics = context.stats().sort_metrics.back();
+    iterator->close();
+    output = Row{};
+    require(context.memory().used_bytes() == 0, (label + ": sort leaked memory").c_str());
+    require(context.memory().peak_bytes() <= budget, (label + ": sort exceeded its budget").c_str());
+    require(std::filesystem::is_empty(directory.path()), (label + ": sort left run files behind").c_str());
+    return metrics;
+}
+
+// Wide keys and wide rows sort under the budgets that sufficed before chaining, which stops for them instead of crowding the batch.
+// Presorted inputs show the switch: wide keys or rows that few fit in memory are not chained, while narrow ones still are.
+void test_chaining_gives_way_to_wide_keys_and_rows() {
+    const std::vector<std::pair<std::size_t, std::size_t>> cases = {
+        {16384, 1500}, {16384, 1750}, {24576, 3000},
+        {32768, 4000}, {49152, 6000}, {65536, 8000},
+        {131072, 16000}
+    };
+    for (const auto& [budget, width] : cases) {
+        sort_string_keys(budget, width, 500, false);
+    }
+    sort_string_keys(1048576, 8000, 3000, false);
+    const auto wide_keys = sort_string_keys(65536, 8000, 500, true);
+    require(wide_keys.initial_run_count > 1 && wide_keys.chained_runs == 0, "presorted wide keys were chained");
+    // Keys of 3,000 bytes still leave sixteen rows room in 64 KiB, but four copies would take more than an eighth of it.
+    const auto copy_bound_keys = sort_string_keys(65536, 3000, 500, true);
+    require(copy_bound_keys.initial_run_count > 1 && copy_bound_keys.chained_runs == 0,
+            "presorted keys too costly to copy were chained");
+    const auto narrow_keys = sort_string_keys(65536, 40, 20000, true);
+    require(narrow_keys.chained_runs > 0 && narrow_keys.final_fan_in == 1, "presorted narrow string keys were not chained");
+    std::vector<std::int64_t> rising;
+    for (std::int64_t i = 0; i < 300; i++) {
+        rising.push_back(i);
+    }
+    const auto wide_rows = sort_keys_externally(rising, "rising keys with wide rows", 16384, 1500);
+    require(wide_rows.initial_run_count > 1 && wide_rows.chained_runs == 0, "presorted rows too wide to chain were chained");
 }
 
 // Runs found in key order are read back to back as one merge input, rising or falling.
@@ -824,6 +895,7 @@ int main() {
         {"external sort duplicate and constant keys", test_external_sort_duplicate_and_constant_keys},
         {"external sort skewed row sizes", test_external_sort_skewed_row_sizes},
         {"presorted runs chain", test_presorted_runs_chain},
+        {"chaining gives way to wide keys and rows", test_chaining_gives_way_to_wide_keys_and_rows},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"spilling grows with the excess", test_spilling_grows_with_the_excess},

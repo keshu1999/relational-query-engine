@@ -193,23 +193,23 @@ private:
 };
 
 // Runs already in key order, read one after another as a single merge input, with the rows still in memory before or after them.
+// A chain is the runs from first on, read in reverse when its keys fall, so it allocates nothing beyond its one reader.
 class ChainSource final : public MergeSource {
 public:
-    using Indexes = std::vector<std::size_t, BudgetAllocator<std::size_t>>;
-
-    ChainSource(const RunList& runs, Indexes order, HeldRows* front, HeldRows* back, const Schema& schema,
-                ExecutionContext& context, std::size_t buffer_bytes)
-        : runs_(runs), order_(std::move(order)), front_(front), back_(back), schema_(schema), context_(context),
-          buffer_bytes_(buffer_bytes) {}
+    ChainSource(const RunList& runs, std::size_t first, std::size_t count, bool falling, HeldRows* front, HeldRows* back,
+                const Schema& schema, ExecutionContext& context, std::size_t buffer_bytes)
+        : runs_(runs), first_(first), count_(count), falling_(falling), front_(front), back_(back), schema_(schema),
+          context_(context), buffer_bytes_(buffer_bytes) {}
 
     bool next(Row& output) override {
         if (front_ && front_->next(output)) {
             return true;
         }
         front_ = nullptr;
-        while (position_ < order_.size()) {
+        while (position_ < count_) {
             if (!reader_) {
-                reader_.emplace(runs_[order_[position_]].file.path(), schema_, context_, buffer_bytes_);
+                const std::size_t index = falling_ ? first_ + count_ - 1 - position_ : first_ + position_;
+                reader_.emplace(runs_[index].file.path(), schema_, context_, buffer_bytes_);
             }
             if (reader_->next(output)) {
                 return true;
@@ -222,7 +222,9 @@ public:
 
 private:
     const RunList& runs_;
-    Indexes order_;
+    std::size_t first_;
+    std::size_t count_;
+    bool falling_;
     HeldRows* front_;
     HeldRows* back_;
     const Schema& schema_;
@@ -257,6 +259,8 @@ public:
         largest_encoded_ = 0;
         batch_sorted_ = false;
         descending_arrival_ = false;
+        track_chains_ = true;
+        largest_key_bytes_ = 0;
         try {
             child_->open();
             opened_used_ = context_.memory().used_bytes();
@@ -284,6 +288,13 @@ public:
                 const std::size_t scratch_bytes = (rows_.size() + 1) * sizeof(Row);
                 const std::size_t encoded = RowCodec::encoded_size(row, schema_);
                 const std::size_t batch_largest_encoded = std::max(batch_largest_encoded_, encoded);
+                largest_key_bytes_ = std::max(largest_key_bytes_, key_string_bytes(row));
+                // Chaining keeps two key copies and makes two more per spill, which may take at most an eighth of the budget.
+                // It pays off when runs hold many rows, so it also stops once sixteen of the widest rows no longer fit in memory.
+                if (track_chains_ && (4 * key_copy_bytes(largest_key_bytes_) > limit / 8 ||
+                                      16 * decoded_row_bound(batch_largest_encoded) > limit)) {
+                    stop_tracking();
+                }
                 // A lone row only needs the smallest writer buffer, because a spill shrinks the buffer to fit.
                 const std::size_t writer_bytes = (rows_.empty() ? minimum_buffer_bytes : io_buffer_bytes) +
                                                  new_run_bytes();
@@ -301,6 +312,11 @@ public:
                         continue;
                     }
                     if (rows_.empty()) {
+                        // Chaining is optional, so its kept keys and reserved copies give way before the input is rejected.
+                        if (track_chains_) {
+                            stop_tracking();
+                            continue;
+                        }
                         throw std::bad_alloc();
                     }
                     // Collapsing tied keys in memory lets the batch keep growing, so a grouping whose result fits in memory never spills.
@@ -554,22 +570,30 @@ private:
             begin--;
             count++;
         }
-        // Grow the run list before sizing the writer buffer from what remains.
+        // Grow the run list before sizing the writer buffer from what remains, after chaining gives way if the growth would not fit.
         if (runs_.size() == runs_.capacity()) {
-            runs_.reserve(std::max(std::min<std::size_t>(16, run_limit_ + 1), 2 * runs_.capacity()));
+            const std::size_t capacity = std::max(std::min<std::size_t>(16, run_limit_ + 1), 2 * runs_.capacity());
+            make_room(capacity * sizeof(RunDescriptor) + allocation_slack_bytes);
+            runs_.reserve(capacity);
         }
 
-        // A large incoming row may hold part of the writer's reserved buffer, so the buffer shrinks to fit.
+        // Chaining copies the run's first and last keys only if the writer still gets its smallest buffer, so admission reserves nothing for them.
         const std::size_t needed = staging_bytes(batch_largest_encoded_) + allocation_slack_bytes + new_run_bytes();
+        make_room(2 * key_copy_bytes(largest_key_bytes_) + minimum_buffer_bytes + needed);
+        // The run's first and last keys are copied before anything changes, so a failed copy leaves the sort as it was.
+        const RunLink link = track_chains_ ? link_to_newest(rows_[begin], rows_[begin + count - 1]) : RunLink::None;
+        std::optional<Row> first;
+        std::optional<Row> last;
+        if (track_chains_) {
+            first = key_row(rows_[begin]);
+            last = key_row(rows_[begin + count - 1]);
+        }
+
+        // A large incoming row or the key copies may hold part of the writer's reserved buffer, so the buffer shrinks to fit.
         std::size_t buffer = io_buffer_bytes;
         while (buffer > minimum_buffer_bytes && context_.memory().remaining_bytes() < buffer + needed) {
             buffer /= 2;
         }
-
-        // The run's first and last rows are copied before anything changes, so a failed copy leaves the sort as it was.
-        const RunLink link = link_to_newest(rows_[begin], rows_[begin + count - 1]);
-        Row first = key_row(rows_[begin]);
-        Row last = key_row(rows_[begin + count - 1]);
 
         auto file = TempRunFile::create(context_.options().temporary_directory);
         path_length_ = file.path().native().size();
@@ -582,9 +606,11 @@ private:
 
         runs_.emplace_back(std::move(file), writer.finish(), std::move(charge));
         runs_.back().link = link;
-        chain_direction_ = link;
-        newest_first_ = std::move(first);
-        newest_last_ = std::move(last);
+        if (track_chains_) {
+            chain_direction_ = link;
+            newest_first_ = std::move(first);
+            newest_last_ = std::move(last);
+        }
         const auto& info = runs_.back().info;
         metrics_.record_initial_run({info.row_count, info.encoded_bytes});
         if (count == rows_.size()) {
@@ -604,11 +630,6 @@ private:
     // As many of them spill as runs already hold, so a sort far beyond memory keeps none while its consumer and siblings run.
     void finish_run_formation(std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
         sort_batch();
-        // Rows that continue the newest chain as they are can stay in memory and be read with it, so spilling them would only add writes.
-        if (!rows_.empty() && resident_place() != ResidentPlace::Apart && final_merge_fits(io_buffer_bytes, headroom_bytes)) {
-            metrics_.in_memory_rows = rows_.size();
-            return;
-        }
         // Rows that would sit before a descending chain spill from the top, so the run and what stays in memory both continue it.
         const bool from_top = resident_place() == ResidentPlace::Before;
         const std::size_t before = context_.memory().remaining_bytes();
@@ -653,6 +674,7 @@ private:
     }
 
     // Merges runs during run formation to bound the charged descriptors.
+    // Each merge takes the window that rewrites the fewest bytes per run it removes, so similar small runs merge before a large one is rewritten.
     // It is best-effort, since siblings may hold the memory a merge needs.
     void merge_early(std::size_t target, std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
         std::size_t buffer = io_buffer_bytes;
@@ -664,9 +686,43 @@ private:
             if (fan_in < 2) {
                 return;
             }
-            const auto [begin, width] = choose_window(fan_in, target);
+            const auto [begin, width] = choose_early_window(fan_in);
             merge_window(begin, width, buffer);
         }
+    }
+
+    // The contiguous window of two to fan_in runs with the fewest bytes per run removed.
+    // A window that always had to reach a fixed width would take in the last merged run again and again, rewriting it every time.
+    [[nodiscard]] std::pair<std::size_t, std::size_t> choose_early_window(std::size_t fan_in) const {
+        std::size_t best_begin = 0;
+        std::size_t best_width = 2;
+        std::uint64_t best_bytes = runs_[0].info.file_bytes + runs_[1].info.file_bytes;
+        for (std::size_t width = 2; width <= std::min(fan_in, runs_.size()); width++) {
+            std::uint64_t total = 0;
+            for (std::size_t i = 0; i < width; i++) {
+                total += runs_[i].info.file_bytes;
+            }
+            for (std::size_t begin = 0; begin + width <= runs_.size(); begin++) {
+                if (begin > 0) {
+                    total += runs_[begin + width - 1].info.file_bytes;
+                    total -= runs_[begin - 1].info.file_bytes;
+                }
+                if (smaller_ratio(total, width - 1, best_bytes, best_width - 1)) {
+                    best_begin = begin;
+                    best_width = width;
+                    best_bytes = total;
+                }
+            }
+        }
+        return {best_begin, best_width};
+    }
+
+    // Whether a / b < c / d, exactly for any 64-bit totals, since the divisors are fan-ins whose products stay small.
+    [[nodiscard]] static bool smaller_ratio(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) noexcept {
+        if (a / b != c / d) {
+            return a / b < c / d;
+        }
+        return (a % b) * d < (c % d) * b;
     }
 
     // Budget charge of the buffer that encodes or decodes one row of this wire size.
@@ -744,15 +800,27 @@ private:
     }
 
     void merge_window(std::size_t begin, std::size_t width, std::size_t io_buffer_bytes) {
+        // A window inside one chain merges into a run with the same ends, so the chain survives.
+        // Otherwise the merged run's ends are unknown, and the chains around it are cut.
+        const bool one_chain = width > 1 && std::all_of(runs_.begin() + static_cast<std::ptrdiff_t>(begin + 1),
+                                                        runs_.begin() + static_cast<std::ptrdiff_t>(begin + width),
+                                                        [](const RunDescriptor& run) { return run.link != RunLink::None; });
         auto file = TempRunFile::create(context_.options().temporary_directory);
         auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
         RunWriter writer(file, schema_, context_, io_buffer_bytes);
         {
+            // The runs of one chain are already in order with each other, so they are copied back to back without comparisons.
             std::vector<std::unique_ptr<MergeSource>> sources;
-            sources.reserve(width);
-            for (std::size_t i = begin; i < begin + width; i++) {
-                sources.push_back(std::make_unique<RunReaderSource>(
-                    runs_[i].file.path(), schema_, context_, io_buffer_bytes));
+            if (one_chain) {
+                const bool falling = runs_[begin + 1].link == RunLink::Before;
+                sources.push_back(std::make_unique<ChainSource>(runs_, begin, width, falling, nullptr, nullptr, schema_,
+                                                                context_, io_buffer_bytes));
+            } else {
+                sources.reserve(width);
+                for (std::size_t i = begin; i < begin + width; i++) {
+                    sources.push_back(std::make_unique<RunReaderSource>(
+                        runs_[i].file.path(), schema_, context_, io_buffer_bytes));
+                }
             }
             LoserTree tree{std::move(sources), comparator_, context_.memory()};
             Row row;
@@ -778,11 +846,6 @@ private:
         }
         RunDescriptor merged{std::move(file), writer.finish(), std::move(charge)};
         metrics_.record_intermediate_merge({width, {merged.info.row_count, merged.info.encoded_bytes}});
-        // A window inside one chain merges into a run with the same ends, so the chain survives.
-        // Otherwise the merged run's ends are unknown, and the chains around it are cut.
-        const bool one_chain = std::all_of(runs_.begin() + static_cast<std::ptrdiff_t>(begin + 1),
-                                           runs_.begin() + static_cast<std::ptrdiff_t>(begin + width),
-                                           [](const RunDescriptor& run) { return run.link != RunLink::None; });
         merged.link = one_chain ? runs_[begin].link : RunLink::None;
         if (!one_chain) {
             if (begin + width < runs_.size()) {
@@ -818,6 +881,9 @@ private:
 
     // Resident rows remain only when every run merges with them in one step, so intermediate merges arise only without them.
     void start_merge(std::size_t io_buffer_bytes, std::size_t headroom_bytes) {
+        // The kept keys only place the resident rows, so they are freed before the merge plans its memory.
+        ResidentPlace place = rows_.empty() ? ResidentPlace::Apart : resident_place();
+        forget_newest();
         std::size_t buffer = final_merge_buffer(io_buffer_bytes, headroom_bytes);
         // Below the floor buffers shrink only as far as a two-way merge needs.
         while (rows_.empty() && buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, false) < 2) {
@@ -830,6 +896,7 @@ private:
 
         if (merge_inputs() > final_fan_in) {
             forget_chains();
+            place = ResidentPlace::Apart;
             while (buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, true) < 2) {
                 buffer /= 2;
             }
@@ -852,7 +919,6 @@ private:
         if (!rows_.empty()) {
             held_ = std::make_unique<HeldRows>(rows_, schema_, context_);
         }
-        const ResidentPlace place = held_ ? resident_place() : ResidentPlace::Apart;
         HeldRows* resident = place == ResidentPlace::Apart ? nullptr : held_.get();
         const bool resident_first = place == ResidentPlace::Before;
         // Chains go in order of their first run, which is also the order of their tied rows.
@@ -867,16 +933,11 @@ private:
             if (end - begin == 1 && !(newest && resident)) {
                 sources.push_back(std::make_unique<RunReaderSource>(runs_[begin].file.path(), schema_, context_, buffer));
             } else {
-                ChainSource::Indexes order{BudgetAllocator<std::size_t>{context_.memory()}};
-                order.reserve(end - begin);
-                const bool descending = end - begin > 1 && runs_[begin + 1].link == RunLink::Before;
-                for (std::size_t i = 0; i < end - begin; i++) {
-                    order.push_back(descending ? end - 1 - i : begin + i);
-                }
+                const bool falling = end - begin > 1 && runs_[begin + 1].link == RunLink::Before;
                 HeldRows* front = newest && resident && resident_first ? resident : nullptr;
                 HeldRows* back = newest && resident && !resident_first ? resident : nullptr;
-                sources.push_back(std::make_unique<ChainSource>(runs_, std::move(order), front, back, schema_, context_,
-                                                                buffer));
+                sources.push_back(std::make_unique<ChainSource>(runs_, begin, end - begin, falling, front, back, schema_,
+                                                                context_, buffer));
             }
             metrics_.chained_runs += end - begin - 1;
             begin = end;
@@ -913,6 +974,36 @@ private:
         return Row::from_storage(std::move(values));
     }
 
+    // The string bytes in a row's key columns, which a key copy clones.
+    [[nodiscard]] std::size_t key_string_bytes(const Row& row) const {
+        std::size_t bytes = 0;
+        for (const auto& column : key_) {
+            if (const auto* text = std::get_if<ValueString>(&row.value(column.index).storage())) {
+                bytes += text->size();
+            }
+        }
+        return bytes;
+    }
+
+    // Upper bound on one key copy's charge: its value array, then one allocation per key column, whose strings hold key_bytes in all.
+    [[nodiscard]] std::size_t key_copy_bytes(std::size_t key_bytes) const noexcept {
+        return allocation_slack_bytes + schema_.column_count() * sizeof(Value) + key_.size() * allocation_slack_bytes +
+               key_bytes;
+    }
+
+    // Ends chaining for the rest of this sort, freeing the kept keys, so later runs are merged as they would be without it.
+    void stop_tracking() noexcept {
+        track_chains_ = false;
+        forget_newest();
+    }
+
+    // Chaining gives way when an allocation the sort cannot do without would otherwise not fit.
+    void make_room(std::size_t bytes) noexcept {
+        if (track_chains_ && context_.memory().remaining_bytes() < bytes) {
+            stop_tracking();
+        }
+    }
+
     void forget_newest() noexcept {
         newest_first_.reset();
         newest_last_.reset();
@@ -923,6 +1014,9 @@ private:
     // Equal keys may continue upward, because the newer run's rows come after the older run's, but never downward.
     // A grouping's sorted batch spills its largest rows when they continue a descending chain that its smallest rows would not continue upward.
     [[nodiscard]] bool top_continues_chain(std::size_t count) const {
+        if (!track_chains_) {
+            return false;
+        }
         if (!newest_first_) {
             return descending_arrival_;
         }
@@ -1008,6 +1102,10 @@ private:
     bool batch_sorted_ = false;
     // Whether a grouping's input fell within its first batch, which decides the end of the sorted batch its first run takes.
     bool descending_arrival_ = false;
+    // Whether runs are still compared for chaining, which stops for keys too wide to copy cheaply or when memory runs short.
+    bool track_chains_ = true;
+    // The most string bytes any input row's key held, which bounds every key copy.
+    std::size_t largest_key_bytes_ = 0;
     bool failed_ = false;
     bool is_open_ = false;
 };

@@ -78,8 +78,14 @@ constexpr std::size_t max_natural_runs = 64;
 
 using RunEnds = std::array<std::size_t, max_natural_runs>;
 
+template <typename RowVector>
+void reverse_range(RowVector& rows, std::size_t begin, std::size_t end) {
+    std::reverse(rows.begin() + static_cast<std::ptrdiff_t>(begin), rows.begin() + static_cast<std::ptrdiff_t>(end));
+}
+
 // Finds the maximal ordered stretches from the front and returns how many there are, or zero once there are more than limit.
-// A strictly descending stretch holds no equal keys, so reversing it in place keeps the sort stable.
+// Leading ties join whichever direction follows them, and each pair of neighbors is compared once.
+// A falling stretch reverses each group of equal keys as the scan leaves it, then reverses whole, so ties keep their input order.
 template <typename RowVector>
 std::size_t find_natural_runs(RowVector& rows, std::size_t count, const RowComparator& comparator, RunEnds& ends,
                               std::size_t limit) {
@@ -90,13 +96,25 @@ std::size_t find_natural_runs(RowVector& rows, std::size_t count, const RowCompa
             return 0;
         }
         std::size_t end = begin + 1;
-        if (end < count && comparator.compare(rows[begin], rows[end]) > 0) {
-            for (end++; end < count && comparator.compare(rows[end - 1], rows[end]) > 0; end++) {
+        int order = 0;
+        while (end < count && (order = comparator.compare(rows[end - 1], rows[end])) == 0) {
+            end++;
+        }
+        if (order < 0) {
+            for (end++; end < count && comparator.compare(rows[end - 1], rows[end]) <= 0; end++) {
             }
-            std::reverse(rows.begin() + static_cast<std::ptrdiff_t>(begin), rows.begin() + static_cast<std::ptrdiff_t>(end));
-        } else {
-            for (end = std::min(end + 1, count); end < count && comparator.compare(rows[end - 1], rows[end]) <= 0; end++) {
+        } else if (order > 0) {
+            std::size_t group = begin;
+            while (order > 0) {
+                reverse_range(rows, group, end);
+                group = end++;
+                order = 0;
+                while (end < count && (order = comparator.compare(rows[end - 1], rows[end])) == 0) {
+                    end++;
+                }
             }
+            reverse_range(rows, group, end);
+            reverse_range(rows, begin, end);
         }
         ends[runs++] = end;
         begin = end;

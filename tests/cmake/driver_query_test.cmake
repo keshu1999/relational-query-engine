@@ -73,6 +73,10 @@ foreach(arguments IN ITEMS "query-1;100;32768" "query-1;200;65536" "query-2;400;
                            "query-4;125;131072" "query-4;400;131072")
     run_query(0 ${arguments})
 endforeach()
+# Budgets where every sort spills and a finished sort must leave the memory its siblings need, which rows it kept for a chain once took.
+foreach(arguments IN ITEMS "query-1;4000;16384" "query-2;4000;16384" "query-3;4000;16384" "query-4;4000;40960")
+    run_query(0 ${arguments})
+endforeach()
 foreach(query IN ITEMS query-5 query-6)
     run_query(0 ${query} in-sort 20000 65536)
     if(NOT last_output MATCHES "initial_runs=([2-9]|[1-9][0-9]+)\n" OR

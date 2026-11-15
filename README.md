@@ -55,8 +55,8 @@ Sort, query, and file commands report the sort's measurements. An abridged examp
 
 ```text
 rows_output=2000
-row_comparisons=20940
-comparisons_per_log2_factorial=1.09904
+row_comparisons=20938
+comparisons_per_log2_factorial=1.09894
 log2_input_factorial=19053
 in_memory_rows=0
 initial_runs=16
@@ -117,6 +117,7 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | Target | Purpose |
 |---|---|
 | `make`, `make test` | Build everything. Run every test suite |
+| `make clean` | Remove every CMake build directory (`build`, `build-*`, `cmake-build-*`, `out/*`, and `BUILD_DIR`), then configure `BUILD_DIR` again without compiling, so `compile_commands.json` stays current for editors |
 | `make test-unit` | Component tests |
 | `make test-sort` | Comparator, merge sort, loser tree, Sort, and the sort commands |
 | `make test-grouping` | Duplicate removal and grouping in Sort and InStream |
@@ -128,7 +129,7 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | `make sort-in-memory` | Sort 1,000 rows at the full budget, entirely in memory |
 | `make sort-spill`, `make sort-sweep` | Sort 20,000 rows under 64 KiB. Sweep the sort's boundaries at 1 MiB |
 | `make sort-sweep-full` | Sweep at the full 100 MB budget up to 700,000 rows. Run it with `BUILD_DIR=out/release BUILD_TYPE=Release`, about 15 seconds |
-| `make sort-distributions` | Sort 50,000 rows in 1 MiB for each key distribution, with a compound key |
+| `make sort-distributions` | Sort 50,000 rows in 1 MiB for each key distribution, with a compound key. Ascending, descending, and constant keys show adaptive sorting: `chained_runs` above zero and one final merge input |
 | `make query-1` ... `make query-6` | Run each example query on its sample data |
 | `make queries-spill` | Run every example query on generated data under budgets small enough that every sort spills |
 | `make demo-run` | Group the example employees CSV by department |
@@ -258,15 +259,17 @@ An operator that holds rows between calls, such as a finished sort feeding a joi
 
 Sort admits rows while the remaining budget covers the row, sort scratch space, a run writer, and room for the next row. When memory fills, it stably sorts and spills a prefix of the batch, sized to free at least twice what merging that run will cost. Later spills write as many rows as all earlier ones, so runs quickly reach batch size. Because each prefix holds its keys' earliest rows, a run's position in the run list is its tie order, which keeps the sort stable across runs. At the end of input the rows still in memory become the last input of the final merge, after spilling as many of them as earlier runs hold (so a sort far beyond memory keeps none) and as many as the merge's readers need. Data written therefore grows with the excess over memory rather than jumping to the whole input.
 
-Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. Fan-in is also capped at a quarter of the process's open-file limit, less a reserve of sixteen and read when each sort opens, so several sorts can merge at once without running out of descriptors, and further merge passes cover the rest. Resident rows open no file and do not count. Each run descriptor is charged for its full path, so at budgets of a few tens of KiB a long temporary directory path leaves room for fewer runs before early merging starts and raises the bytes written. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
+Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. Fan-in is also capped at a quarter of the process's open-file limit, less a reserve of sixteen and read when each sort opens, so several sorts can merge at once without running out of descriptors, and further merge passes cover the rest. Resident rows open no file and do not count. Each run descriptor is charged for its full path, so at budgets of a few tens of KiB a long temporary directory path leaves room for fewer runs before early merging starts and raises the bytes written. Each early merge takes the contiguous window that rewrites the fewest bytes per run it removes, so similar small runs merge first and a large run is rewritten only when that is cheapest. With `Test.exe sort 100000 65536`, which writes over 700 runs where descriptors allow a few dozen, the sort takes 1.07 to 1.13 times log2(N!) comparisons and writes 40 to 47 MB, across 19 temporary directory path lengths measured. Always merging down by a fixed width rewrote the newest merged run every time, and took 1.59 to 2.15 times and 61 to 92 MB, depending on the temporary directory's path length, which sets how many descriptors fit. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
 
 ### Adaptive Sorting
 
-Input that arrives in key order, rising or falling, costs little at both levels. Before sorting a batch, the in-memory sort scans it for ordered stretches and reverses the strictly falling ones in place, which keeps ties in input order because such a stretch holds no equal keys. If it finds at most one per 64 rows (at least 2 and at most 64), it merges neighboring stretches instead of sorting from scratch, so a sorted or reversed batch takes one comparison per row. Otherwise the scan stops as soon as the stretches outnumber that limit, which on random keys costs about two comparisons per stretch, and the ordinary merge sort runs.
+Input that arrives in key order, rising or falling, costs little at both levels. Before sorting a batch, the in-memory sort scans it for ordered stretches and reverses the falling ones in place, first each group of equal keys and then the whole stretch, so ties keep their input order. If it finds at most one per 64 rows (at least 2 and at most 64), it merges neighboring stretches instead of sorting from scratch, so a batch whose keys never fall, or never rise, takes one comparison per row, ties included. Otherwise the scan stops as soon as the stretches outnumber that limit, which on random keys costs about two comparisons per stretch, and the ordinary merge sort runs.
 
-Each new run is compared with the run before it. A run whose first key is at or above the previous run's last key, or whose last key is strictly below the previous run's first key, extends that run's chain, and a chain keeps one direction. The final merge reads a chain as one input, run after run, in run order when it rises and in reverse when it falls, so its runs are never merged with each other. The strict test for falling chains means equal keys never sit in two runs read out of input order. Rows still in memory at the end join a chain they continue. When they belong before a falling chain, the largest of them spill first, with every row tied to the cut, so the rest still continue it. Distinct and grouping inside Sort spill from whichever end of their sorted batch continues the chain. Only the key columns of each run's first and last rows are kept, so long strings outside the key cost no memory.
+Each new run is compared with the run before it. A run whose first key is at or above the previous run's last key, or whose last key is strictly below the previous run's first key, extends that run's chain, and a chain keeps one direction. The final merge reads a chain as one input, run after run, in run order when it rises and in reverse when it falls, so its runs are never merged with each other. The strict test for falling chains means equal keys never sit in two runs read out of input order. At the end of input, rows still in memory spill as usual, as many as the runs already hold, so siblings keep their memory, and those that remain join a chain they continue. When they belong before a falling chain, the largest of them spill first, with every row tied to the cut, so the rest still continue it. Distinct and grouping inside Sort spill from whichever end of their sorted batch continues the chain.
 
-Presorted input beyond memory therefore needs no intermediate merge and a final merge of one input. With `Test.exe sort 200000 1048576 ascending`, the sort takes 200,000 comparisons instead of 2,221,919, skips the merge pass, and writes 19.7 MB instead of 32.6 MB, while random keys pay 0.2% more comparisons for the scans. A merge of a contiguous window inside one chain keeps the chain whole, and when chains outnumber the final fan-in they are dropped and the runs merge as usual. Run descriptors still share an eighth of the budget, so at budgets of a few tens of KiB a long presorted input reaches that limit and its runs merge early like any others.
+Chaining keeps only the key columns of the newest run's first and last rows. It stops for the rest of a sort when four such copies would take more than an eighth of the budget, when sixteen of the widest rows no longer fit in memory, or when memory runs short: before an input row would be rejected, and before growing the run list or copying keys would leave a spill without room. Admission reserves nothing for chaining, so until its first spill a sort uses memory exactly as it would without chaining, and the final merge frees the kept keys before planning its memory. Sorts with very wide keys or rows therefore run as they would without chaining.
+
+While run descriptors fit in their eighth of the budget, presorted input beyond memory therefore needs no intermediate merge and a final merge of one input. With `Test.exe sort 200000 1048576 ascending`, the sort takes 200,000 comparisons instead of 2,221,919, skips the merge pass, and writes 19.8 MB instead of 32.6 MB, while random keys pay 0.2% more comparisons for the scans. A merge of a contiguous window inside one chain keeps the chain whole and copies its runs back to back through one reader, without comparisons. When chains outnumber the final fan-in they are dropped and the runs merge as usual. Run descriptors still share an eighth of the budget, so at budgets of a few tens of KiB a long presorted input reaches that limit and its runs merge early, which rewrites them but costs no comparisons.
 
 ### Grouping and Duplicate Removal
 
@@ -314,8 +317,8 @@ Correctness is checked in three layers. The example queries, the boundary-input 
 The boundary-input matrix (`make test-boundaries`) runs Sort, duplicate removal and grouping in both placements, every join mode, and every set operation under a 64 KiB budget over the following inputs. Other suites and the driver's sort and query commands cover budgets from 16 KiB to 100 MB.
 
 - sizes 0, 1, 2, 3, 7, 10, 29, 100, 576, and 1000
-- the largest input sorted entirely in memory, plus one row less and one row more (no runs at the fit, a spill just past it)
-- the largest input merged in one step and one row more (an intermediate merge just past it), with every size up to it checked to merge in one step
+- each key form's own largest input sorted entirely in memory, plus one row less and one row more (no runs at the fit, a spill just past it)
+- each key form's own largest input merged in one step and one row more (an intermediate merge just past it), with every size up to it checked to merge in one step
 - ascending, descending, and constant keys, whose runs must form one chain read as a single merge input with no intermediate merge, in Sort and in in-sort distinct and grouping
 - random, ascending, descending, duplicate-heavy, constant, and partly NULL keys
 - a single-column key and a compound key that mixes ascending NULLs-first and descending NULLs-last columns, with NULLs in both
@@ -324,9 +327,11 @@ The boundary-input matrix (`make test-boundaries`) runs Sort, duplicate removal 
 - the largest right key group a join holds in memory and one row more, for every mode that pairs rows
 - join and set results in the key order each mode promises, with right and full outer rows ordered by whichever side is present, before the rows are compared with the oracle
 
-The driver tests also hold the sort to its reported measurements. For every distribution and both key forms, in memory at the full budget, spilling under 64 KiB, and across many runs under 1 MiB, the listed run sizes must add up to the reported sums, written and resident rows must add up to the input, and comparisons must stay within 1.15 times log2(N!), or within 0.15 times for keys already in order.
+The driver tests also hold the sort to its reported measurements. For every distribution and both key forms, in memory at the full budget, spilling under 64 KiB, and across many runs under 1 MiB, the listed run sizes must add up to the reported sums, written and resident rows must add up to the input, and comparisons must stay within 1.15 times log2(N!), or within 0.15 times for keys already in order. With input many times the budget (10,000 rows under 32 KiB and 50,000 under 64 KiB), where merges are few-way and runs merge early, the bound for unordered keys is 1.25 times.
 
-The `make_targets` test runs every feature, query, and demo target in Make Targets, except `sort-sweep-full`, through the Makefile against the current build. Each self-checking command must print exactly its expected PASS lines, and the example-data demos must print their expected rows. It shares the build directory, so it runs alone.
+The sort tests also cover string keys up to an eighth of the budget wide and rows so wide that few fit in memory, under the budgets that sufficed before chaining, and require chaining to switch off for them while narrow presorted keys still chain. The query tests run joins at budgets where every sort spills and siblings need the memory a finished sort holds.
+
+The `make_targets` test runs every feature, query, and demo target in Make Targets, except `sort-sweep-full` and `clean`, through the Makefile against the current build. Each self-checking command must print exactly its expected PASS lines, and the example-data demos must print their expected rows. It shares the build directory, so it runs alone.
 
 For a sanitizer build:
 
@@ -391,8 +396,8 @@ ctest --test-dir build-asan --output-on-failure
 - Fan-in planned from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary
 - Size-aware intermediate merges: When runs outnumber the final fan-in, the smallest contiguous runs merge first, sized so every later merge uses the full fan-in
 - Adaptive I/O buffers: Buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass
-- Early merging: Once run descriptors would take an eighth of the budget, Sort merges runs during run formation
-- Adaptive sorting: Ordered stretches in a batch merge without a full sort, and runs that arrive in key order, rising or falling, are read back to back as one merge input, so presorted input takes one comparison per row in memory and no merge pass beyond it
+- Early merging: Once run descriptors would take an eighth of the budget, Sort merges runs during run formation, each time taking the window that rewrites the fewest bytes per run removed, so comparisons stay near log2(N!) even with input many times the budget
+- Adaptive sorting: Ordered stretches in a batch merge without a full sort, and runs that arrive in key order, rising or falling, are read back to back as one merge input, so presorted input takes one comparison per row in memory and, while run descriptors fit in their share of the budget, no merge pass beyond it
 - In-sort aggregation: Tied keys collapse in memory before any spill and again in every merge, so a grouping whose result fits in memory never writes a run
 - Cooperative memory: A finished sort moves the rows it holds to temporary storage when a sibling needs the memory, and a merge join keeps half the budget for its right input
 - Spilling join groups: A many-to-many key group that outgrows memory is replayed from a run file instead of failing
@@ -403,7 +408,8 @@ ctest --test-dir build-asan --output-on-failure
 **Partial**:
 
 - Memory release moves the rows an operator holds, but not a running merge's buffers, so very small budgets can still fail in multi-sort plans.
-- Once run descriptors fill their eighth of the budget, early merges during run formation keep re-merging one growing run, so input far beyond the budget pays extra comparisons and writes. 100,000 rows under 64 KiB take 2.0 times log2(N!) comparisons, against 1.1 times under 256 KiB.
+- Falling input with repeated keys sorts each batch in one comparison per row, but its runs chain only where a run boundary falls between two different keys, so with more runs than one final merge reads, its chains are dropped and it merges as usual.
+- When run descriptors allow only a handful of runs, as at 16 KiB with a long temporary directory path, input far beyond the budget still rewrites large runs repeatedly. 20,000 rows under 16 KiB take 1.44 to 2.83 times log2(N!) comparisons across 19 path lengths measured.
 - For distinct and grouping inside Sort, the witness filters that check kept rows and `MIN`/`MAX` values are probabilistic and weaken as they fill, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests. InStream checks all of them exactly.
 - Set operations implement DISTINCT semantics only. The ALL variants are not available.
 - Conditions compare columns and literals but have no arithmetic or functions, and `run` applies one operation per invocation.

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <new>
@@ -360,12 +361,21 @@ std::vector<Row> rows_with_keys(const std::vector<std::int64_t>& keys) {
     return rows;
 }
 
-// Sorted and strictly reversed input are one ordered stretch each, so sorting them takes one comparison per row after the first.
+// Input that never falls or never rises is one ordered stretch, ties included, so sorting it takes one comparison per row after the first.
+// Falling input with ties keeps them in input order, also when the stretch starts with them.
 void test_presorted_input_takes_linear_comparisons() {
-    for (const bool reversed : {false, true}) {
+    const std::vector<std::function<std::int64_t(std::int64_t)>> shapes = {
+        [](std::int64_t i) { return i; },
+        [](std::int64_t i) { return -i; },
+        [](std::int64_t i) { return i / 3; },
+        [](std::int64_t i) { return (1000 - i) / 2; },
+        [](std::int64_t i) { return (1000 - i) / 7; },
+        [](std::int64_t i) { return i < 5 ? 1000 : -i / 4; },
+        [](std::int64_t) { return 7; }};
+    for (const auto& shape : shapes) {
         std::vector<std::int64_t> keys;
         for (std::int64_t i = 0; i < 1000; i++) {
-            keys.push_back(reversed ? -i : i);
+            keys.push_back(shape(i));
         }
         auto rows = rows_with_keys(keys);
         check_against_standard(integer_schema(), SortKey{KeyColumn{0}}, rows);

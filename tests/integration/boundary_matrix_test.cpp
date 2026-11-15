@@ -355,30 +355,28 @@ bool presorted(Shape shape, bool compound) {
 
 struct Boundaries {
     std::uint64_t fit = 0;
-    // The largest input merged in one step, or for keys presorted in both forms, which never need a second pass, the largest size checked.
+    // The largest input merged in one step, or for presorted keys, which never need a second pass, the largest size checked.
     std::uint64_t single_merge = 0;
 };
 
-// The largest input a plain sort keeps in memory and the largest it merges in one step under the budget.
-// Each shape is searched once, since its boundaries do not depend on the directory.
-Boundaries find_boundaries(Shape shape, const std::filesystem::path& directory) {
-    static std::map<Shape, Boundaries> found;
-    if (const auto known = found.find(shape); known != found.end()) {
+// The largest input a plain sort keeps in memory and the largest it merges in one step under the budget, for one key form.
+// Each shape and key form is searched once, since its boundaries do not depend on the directory.
+Boundaries find_boundaries(Shape shape, bool compound, const std::filesystem::path& directory) {
+    static std::map<std::pair<Shape, bool>, Boundaries> found;
+    if (const auto known = found.find({shape, compound}); known != found.end()) {
         return known->second;
     }
-    const SortKey key = make_key(false);
-    Boundaries& boundaries = found[shape];
+    const SortKey key = make_key(compound);
+    Boundaries& boundaries = found[{shape, compound}];
     boundaries.fit = largest_holding(1, [&](std::uint64_t rows) {
         return execute(*plain_sort(shape, rows, key), directory).sorts.back().initial_run_count == 0;
     });
-    if (presorted(shape, true)) {
+    if (presorted(shape, compound)) {
         boundaries.single_merge = 8 * boundaries.fit;
         return boundaries;
     }
-    // A constant first column is ordered alone, so its merge boundary comes from the compound key that is not.
-    const SortKey merge_key = make_key(presorted(shape, false));
     boundaries.single_merge = largest_holding(boundaries.fit + 1, [&](std::uint64_t rows) {
-        return execute(*plain_sort(shape, rows, merge_key), directory).sorts.back().intermediate_merge_count == 0;
+        return execute(*plain_sort(shape, rows, key), directory).sorts.back().intermediate_merge_count == 0;
     });
     return boundaries;
 }
@@ -444,12 +442,12 @@ void test_sort_distinct_and_grouping() {
     rqe::test::TemporaryDirectory directory;
     const auto options = witnessed();
     for (const auto shape : shapes) {
-        const auto boundaries = find_boundaries(shape, directory.path());
-        std::cout << shape_name(shape) << ": in memory up to " << boundaries.fit << " rows, "
-                  << (presorted(shape, true) ? "one chained merge input checked up to " : "one merge step up to ")
-                  << boundaries.single_merge << " rows\n";
-        for (const auto rows : matrix_sizes(boundaries)) {
-            for (const bool compound : {false, true}) {
+        for (const bool compound : {false, true}) {
+            const auto boundaries = find_boundaries(shape, compound, directory.path());
+            std::cout << shape_name(shape) << (compound ? " compound" : " single") << ": in memory up to " << boundaries.fit
+                      << " rows, " << (presorted(shape, compound) ? "one chained merge input checked up to " : "one merge step up to ")
+                      << boundaries.single_merge << " rows\n";
+            for (const auto rows : matrix_sizes(boundaries)) {
                 const SortKey key = make_key(compound);
                 const auto input = stable_sorted(make_tuples(shape, rows, 0), key);
                 const auto groups = key_groups(input, key);
@@ -476,10 +474,10 @@ void test_sort_distinct_and_grouping() {
                     if (rows == boundaries.fit + 1) {
                         require(metrics.initial_run_count > 0, "input just larger than memory did not spill");
                     }
-                    if (rows == boundaries.single_merge && !compound) {
+                    if (rows == boundaries.single_merge) {
                         require(metrics.intermediate_merge_count == 0, "input within one merge step merged twice");
                     }
-                    if (rows == boundaries.single_merge + 1 && !compound && !presorted(shape, false)) {
+                    if (rows == boundaries.single_merge + 1 && !presorted(shape, compound)) {
                         require(metrics.intermediate_merge_count > 0, "input beyond one merge step merged once");
                     }
                     if (presorted(shape, compound)) {
@@ -580,10 +578,10 @@ std::vector<std::string> join_oracle(const std::vector<Tuple>& left, const std::
 void test_merge_levels_change_once() {
     rqe::test::TemporaryDirectory directory;
     for (const auto shape : shapes) {
-        const auto boundaries = find_boundaries(shape, directory.path());
         for (const bool compound : {false, true}) {
-            // Keys presorted in both forms have no single-merge boundary, so their sizes stop at twice the fit, where others reach theirs.
-            const std::uint64_t last = presorted(shape, true) ? 2 * boundaries.fit : boundaries.single_merge;
+            const auto boundaries = find_boundaries(shape, compound, directory.path());
+            // Presorted keys have no single-merge boundary, so their sizes stop at twice the fit, where others reach theirs.
+            const std::uint64_t last = presorted(shape, compound) ? 2 * boundaries.fit : boundaries.single_merge;
             check_case(std::string{"Sort merge levels "} + shape_name(shape) + (compound ? " compound" : " single"), [&] {
                 for (std::uint64_t rows = 1; rows <= last; rows++) {
                     const auto outcome = execute(*plain_sort(shape, rows, make_key(compound)), directory.path());
@@ -605,9 +603,9 @@ void test_in_sort_grouping_boundaries() {
     rqe::test::TemporaryDirectory directory;
     const auto options = witnessed();
     for (const auto shape : shapes) {
-        const auto sort_boundaries = find_boundaries(shape, directory.path());
         const bool few_keys = shape == Shape::Duplicates || shape == Shape::Constant || shape == Shape::Nulls;
         for (const bool compound : {false, true}) {
+            const auto sort_boundaries = find_boundaries(shape, compound, directory.path());
             const SortKey key = make_key(compound);
             for (const bool distinct : {true, false}) {
                 const Grouping grouping = distinct ? Grouping::distinct() : Grouping::aggregate(aggregates);
@@ -797,9 +795,9 @@ void test_merge_join_modes() {
                            MergeJoinMode::FullOuter, MergeJoinMode::LeftSemi, MergeJoinMode::RightSemi,
                            MergeJoinMode::LeftAnti, MergeJoinMode::RightAnti};
     for (const auto shape : shapes) {
-        const auto boundaries = find_boundaries(shape, directory.path());
-        for (const auto& [left_rows, right_rows] : join_sizes(boundaries)) {
-            for (const bool compound : {false, true}) {
+        for (const bool compound : {false, true}) {
+            const auto boundaries = find_boundaries(shape, compound, directory.path());
+            for (const auto& [left_rows, right_rows] : join_sizes(boundaries)) {
                 const SortKey key = make_key(compound);
                 const auto left = make_tuples(shape, left_rows, 0);
                 const auto right = make_tuples(shape, right_rows, right_salt);
@@ -827,9 +825,9 @@ void test_set_operations() {
     rqe::test::TemporaryDirectory directory;
     const auto options = witnessed();
     for (const auto shape : shapes) {
-        const auto boundaries = find_boundaries(shape, directory.path());
-        for (const auto& [left_rows, right_rows] : join_sizes(boundaries)) {
-            for (const bool compound : {false, true}) {
+        for (const bool compound : {false, true}) {
+            const auto boundaries = find_boundaries(shape, compound, directory.path());
+            for (const auto& [left_rows, right_rows] : join_sizes(boundaries)) {
                 const SortKey key = make_key(compound);
                 std::set<std::string> left;
                 std::set<std::string> right;

@@ -52,17 +52,20 @@ function(check_sort_report label rows ceiling)
 endfunction()
 
 # Keys already in order take about one comparison per row, far below log2(N!), and other keys stay close to it.
-function(comparison_ceiling distribution output)
+# Far beyond memory, merges are few-way and every tree level costs a whole comparison, so other keys get a looser bound there.
+function(comparison_ceilings distribution near far)
     if(distribution MATCHES "^(ascending|descending|constant)$")
-        set(${output} 0.15 PARENT_SCOPE)
+        set(${near} 0.15 PARENT_SCOPE)
+        set(${far} 0.15 PARENT_SCOPE)
     else()
-        set(${output} 1.15 PARENT_SCOPE)
+        set(${near} 1.15 PARENT_SCOPE)
+        set(${far} 1.25 PARENT_SCOPE)
     endif()
 endfunction()
 
 # Every distribution and key form spills under 64 KiB, and the driver checks order and stability itself.
 foreach(distribution IN ITEMS random ascending descending duplicates constant nulls)
-    comparison_ceiling(${distribution} ceiling)
+    comparison_ceilings(${distribution} ceiling far_ceiling)
     foreach(key IN ITEMS single compound)
         run_sort(0 sort 3000 65536 ${distribution} ${key})
         if(NOT last_output MATCHES "distribution=${distribution}\nkey=${key}\n" OR
@@ -73,15 +76,17 @@ foreach(distribution IN ITEMS random ascending descending duplicates constant nu
         endif()
         check_sort_report("sort 3000 65536 ${distribution} ${key}" 3000 ${ceiling})
 
-        # The same bound holds entirely in memory at the full budget and across many runs.
-        foreach(size IN ITEMS "2000;100000000" "50000;1048576")
+        # The bound also holds entirely in memory at the full budget, across many runs, and with input many times the budget, where runs merge early.
+        foreach(size IN ITEMS "2000;100000000;${ceiling}" "50000;1048576;${ceiling}" "10000;32768;${far_ceiling}"
+                              "50000;65536;${far_ceiling}")
             list(GET size 0 rows)
             list(GET size 1 budget)
+            list(GET size 2 bound)
             run_sort(0 sort ${rows} ${budget} ${distribution} ${key})
             if(NOT last_output MATCHES "PASS: sort\n$")
                 message(FATAL_ERROR "sort ${rows} ${budget} ${distribution} ${key}: did not verify\n${last_output}")
             endif()
-            check_sort_report("sort ${rows} ${budget} ${distribution} ${key}" ${rows} ${ceiling})
+            check_sort_report("sort ${rows} ${budget} ${distribution} ${key}" ${rows} ${bound})
         endforeach()
     endforeach()
 endforeach()

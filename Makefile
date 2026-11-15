@@ -6,7 +6,7 @@ BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions queries-spill query-1 query-2 query-3 query-4 query-5 query-6 help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -105,6 +105,18 @@ query-5: configure
 query-6: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-query-6 --parallel "$(JOBS)"
 
+# Removes every CMake build tree in the source directory, and BUILD_DIR wherever it is, but only directories holding a CMakeCache.txt and never the source directory itself.
+# BUILD_DIR is then configured again without compiling, so the compile_commands.json that editors read stays current.
+clean:
+	@for dir in build build-* cmake-build-* out/* "$(BUILD_DIR)"; do \
+	  if [ -f "$$dir/CMakeCache.txt" ] && [ "$$(cd "$$dir" && pwd -P)" != "$$(pwd -P)" ]; then \
+	    echo "Removing $$dir"; rm -rf "$$dir"; \
+	  fi; \
+	done
+	@rmdir out 2>/dev/null || true
+	@$(MAKE) --no-print-directory configure
+	@ln -sfn "$(BUILD_DIR)/compile_commands.json" compile_commands.json
+
 help:
 	@printf '%s\n' \
 	  'make              Build the library, Test.exe driver, and tests' \
@@ -128,6 +140,7 @@ help:
 	  'make query-5      Run count(A) group by B, in-stream and in-sort' \
 	  'make query-6      Run count(distinct A) group by B, in-stream and in-sort' \
 	  'make test         Run all tests' \
+	  'make clean        Remove every build directory, then configure BUILD_DIR again so compile_commands.json stays current' \
 	  'make test-unit    Run unit tests' \
 	  'make test-sort    Run comparator, merge-sort, loser-tree, Sort, and sort driver tests' \
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \

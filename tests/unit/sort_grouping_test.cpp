@@ -13,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -142,6 +143,52 @@ void test_grouping_that_fits_never_spills() {
     require(context.memory().used_bytes() == 0, "in-memory grouping leaked memory");
 }
 
+// A grouping whose 99 groups fit keeps them in memory although its last row's key is 8 KiB, as without chaining.
+// Reserving room for chaining's key copies once shifted when the batch collapsed, so that row forced a spill no final merge could read.
+// These row counts fit without chaining at every temporary path length tried, and failed with the reservation at every one.
+void test_grouping_with_a_late_wide_key_still_fits() {
+    for (const auto& [count, sum] : {std::pair<std::int64_t, bool>{977, false}, {977, true}, {1173, false}, {1173, true}}) {
+        Schema schema{{{"key", DataType::String}, {"id", DataType::Int64}}};
+        std::vector<Row> rows;
+        std::vector<std::pair<std::string, std::int64_t>> expected;
+        for (std::int64_t i = 0; i < count; i++) {
+            const std::int64_t value = (i / 97) % 2 ? i % 97 : 97 - i % 97;
+            std::string key = std::to_string(100000 + value) + std::string(i == count - 1 ? 8186 : 34, 'x');
+            expected.emplace_back(key, i);
+            rows.push_back(Row{{Value{key}, Value{i}}});
+        }
+        std::stable_sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<std::pair<std::string, std::int64_t>> groups;
+        for (const auto& [key, id] : expected) {
+            if (groups.empty() || groups.back().first != key) {
+                groups.emplace_back(key, id);
+            } else if (sum) {
+                groups.back().second += id;
+            }
+        }
+        rqe::test::TemporaryDirectory directory;
+        SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(rows)), SortKey{KeyColumn{0}},
+                      sum ? Grouping::aggregate({Aggregate::sum(1, "sum")}) : Grouping::distinct()};
+        ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+        auto iterator = plan.make_iterator(context);
+        iterator->open();
+        require(context.stats().bytes_written == 0, "a grouping that fits spilled after a late wide key");
+        Row output;
+        for (const auto& [key, value] : groups) {
+            require(iterator->next(output), "late wide key grouping ended early");
+            const auto& stored = std::get<ValueString>(output.value(0).storage());
+            require(std::string_view{stored.data(), stored.size()} == key &&
+                    std::get<std::int64_t>(output.value(1).storage()) == value,
+                    "late wide key grouping produced a wrong group");
+        }
+        require(!iterator->next(output), "late wide key grouping produced extra groups");
+        require(context.memory().peak_bytes() <= 65536, "late wide key grouping exceeded its budget");
+        iterator->close();
+        output = Row{};
+        require(context.memory().used_bytes() == 0, "late wide key grouping leaked memory");
+    }
+}
+
 void test_grouping_spills_and_combines_partial_states() {
     rqe::test::TemporaryDirectory directory;
     const auto input = make_input(1500, 700, 40);
@@ -256,6 +303,7 @@ void test_full_row_distinct_empty_input_and_reopen() {
 int main() {
     return rqe::test::run_tests({
         {"grouping that fits never spills", test_grouping_that_fits_never_spills},
+        {"grouping with a late wide key still fits", test_grouping_with_a_late_wide_key_still_fits},
         {"grouping spills and combines partial states", test_grouping_spills_and_combines_partial_states},
         {"distinct keeps first occurrence across runs", test_distinct_keeps_first_occurrence_across_runs},
         {"final merge failure requires close", test_final_merge_failure_requires_close},
