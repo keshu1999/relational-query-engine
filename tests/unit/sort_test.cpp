@@ -39,7 +39,8 @@ std::unique_ptr<Plan> scan(std::vector<Row> rows) {
 }
 
 void test_order_stability_and_lifecycle() {
-    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
     SortPlan plan{scan({Row{{Value{2}, Value{0}}}, Row{{Value{1}, Value{1}}},
                         Row{{Value{2}, Value{2}}}, Row{{Value{1}, Value{3}}}}),
                   SortKey{KeyColumn{0}}};
@@ -78,7 +79,8 @@ void test_order_stability_and_lifecycle() {
 }
 
 void test_empty_and_retained_output() {
-    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
     SortPlan empty{scan({}), SortKey{KeyColumn{0}}};
     auto iterator = empty.make_iterator(context);
     Row output{{Value{8}, Value{9}}};
@@ -101,7 +103,8 @@ void test_empty_and_retained_output() {
 }
 
 void test_budget_failure_cleanup_and_retry() {
-    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
     SortPlan plan{scan({Row{{Value{2}, Value{0}}}, Row{{Value{1}, Value{1}}}}), SortKey{KeyColumn{0}}};
     auto iterator = plan.make_iterator(context);
     auto occupied = context.memory().reserve(context.memory().remaining_bytes());
@@ -123,7 +126,8 @@ void test_plan_validation_and_lifetime() {
     require_throws<std::invalid_argument>([] {
         SortPlan plan{scan({}), SortKey{KeyColumn{2}}};
     }, "invalid sort key accepted");
-    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
     auto iterator = [&] {
         SortPlan plan{scan({Row{{Value{2}, Value{0}}}, Row{{Value{1}, Value{1}}}}), SortKey{KeyColumn{0}}};
         require(plan.schema().column_count() == 2, "sort schema changed");
@@ -144,7 +148,8 @@ void test_failure_after_input_releases_buffers() {
     Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
     SortPlan plan{std::make_unique<ScanPlan>(schema, input), SortKey{KeyColumn{0}}};
 
-    ExecutionContext context{ExecutionOptions{8192, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{8192, directory.path(), 42, false}};
     auto iterator = plan.make_iterator(context);
 
     // Reserve most of the budget so the child can still clone the first row but the sort's admission check fails, which guarantees rows_scanned > 0.
@@ -166,7 +171,10 @@ void test_failure_after_input_releases_buffers() {
 
 void test_external_sort_spills_merges_and_reopens() {
     Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
-    constexpr std::int64_t count = 150;
+    // Large enough to need intermediate merges and a final merge of two or more runs for any temporary path up to 320 characters.
+    constexpr std::int64_t count = 300;
+    constexpr auto rows = static_cast<std::uint64_t>(count);
+    constexpr std::size_t budget = 24576;
     std::vector<Row> input;
     std::vector<std::pair<std::int64_t, std::string>> expected;
     for (std::int64_t i = 0; i < count; i++) {
@@ -181,7 +189,8 @@ void test_external_sort_spills_merges_and_reopens() {
 
     // The input is several times larger than the budget, forcing several spilled runs, intermediate merges past the final fan-in, and a streamed merge.
     SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(input)), SortKey{KeyColumn{0}}};
-    ExecutionContext context{ExecutionOptions{16384, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
     auto iterator = plan.make_iterator(context);
     iterator->open();
     require(context.stats().bytes_written > 0, "external sort did not spill runs");
@@ -197,11 +206,11 @@ void test_external_sort_spills_merges_and_reopens() {
                 "external sort lost stability or corrupted a payload");
     }
     require(!iterator->next(output) && !iterator->next(output), "external sort emitted extra rows");
-    require(context.memory().peak_bytes() <= 16384, "external sort exceeded its budget");
+    require(context.memory().peak_bytes() <= budget, "external sort exceeded its budget");
 
     require(context.stats().sort_metrics.size() == 1, "external sort did not register metrics");
     const auto& metrics = context.stats().sort_metrics.back();
-    require(metrics.input_rows == 150 && metrics.output_rows == 150,
+    require(metrics.input_rows == rows && metrics.output_rows == rows,
             "metrics row counts are incorrect");
     require(metrics.in_memory_rows == 0 && metrics.initial_runs.size() >= 2,
             "external sort did not record its initial runs");
@@ -210,12 +219,12 @@ void test_external_sort_spills_merges_and_reopens() {
         require(run.rows > 0 && run.bytes > 0, "an initial run reported an empty size");
         run_rows += run.rows;
     }
-    require(run_rows == 150, "initial run sizes do not sum to the input");
+    require(run_rows == rows, "initial run sizes do not sum to the input");
     require(metrics.final_fan_in >= 2 && metrics.merge_buffer_bytes > 0,
             "final merge metrics are missing");
     require(!metrics.intermediate_merges.empty(), "input did not need an intermediate merge");
     for (const auto& merge : metrics.intermediate_merges) {
-        require(merge.fan_in >= 2 && merge.produced.rows <= 150 && merge.produced.rows > 0,
+        require(merge.fan_in >= 2 && merge.produced.rows <= rows && merge.produced.rows > 0,
                 "intermediate merge metrics are invalid");
     }
     iterator->close();
@@ -240,7 +249,8 @@ void test_external_sort_duplicate_and_constant_keys() {
                              Value{std::string(220, 'k') + std::to_string(i)}}});
     }
     SortPlan plan{std::make_unique<ScanPlan>(schema, std::move(input)), SortKey{KeyColumn{0}}};
-    ExecutionContext context{ExecutionOptions{16384, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{16384, directory.path(), 42, false}};
     auto iterator = plan.make_iterator(context);
     iterator->open();
     require(context.stats().bytes_written > 0, "constant-key input did not spill");
@@ -1011,7 +1021,8 @@ private:
 };
 
 void test_child_failure_cleanup() {
-    ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+    const rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
     Probe probe;
     probe.fail_close = true;
     SortPlan plan{std::make_unique<FailingPlan>(probe), SortKey{KeyColumn{0}}};

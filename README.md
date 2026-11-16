@@ -345,6 +345,8 @@ Offset-value coding is tested on and off over spilling, chained, and grouping so
 
 The sort tests also cover string keys up to an eighth of the budget wide and rows so wide that few fit in memory, under the budgets that sufficed before chaining, and require chaining to switch off for them while narrow presorted keys still chain. The query tests run joins at budgets where every sort spills and siblings need the memory a finished sort holds.
 
+`make test` runs every test with `TMPDIR=/tmp`, because sorts at budgets of a few KiB charge each run for its path and the tests check how those sorts spill and merge. A test binary run directly uses the environment's `TMPDIR` instead, so a long one can change those checks.
+
 The `make_targets` test runs every feature, query, and demo target in Make Targets, except `sort-sweep-full` and `clean`, through the Makefile against the current build. Each self-checking command must print exactly its expected PASS lines, and the example-data demos must print their expected rows. It shares the build directory, so it runs alone.
 
 For a sanitizer build:

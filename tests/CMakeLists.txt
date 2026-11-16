@@ -360,3 +360,10 @@ if(RQE_MAKE_PROGRAM AND NOT WIN32)
     )
     set_tests_properties(make_targets PROPERTIES LABELS "driver;make" RUN_SERIAL TRUE TIMEOUT 3600)
 endif()
+
+# Sorts at budgets of a few KiB charge each run for its path, so their spills and merges depend on the temporary directory's length.
+# Every test therefore runs with the same short TMPDIR whatever the environment sets, and tests that need another directory set their own.
+if(UNIX)
+    get_property(rqe_all_tests DIRECTORY PROPERTY TESTS)
+    set_property(TEST ${rqe_all_tests} APPEND PROPERTY ENVIRONMENT "TMPDIR=/tmp")
+endif()
