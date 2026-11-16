@@ -1,8 +1,10 @@
+# A single-key comparison either reads its one key column or is settled by offset-value codes without reading any.
 function(check_sort_counters output)
-    if(NOT output MATCHES "row_comparisons=([1-9][0-9]*)\nkey_column_comparisons=([1-9][0-9]*)\n")
+    if(NOT output MATCHES "row_comparisons=([1-9][0-9]*)\nkey_column_comparisons=([0-9]+)\noffset_decided_comparisons=([0-9]+)\n")
         message(FATAL_ERROR "Sort demo must report positive comparison counts\n${output}")
     endif()
-    if(NOT "${CMAKE_MATCH_1}" STREQUAL "${CMAKE_MATCH_2}")
+    math(EXPR accounted "${CMAKE_MATCH_2} + ${CMAKE_MATCH_3}")
+    if(NOT "${CMAKE_MATCH_1}" STREQUAL "${accounted}")
         message(FATAL_ERROR "Single-key sort comparison counts must match\n${output}")
     endif()
 endfunction()

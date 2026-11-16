@@ -4,11 +4,13 @@ include("${CMAKE_CURRENT_LIST_DIR}/check_sort_counters.cmake")
 # The parent verifies failure reasons, not just exit codes.
 if(DEFINED CASE)
     if(CASE STREQUAL "equal")
-        check_sort_counters("row_comparisons=7\nkey_column_comparisons=7\n")
+        check_sort_counters("row_comparisons=7\nkey_column_comparisons=7\noffset_decided_comparisons=0\n")
+    elseif(CASE STREQUAL "coded")
+        check_sort_counters("row_comparisons=7\nkey_column_comparisons=5\noffset_decided_comparisons=2\n")
     elseif(CASE STREQUAL "mismatch")
-        check_sort_counters("row_comparisons=7\nkey_column_comparisons=8\n")
+        check_sort_counters("row_comparisons=7\nkey_column_comparisons=8\noffset_decided_comparisons=0\n")
     elseif(CASE STREQUAL "zero")
-        check_sort_counters("row_comparisons=0\nkey_column_comparisons=0\n")
+        check_sort_counters("row_comparisons=0\nkey_column_comparisons=0\noffset_decided_comparisons=0\n")
     elseif(CASE STREQUAL "missing")
         check_sort_counters("row_comparisons=7\n")
     else()
@@ -17,7 +19,7 @@ if(DEFINED CASE)
     return()
 endif()
 
-foreach(counter_case IN ITEMS equal mismatch zero missing)
+foreach(counter_case IN ITEMS equal coded mismatch zero missing)
     execute_process(
         COMMAND "${CMAKE_COMMAND}" "-DCASE=${counter_case}" -P "${CMAKE_CURRENT_LIST_FILE}"
         RESULT_VARIABLE result
@@ -25,9 +27,9 @@ foreach(counter_case IN ITEMS equal mismatch zero missing)
         ERROR_VARIABLE error
         TIMEOUT 10
     )
-    if(counter_case STREQUAL "equal")
+    if(counter_case STREQUAL "equal" OR counter_case STREQUAL "coded")
         if(NOT "${result}" STREQUAL "0")
-            message(FATAL_ERROR "Equal positive counters rejected\n${output}\n${error}")
+            message(FATAL_ERROR "${counter_case}: accounted positive counters rejected\n${output}\n${error}")
         endif()
     else()
         if(counter_case STREQUAL "mismatch")

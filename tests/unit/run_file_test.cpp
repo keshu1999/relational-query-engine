@@ -57,13 +57,13 @@ std::vector<char> integer_fixture() {
     writer.append(Row{{Value{42}}});
     require(writer.finish().file_bytes == 78, "integer run framing size changed");
     const auto actual = read_bytes(run.path());
-    // Independent fixed wire fixture, including FNV-1a checksum of the row bytes.
+    // Independent fixed wire fixture, including the FNV-1a checksum of the row bytes followed by the zero byte of an unknown offset.
     std::vector<char> expected(78, 0);
     expected[0] = 'R';
     expected[1] = 'Q';
     expected[2] = 'E';
     expected[3] = 'F';
-    expected[4] = 1;
+    expected[4] = 2;
     expected[5] = 1;
     expected[13] = 1;
     expected[15] = 23;
@@ -76,7 +76,7 @@ std::vector<char> integer_fixture() {
     expected[36] = 1;
     expected[37] = 1;
     expected[38] = 42;
-    const std::array<unsigned char, 8> digest{0xbb, 0x78, 0xaa, 0x81, 0x83, 0x84, 0xde, 0x20};
+    const std::array<unsigned char, 8> digest{0xc1, 0x25, 0xab, 0x54, 0x75, 0xe6, 0x93, 0x84};
     for (std::size_t i = 0; i < digest.size(); i++) {
         expected[46 + i] = static_cast<char>(digest[i]);
     }
@@ -84,6 +84,48 @@ std::vector<char> integer_fixture() {
     expected[70] = 23;
     require(actual == expected, "integer run differs from independent wire fixture");
     return actual;
+}
+
+// A row stored with key offset 2 keeps offset + 1 in its length word's top byte, and the checksum covers that byte.
+void test_key_offset_wire_format() {
+    TemporaryDirectory directory;
+    auto run = TempRunFile::create(directory.path());
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+    RunWriter writer{run, integer_schema(), context, 7};
+    writer.append(Row{{Value{42}}}, 2);
+    (void)writer.finish();
+    const auto bytes = read_bytes(run.path());
+    require(bytes.size() == 78 && static_cast<unsigned char>(bytes[22]) == 3 && bytes[15] == 23,
+            "the key offset is not in the length word's top byte");
+    const std::array<unsigned char, 8> digest{0xa8, 0x20, 0xab, 0x54, 0x75, 0xe3, 0x93, 0x84};
+    for (std::size_t i = 0; i < digest.size(); i++) {
+        require(static_cast<unsigned char>(bytes[46 + i]) == digest[i], "the checksum does not cover the key offset");
+    }
+}
+
+// Offsets read back as written, while those of 255 or more, and rows appended without one, read back as unknown.
+void test_key_offsets_round_trip() {
+    TemporaryDirectory directory;
+    auto run = TempRunFile::create(directory.path());
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+    const std::size_t unknown = static_cast<std::size_t>(-1);
+    const std::vector<std::size_t> written{0, 3, 254, 255, unknown, 1};
+    {
+        RunWriter writer{run, integer_schema(), context, 64};
+        for (std::size_t i = 0; i < written.size(); i++) {
+            writer.append(Row{{Value{static_cast<std::int64_t>(i)}}}, written[i]);
+        }
+        writer.append(Row{{Value{99}}});
+        (void)writer.finish();
+    }
+    const std::vector<std::size_t> expected{0, 3, 254, unknown, unknown, 1, unknown};
+    RunReader reader{run.path(), integer_schema(), context, 64};
+    Row row;
+    std::size_t offset = 0;
+    for (const auto value : expected) {
+        require(reader.next(row, offset) && offset == value, "a key offset did not read back as written");
+    }
+    require(!reader.next(row, offset), "the offset run has extra rows");
 }
 
 void expect_invalid(std::span<const char> bytes, const Schema& schema) {
@@ -116,7 +158,7 @@ void test_empty_wire_fixture() {
     expected[1] = 'Q';
     expected[2] = 'E';
     expected[3] = 'F';
-    expected[4] = 1;
+    expected[4] = 2;
     require(read_bytes(run.path()) == expected, "empty run differs from independent wire fixture");
     require(info.row_count == 0 && info.encoded_bytes == 0 && info.file_bytes == 37, "empty run totals wrong");
     require(context.stats().bytes_written == 37, "writer did not count physical bytes");
@@ -200,7 +242,7 @@ void test_truncation_at_every_byte_and_trailing_data() {
 void test_header_schema_lengths_checksum_and_footer_corruption() {
     const auto original = integer_fixture();
     // Corrupt header, record and footer fields independently.
-    for (std::size_t offset : {0, 4, 5, 13, 14, 15, 45, 46, 62, 70}) {
+    for (std::size_t offset : {0, 4, 5, 13, 14, 15, 22, 45, 46, 62, 70}) {
         auto changed = original;
         changed[offset] ^= 0x40;
         expect_invalid(changed, integer_schema());
@@ -214,7 +256,7 @@ void test_header_schema_lengths_checksum_and_footer_corruption() {
     // A valid checksum must not bypass RowCodec validation.
     auto bad_row = original;
     bad_row[23] = 'X';
-    const std::array<unsigned char, 8> digest{0x85, 0xc6, 0xf6, 0xb8, 0x18, 0x56, 0xf4, 0xfc};
+    const std::array<unsigned char, 8> digest{0xff, 0x53, 0x53, 0x4b, 0x02, 0xd1, 0xf4, 0xc9};
     for (std::size_t i = 0; i < digest.size(); i++) {
         bad_row[46 + i] = static_cast<char>(digest[i]);
     }
@@ -436,6 +478,8 @@ int main() {
         {"empty wire fixture and lifecycle", test_empty_wire_fixture},
         {"round trip across buffers and metrics", test_round_trip_across_buffers_and_metrics},
         {"zero-column row is not footer", test_zero_column_row_is_not_footer},
+        {"key offset wire format", test_key_offset_wire_format},
+        {"key offsets round trip", test_key_offsets_round_trip},
         {"truncation at every byte and trailing data", test_truncation_at_every_byte_and_trailing_data},
         {"header/schema/length/checksum/footer corruption", test_header_schema_lengths_checksum_and_footer_corruption},
         {"failed read preserves output", test_failure_preserves_output_and_is_terminal},

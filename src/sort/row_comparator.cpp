@@ -1,5 +1,6 @@
 #include "rqe/sort/row_comparator.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -89,6 +90,15 @@ void RowComparator::validate_row(const Row& row) const {
 }
 
 int RowComparator::compare(const Row& left, const Row& right) const {
+    std::size_t offset = 0;
+    return compare_from(left, right, 0, offset);
+}
+
+std::size_t RowComparator::key_arity() const noexcept {
+    return key_.size();
+}
+
+int RowComparator::compare_from(const Row& left, const Row& right, std::size_t from, std::size_t& offset) const {
     if (
         left.column_count() != schema_.column_count() ||
         right.column_count() != schema_.column_count()
@@ -99,7 +109,8 @@ int RowComparator::compare(const Row& left, const Row& right) const {
     stats_.row_comparisons++;
 
     // Key columns are compared in priority order, and the first difference decides.
-    for (const auto& key_column : key_) {
+    for (offset = from; offset < key_.size(); offset++) {
+        const auto& key_column = key_[offset];
         const auto& column = schema_.column(key_column.index);
         const auto& lhs = left.value(key_column.index);
         const auto& rhs = right.value(key_column.index);
@@ -140,6 +151,22 @@ int RowComparator::compare(const Row& left, const Row& right) const {
         }
     }
     return 0;
+}
+
+int RowComparator::compare_coded(const Row& left, std::size_t left_offset, const Row& right, std::size_t right_offset,
+                                 std::size_t& loser_offset) const {
+    // An offset beyond the key, such as unknown_offset, carries no information.
+    if (left_offset > key_.size() || right_offset > key_.size()) {
+        return compare_from(left, right, 0, loser_offset);
+    }
+    // Different offsets decide by themselves, and two offsets at the arity mean both keys equal the base's, so they tie.
+    if (left_offset != right_offset || left_offset >= key_.size()) {
+        stats_.row_comparisons++;
+        stats_.offset_decided_comparisons++;
+        loser_offset = std::min(left_offset, right_offset);
+        return left_offset == right_offset ? 0 : left_offset > right_offset ? -1 : 1;
+    }
+    return compare_from(left, right, left_offset, loser_offset);
 }
 
 bool RowComparator::operator()(const Row& left, const Row& right) const {

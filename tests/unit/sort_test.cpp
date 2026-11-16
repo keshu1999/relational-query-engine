@@ -466,6 +466,152 @@ void test_presorted_runs_chain() {
     }
 }
 
+// A row's values as text, so outputs with and without coding compare whatever their schema.
+std::string row_text(const Row& row) {
+    std::string text;
+    for (std::size_t i = 0; i < row.column_count(); i++) {
+        const auto& value = row.value(i);
+        if (value.is_null()) {
+            text += "NULL|";
+        } else if (const auto* number = std::get_if<std::int64_t>(&value.storage())) {
+            text += std::to_string(*number) + '|';
+        } else if (const auto* real = std::get_if<double>(&value.storage())) {
+            text += std::to_string(*real) + '|';
+        } else {
+            const auto& stored = std::get<ValueString>(value.storage());
+            text += std::string{stored.data(), stored.size()} + '|';
+        }
+    }
+    return text;
+}
+
+struct CodingRun {
+    std::vector<std::string> rows;
+    ExecutionStats stats;
+};
+
+// Runs one sort, optionally grouping, with or without offset-value coding, and checks its memory and cleanup.
+// Run files charge memory by path length, so runs being compared share a directory and spill at the same rows.
+CodingRun run_with_coding(const std::vector<Row>& input, const Schema& schema, const SortKey& key, std::size_t budget,
+                          const std::optional<Grouping>& grouping, bool coding,
+                          const rqe::test::TemporaryDirectory& directory) {
+    auto scan = std::make_unique<ScanPlan>(schema, input);
+    const SortPlan plan = grouping ? SortPlan{std::move(scan), key, *grouping} : SortPlan{std::move(scan), key};
+    ExecutionOptions options{budget, directory.path().string(), 42, false};
+    options.offset_value_coding = coding;
+    ExecutionContext context{options};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    CodingRun run;
+    Row row;
+    while (iterator->next(row)) {
+        run.rows.push_back(row_text(row));
+    }
+    iterator->close();
+    row = Row{};
+    require(context.memory().peak_bytes() <= budget && context.memory().used_bytes() == 0 &&
+            std::filesystem::is_empty(directory.path()), "a coded sort broke its budget or cleanup");
+    run.stats = context.stats();
+    return run;
+}
+
+// One of the coding test's input shapes.
+// Shapes 0 to 3 mix ties and order, 4 and 5 rise or fall strictly and then repeat the same keys shuffled, 6 and 7 rise or fall with each key seven times, and 8 rises with each key three times.
+std::vector<Row> coding_input(int shape, std::int64_t rows) {
+    const char* texts[] = {"x", "xy", "y"};
+    // Under b descending with NULLs first, each a's four rows rise as NULL, y, xy, x.
+    const char* rising[] = {nullptr, "y", "xy", "x"};
+    std::vector<Row> input;
+    const std::int64_t half = rows / 2;
+    for (std::int64_t n = 0; n < rows; n++) {
+        if (shape == 4 || shape == 5) {
+            const std::int64_t p = n >= half ? ((n - half) * 7919) % half : shape == 4 ? n : half - 1 - n;
+            const char* text = rising[p % 4];
+            input.push_back(Row{{Value{p / 4}, text ? Value{text} : Value::null(DataType::String), Value{n}}});
+            continue;
+        }
+        std::int64_t a = 0;
+        switch (shape) {
+        case 0: a = (n * 7) % 5; break;
+        case 1: a = n / 7; break;
+        case 2: a = (rows - n) / 7; break;
+        case 3: a = (n * 7) % 401; break;
+        case 6: a = n / 7; break;
+        case 7: a = (rows - n) / 7; break;
+        default: a = n / 3; break;
+        }
+        const auto b = shape >= 6 ? 0 : (n * 13) % 4;
+        input.push_back(Row{{Value{a}, b == 3 ? Value::null(DataType::String) : Value{texts[b]}, Value{n}}});
+    }
+    return input;
+}
+
+// Offset-value coding changes how many key columns a sort reads and how often a grouping compares, never its rows or spills.
+// Spills with early merges, rising and falling chains with rows held in memory and ties, and grouping inside the sort all take part.
+// Chains merging beside runs that share their leading keys, and distinct over chains whose keys span run boundaries, read the offsets where runs join.
+// Run structure depends on the platform's row sizes and the temporary path, so such a case tries sizes in turn until one shows what it needs.
+void test_offset_value_coding_changes_column_reads_only() {
+    const Schema schema{{{"a", DataType::Int64}, {"b", DataType::String, true}, {"id", DataType::Int64}}};
+    const SortKey key{KeyColumn{0}, KeyColumn{1, SortDirection::Descending, NullOrder::First}};
+    // needs lists what a case must show for its joints to matter: a chain, other merge inputs, resident rows, and early merges.
+    enum Need { chain = 1, beside = 2, resident = 4, merged = 8 };
+    using Sizes = std::vector<std::pair<std::int64_t, std::size_t>>;
+    struct Case { const char* label; int shape; Sizes sizes; int grouping; int needs = 0; };
+    const Sizes beside_sizes{{3000, 131072}, {1000, 131072}, {600, 65536}, {1400, 98304}};
+    const std::vector<Case> cases{
+        {"duplicates", 0, {{3000, 16384}}, 0}, {"rising with ties", 1, {{1500, 65536}}, 0},
+        {"falling with ties", 2, {{1500, 65536}}, 0}, {"distinct", 3, {{4000, 16384}}, 1}, {"grouping", 3, {{4000, 16384}}, 2},
+        {"rising chain beside runs", 4, beside_sizes, 0, chain | beside},
+        {"falling chain beside runs", 5, beside_sizes, 0, chain | beside},
+        {"rising chain beside runs after early merges", 4, {{1000, 32768}, {4600, 65536}, {4600, 49152}, {600, 24576}}, 0,
+         chain | beside | merged},
+        {"distinct over a rising chain after early merges", 8, {{2200, 16384}, {1400, 16384}, {1800, 16384}}, 1, chain | merged},
+        {"distinct over a rising chain with resident rows", 6, {{3000, 131072}, {1000, 49152}, {1400, 65536}, {1800, 98304}}, 1,
+         chain | resident},
+        {"distinct over a falling chain with resident rows", 7, {{1500, 65536}, {1000, 49152}, {1400, 65536}, {1800, 98304}}, 1,
+         chain | resident}};
+    for (const auto& item : cases) {
+        std::optional<Grouping> grouping;
+        if (item.grouping == 1) {
+            grouping = Grouping::distinct();
+        } else if (item.grouping == 2) {
+            grouping = Grouping::aggregate({Aggregate::count_rows("n"), Aggregate::sum(2, "s")});
+        }
+        bool shown = false;
+        for (const auto& [rows, budget] : item.sizes) {
+            const std::string label = std::string{item.label} + " at " + std::to_string(rows) + " rows";
+            const auto input = coding_input(item.shape, rows);
+            const rqe::test::TemporaryDirectory directory;
+            const auto coded = run_with_coding(input, schema, key, budget, grouping, true, directory);
+            const auto plain = run_with_coding(input, schema, key, budget, grouping, false, directory);
+            require(coded.rows == plain.rows, (label + ": coding changed the sorted rows").c_str());
+            require(coded.stats.bytes_written > 0, (label + ": the sort did not spill").c_str());
+            require(coded.stats.bytes_written == plain.stats.bytes_written &&
+                    coded.stats.sort_metrics.back().intermediate_merge_count == plain.stats.sort_metrics.back().intermediate_merge_count,
+                    (label + ": coding changed the spills").c_str());
+            // A grouping reads ties from offsets instead of comparing, while a plain sort makes exactly the same matches.
+            if (grouping) {
+                require(coded.stats.row_comparisons < plain.stats.row_comparisons, (label + ": grouping still compared every tie").c_str());
+            } else {
+                require(coded.stats.row_comparisons == plain.stats.row_comparisons, (label + ": coding changed the matches").c_str());
+            }
+            require(coded.stats.key_column_comparisons < plain.stats.key_column_comparisons,
+                    (label + ": coding saved no column reads").c_str());
+            require(plain.stats.offset_decided_comparisons == 0 &&
+                    (coded.stats.offset_decided_comparisons > 0 || (item.shape != 0 && item.shape != 3)),
+                    (label + ": offsets settled comparisons only with coding on").c_str());
+            const auto& shape = coded.stats.sort_metrics.back();
+            shown = ((item.needs & chain) == 0 || shape.chained_runs > 0) && ((item.needs & beside) == 0 || shape.final_fan_in > 1) &&
+                    ((item.needs & resident) == 0 || shape.in_memory_rows > 0) &&
+                    ((item.needs & merged) == 0 || shape.intermediate_merge_count > 0);
+            if (shown) {
+                break;
+            }
+        }
+        require(shown, (std::string{item.label} + ": no size joins runs the way this case needs").c_str());
+    }
+}
+
 void test_oversized_rows_fail_before_merging() {
     // Rows near a fifth of the budget leave no guaranteed two-way merge, so planning rejects them before any merge starts.
     rqe::test::TemporaryDirectory directory;
@@ -896,6 +1042,7 @@ int main() {
         {"external sort skewed row sizes", test_external_sort_skewed_row_sizes},
         {"presorted runs chain", test_presorted_runs_chain},
         {"chaining gives way to wide keys and rows", test_chaining_gives_way_to_wide_keys_and_rows},
+        {"offset-value coding changes column reads only", test_offset_value_coding_changes_column_reads_only},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"spilling grows with the excess", test_spilling_grows_with_the_excess},

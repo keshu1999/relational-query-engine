@@ -91,6 +91,46 @@ foreach(distribution IN ITEMS random ascending descending duplicates constant nu
     endforeach()
 endforeach()
 
+function(report_field output field variable)
+    if(NOT output MATCHES "\n${field}=([0-9]+)\n")
+        message(FATAL_ERROR "${field} is missing\n${output}")
+    endif()
+    set(${variable} "${CMAKE_MATCH_1}" PARENT_SCOPE)
+endfunction()
+
+# Offset-value coding changes only how many key columns a sort reads, in memory, spilling, and far beyond memory.
+# Both sorts share one temporary directory, so their run paths, and with them their spills, are the same length.
+foreach(case IN ITEMS "2000;100000000;duplicates;compound" "3000;65536;duplicates;single" "20000;65536;nulls;compound"
+                      "50000;1048576;duplicates;compound" "10000;32768;duplicates;compound")
+    list(GET case 0 rows)
+    list(GET case 1 budget)
+    list(GET case 2 distribution)
+    list(GET case 3 key)
+    set(label "sort ${rows} ${budget} ${distribution} ${key}")
+    run_sort(0 sort ${rows} ${budget} ${distribution} ${key})
+    set(coded "${last_output}")
+    run_sort(0 sort ${rows} ${budget} ${distribution} ${key} uncoded)
+    set(uncoded "${last_output}")
+    if(NOT coded MATCHES "offset_coding=on\n" OR NOT uncoded MATCHES "offset_coding=off\n" OR
+       NOT coded MATCHES "PASS: sort\n$" OR NOT uncoded MATCHES "PASS: sort\n$")
+        message(FATAL_ERROR "${label}: coded and uncoded sorts did not both verify\n${coded}\n${uncoded}")
+    endif()
+    foreach(field IN ITEMS row_comparisons key_column_comparisons offset_decided_comparisons initial_runs
+                           intermediate_merges bytes_written)
+        report_field("${coded}" ${field} coded_${field})
+        report_field("${uncoded}" ${field} uncoded_${field})
+    endforeach()
+    foreach(field IN ITEMS row_comparisons initial_runs intermediate_merges bytes_written)
+        if(NOT coded_${field} EQUAL uncoded_${field})
+            message(FATAL_ERROR "${label}: coding changed ${field} from ${uncoded_${field}} to ${coded_${field}}\n${coded}")
+        endif()
+    endforeach()
+    if(NOT uncoded_offset_decided_comparisons EQUAL 0 OR
+       NOT coded_key_column_comparisons LESS uncoded_key_column_comparisons)
+        message(FATAL_ERROR "${label}: coding saved no key column reads\n${coded}\n${uncoded}")
+    endif()
+endforeach()
+
 foreach(rows IN ITEMS 0 1 2)
     run_sort(0 sort ${rows} 65536)
     if(NOT last_output MATCHES "rows_output=${rows}\n" OR NOT last_output MATCHES "initial_runs=0\n")

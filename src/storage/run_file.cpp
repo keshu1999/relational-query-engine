@@ -22,7 +22,11 @@ constexpr std::array magic{
     std::byte{0x45},
     std::byte{0x46}
 };
-constexpr std::byte version{1};
+constexpr std::byte version{2};
+// A record's length word keeps its row's key offset plus one in the top byte, or zero when the offset is unknown.
+constexpr int offset_shift = 56;
+constexpr std::uint64_t length_mask = (std::uint64_t{1} << offset_shift) - 1;
+constexpr std::size_t unknown_offset = static_cast<std::size_t>(-1);
 constexpr std::uint64_t footer_bytes = 24;
 constexpr std::uint64_t checksum_bytes = 8;
 constexpr std::uint64_t minimum_row_bytes = 13;
@@ -57,6 +61,11 @@ std::uint64_t checksum(std::span<const std::byte> bytes) {
         hash = (hash ^ std::to_integer<std::uint8_t>(byte)) * 1099511628211ULL;
     }
     return hash;
+}
+
+// FNV-1a over a record's encoded row followed by its offset byte, so a damaged offset fails the check like a damaged row.
+std::uint64_t record_checksum(std::span<const std::byte> encoded, std::uint64_t offset_code) {
+    return (checksum(encoded) ^ offset_code) * 1099511628211ULL;
 }
 
 // One explicit budgeted buffer, with stdio's own data buffering disabled.
@@ -332,16 +341,24 @@ RunWriter::RunWriter(const TempRunFile& file, const Schema& schema,
 RunWriter::~RunWriter() = default;
 
 void RunWriter::append(const Row& row) {
+    append(row, unknown_offset);
+}
+
+void RunWriter::append(const Row& row, std::size_t offset) {
     if (impl_->failed || impl_->finished) {
         throw std::logic_error("RunWriter is no longer writable");
     }
     try {
         auto encoded = RowCodec::encode(row, impl_->schema, impl_->context.memory());
+        if (encoded.size() > length_mask) {
+            throw std::length_error("Run file: row too large");
+        }
+        const std::uint64_t offset_code = offset < 255 ? offset + 1 : 0;
         const auto rows = checked_add(impl_->info.row_count, 1);
         const auto bytes = checked_add(impl_->info.encoded_bytes, encoded.size());
-        impl_->file.write_integer(encoded.size());
+        impl_->file.write_integer(encoded.size() | (offset_code << offset_shift));
         impl_->file.write(encoded);
-        impl_->file.write_integer(checksum(encoded));
+        impl_->file.write_integer(record_checksum(encoded, offset_code));
         impl_->info.row_count = rows;
         impl_->info.encoded_bytes = bytes;
     } catch (...) {
@@ -399,6 +416,11 @@ RunReader::RunReader(const std::filesystem::path& path, const Schema& schema,
 RunReader::~RunReader() = default;
 
 bool RunReader::next(Row& output) {
+    std::size_t offset = 0;
+    return next(output, offset);
+}
+
+bool RunReader::next(Row& output, std::size_t& offset) {
     if (impl_->closed || impl_->failed) {
         throw std::logic_error("RunReader is closed or failed");
     }
@@ -406,8 +428,10 @@ bool RunReader::next(Row& output) {
         return false;
     }
     try {
-        const auto length = impl_->file.read_integer();
-        if (length == 0) {
+        const auto word = impl_->file.read_integer();
+        const auto length = word & length_mask;
+        const auto offset_code = word >> offset_shift;
+        if (word == 0) {
             const auto rows = impl_->file.read_integer();
             const auto bytes = impl_->file.read_integer();
             if (rows != impl_->info.row_count || bytes != impl_->info.encoded_bytes) {
@@ -427,13 +451,14 @@ bool RunReader::next(Row& output) {
         EncodedRow encoded{BudgetAllocator<std::byte>{impl_->context.memory()}};
         encoded.resize(static_cast<std::size_t>(length));
         impl_->file.read(encoded);
-        if (impl_->file.read_integer() != checksum(encoded)) {
+        if (impl_->file.read_integer() != record_checksum(encoded, offset_code)) {
             throw std::invalid_argument("Run file: row checksum mismatch");
         }
         auto candidate = RowCodec::decode(encoded, impl_->schema, impl_->context.memory());
         const auto rows = checked_add(impl_->info.row_count, 1);
         const auto bytes = checked_add(impl_->info.encoded_bytes, length);
         output = std::move(candidate);
+        offset = offset_code == 0 ? unknown_offset : static_cast<std::size_t>(offset_code - 1);
         impl_->info.row_count = rows;
         impl_->info.encoded_bytes = bytes;
         return true;

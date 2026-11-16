@@ -34,6 +34,9 @@ public:
 
     // A failed append/finish makes this writer terminal and releases its buffers.
     void append(const Row& row);
+    // Also stores the row's key offset, the first key position where it differs from the row before it, which a sort's merge reads back.
+    // Offsets of 255 or more, including the unknown offset std::size_t(-1), are stored as unknown.
+    void append(const Row& row, std::size_t offset);
     // Writes the footer, flushes and closes.
     // It is idempotent after success, and since it does not fsync it gives no durability guarantee.
     [[nodiscard]] RunFileInfo finish();
@@ -61,6 +64,8 @@ public:
     // EOF verifies the footer, counts and trailing bytes, then releases the file and buffers.
     // A failure is terminal, and an explicit close() also makes next() invalid.
     [[nodiscard]] bool next(Row& output);
+    // Also sets offset to the stored key offset, or std::size_t(-1) when the writer stored none.
+    [[nodiscard]] bool next(Row& output, std::size_t& offset);
     void close();
     // Running totals, fully verified only at EOF.
     // file_bytes is the size at open.

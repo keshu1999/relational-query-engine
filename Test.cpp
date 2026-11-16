@@ -111,11 +111,11 @@ void require_stdout() {
 
 void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
-           << "       Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound]\n"
-           << "       Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single|compound] [MAX_ROWS]\n"
+           << "       Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded]\n"
+           << "       Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded] [MAX_ROWS]\n"
            << "       Test.exe run --input FILE --schema SPEC [--where CONDITION] [OPERATION]\n"
            << "                    [--select COLUMNS] [--memory BYTES] [--output FILE] [--stats]\n"
-           << "                    [--no-header] [--no-witness]\n"
+           << "                    [--no-header] [--no-witness] [--no-offset-coding]\n"
            << "           OPERATION is --sort KEYS, --distinct [KEYS], --group KEYS --agg AGGREGATES,\n"
            << "           or --join FILE --join-schema SPEC [--on PAIRS] [--mode MODE], and --in-stream\n"
            << "           moves distinct or grouping out of the sort.\n"
@@ -268,7 +268,8 @@ void print_file_summary(std::string_view mode, const std::filesystem::path& outp
            << "rows_scanned=" << stats.rows_scanned << '\n'
            << "rows_output=" << info.row_count << '\n'
            << "row_comparisons=" << stats.row_comparisons << '\n'
-           << "key_column_comparisons=" << stats.key_column_comparisons << '\n';
+           << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+           << "offset_decided_comparisons=" << stats.offset_decided_comparisons << '\n';
     print_sort_metrics(report, stats);
     report << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
            << "bytes_read=" << stats.bytes_read << '\n'
@@ -352,6 +353,7 @@ void run_demo(std::string_view mode) {
            << "rows_output=" << rows.size() << '\n'
            << "row_comparisons=" << stats.row_comparisons << '\n'
            << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+           << "offset_decided_comparisons=" << stats.offset_decided_comparisons << '\n'
            << "PASS: " << mode << '\n';
     emit(std::cout, report.str(), use_color(1));
 }
@@ -362,6 +364,7 @@ struct SortArguments {
     rqe::queries::KeyDistribution distribution = rqe::queries::KeyDistribution::Random;
     bool compound = false;
     std::uint64_t max_rows = 200000;
+    bool coding = true;
 };
 
 struct QueryArguments {
@@ -436,6 +439,8 @@ SortArguments parse_sort_arguments(bool sweep, int argc, char* argv[]) {
             arguments.distribution = found->second;
         } else if (rest[i] == "single" || rest[i] == "compound") {
             arguments.compound = rest[i] == "compound";
+        } else if (rest[i] == "uncoded") {
+            arguments.coding = false;
         } else if (const auto max_rows = parse_number(rest[i]); sweep && max_rows) {
             if (*max_rows == 0) {
                 throw std::invalid_argument("MAX_ROWS must be positive");
@@ -444,7 +449,7 @@ SortArguments parse_sort_arguments(bool sweep, int argc, char* argv[]) {
         } else {
             throw std::invalid_argument("unknown option '" + std::string{rest[i]} +
                                         "' (options: random, ascending, descending, duplicates, constant, nulls, "
-                                        "single, compound" + (sweep ? ", or a positive MAX_ROWS)" : ")"));
+                                        "single, compound, uncoded" + (sweep ? ", or a positive MAX_ROWS)" : ")"));
         }
     }
     return arguments;
@@ -488,6 +493,7 @@ struct SortOutcome {
     std::uint64_t rows = 0;
     std::uint64_t comparisons = 0;
     std::uint64_t key_comparisons = 0;
+    std::uint64_t offset_decided = 0;
     std::uint64_t bytes_read = 0;
     std::uint64_t bytes_written = 0;
     std::size_t peak_bytes = 0;
@@ -495,8 +501,10 @@ struct SortOutcome {
 
 // Runs one witnessed sort and independently checks key order and, among tied keys, the order seq requires.
 SortOutcome sort_once(std::uint64_t rows, std::size_t memory_bytes, rqe::queries::KeyDistribution distribution,
-                      bool compound, bool witnessed = true) {
-    rqe::ExecutionContext context{rqe::project::make_execution_options(memory_bytes)};
+                      bool compound, bool coding, bool witnessed = true) {
+    auto execution_options = rqe::project::make_execution_options(memory_bytes);
+    execution_options.offset_value_coding = coding;
+    rqe::ExecutionContext context{execution_options};
     rqe::queries::QueryOptions options;
     options.witnessed = witnessed;
     const auto plan = rqe::queries::make_sort(rqe::queries::generated_sort_relation(rows, distribution), compound,
@@ -537,7 +545,7 @@ SortOutcome sort_once(std::uint64_t rows, std::size_t memory_bytes, rqe::queries
     }
     const auto& stats = context.stats();
     return {stats.sort_metrics.back(), emitted, stats.row_comparisons, stats.key_column_comparisons,
-            stats.bytes_read, stats.bytes_written, context.memory().peak_bytes()};
+            stats.offset_decided_comparisons, stats.bytes_read, stats.bytes_written, context.memory().peak_bytes()};
 }
 
 // Comparisons relative to the log2(N!) lower bound for distinct keys.
@@ -550,12 +558,13 @@ void print_sort_header(std::ostream& output, std::string_view mode, const SortAr
     output << "mode=" << mode << '\n'
            << "distribution=" << distribution_name(arguments.distribution) << '\n'
            << "key=" << (arguments.compound ? "compound" : "single") << '\n'
-           << "memory_bytes=" << arguments.memory_bytes << '\n';
+           << "memory_bytes=" << arguments.memory_bytes << '\n'
+           << "offset_coding=" << (arguments.coding ? "on" : "off") << '\n';
 }
 
 void run_sort(const SortArguments& arguments) {
     const auto outcome = sort_once(arguments.rows, arguments.memory_bytes, arguments.distribution,
-                                   arguments.compound);
+                                   arguments.compound, arguments.coding);
     rqe::ExecutionStats stats;
     stats.sort_metrics.push_back(outcome.metrics);
     std::ostringstream report;
@@ -563,6 +572,7 @@ void run_sort(const SortArguments& arguments) {
     report << "rows_output=" << outcome.rows << '\n'
            << "row_comparisons=" << outcome.comparisons << '\n'
            << "key_column_comparisons=" << outcome.key_comparisons << '\n'
+           << "offset_decided_comparisons=" << outcome.offset_decided << '\n'
            << "comparisons_per_log2_factorial=" << comparison_ratio(outcome) << '\n';
     print_sort_metrics(report, stats);
     report << "peak_accounted_bytes=" << outcome.peak_bytes << '\n'
@@ -599,7 +609,8 @@ std::uint64_t largest_holding(std::uint64_t low, std::uint64_t max_rows, Holds&&
 // The boundary search runs without witnesses, since it only needs the metrics, and every table row is witnessed.
 void run_sort_sweep(const SortArguments& arguments) {
     const auto search = [&](std::uint64_t rows) {
-        return sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound, false).metrics;
+        return sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound, arguments.coding,
+                         false).metrics;
     };
     const std::uint64_t max_rows = arguments.max_rows;
     const std::uint64_t fit = largest_holding(1, max_rows, [&](std::uint64_t rows) {
@@ -629,7 +640,8 @@ void run_sort_sweep(const SortArguments& arguments) {
            << "rows\tinitial_runs\tspilled_rows\tresident_rows\tintermediate_merges\tfinal_fan_in"
            << "\tbytes_written\tcomparisons\tcomparisons_per_log2_factorial\tpeak_accounted_bytes\n";
     for (const auto rows : sizes) {
-        const auto outcome = sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound);
+        const auto outcome = sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound,
+                                       arguments.coding);
         const auto& metrics = outcome.metrics;
         report << rows << '\t' << metrics.initial_run_count << '\t' << metrics.initial_run_rows << '\t'
                << metrics.in_memory_rows << '\t' << metrics.intermediate_merge_count << '\t'
@@ -646,6 +658,7 @@ struct RunArguments {
     std::optional<std::filesystem::path> output;
     bool stats = false;
     bool witnessed = true;
+    bool coding = true;
 };
 
 rqe::MergeJoinMode parse_mode(std::string_view text) {
@@ -731,6 +744,8 @@ RunArguments parse_run_arguments(int argc, char* argv[]) {
             arguments.stats = true;
         } else if (flag == "--no-witness") {
             arguments.witnessed = false;
+        } else if (flag == "--no-offset-coding") {
+            arguments.coding = false;
         } else {
             throw std::invalid_argument("unknown flag '" + std::string{flag} + "'");
         }
@@ -819,7 +834,9 @@ int run_command(int argc, char* argv[]) {
         return 2;
     }
     try {
-        rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
+        auto execution_options = rqe::project::make_execution_options(arguments.memory_bytes);
+        execution_options.offset_value_coding = arguments.coding;
+        rqe::ExecutionContext context{execution_options};
         run_pipeline(arguments, *plan, context, buffer_bytes);
         require_stdout();
         return 0;
@@ -969,6 +986,7 @@ void run_query(const QueryArguments& arguments) {
            << "rows_output=" << rows << '\n'
            << "row_comparisons=" << stats.row_comparisons << '\n'
            << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+           << "offset_decided_comparisons=" << stats.offset_decided_comparisons << '\n'
            << "sort_passes=" << stats.sort_metrics.size() << '\n'
            << "all_sorts_initial_runs=" << spilled_runs << '\n';
     // The detailed measurements below describe the query's last sort.

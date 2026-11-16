@@ -406,6 +406,75 @@ void test_ordered_stretches_stay_stable() {
     }
 }
 
+// Rows over a three-column key mixing types, directions and NULL orders, drawn from small domains so neighbors often share prefixes.
+Schema coded_schema() {
+    return Schema{std::vector<Column>{{"a", DataType::Int64, true}, {"b", DataType::String, true},
+                                      {"c", DataType::Double}, {"id", DataType::Int64}}};
+}
+
+SortKey coded_key() {
+    return SortKey{KeyColumn{0}, KeyColumn{1, SortDirection::Descending, NullOrder::First}, KeyColumn{2}};
+}
+
+std::vector<Row> coded_rows(std::mt19937_64& generator, std::size_t count, int shape) {
+    const char* texts[] = {"", "a", "ab", "b"};
+    std::vector<Row> rows;
+    for (std::size_t i = 0; i < count; i++) {
+        const auto pick = [&](std::uint64_t n) { return static_cast<std::int64_t>(generator() % n); };
+        std::int64_t a = pick(4);
+        if (shape == 1) {
+            a = static_cast<std::int64_t>(i / 7);
+        } else if (shape == 2) {
+            a = static_cast<std::int64_t>(count - i) / 3;
+        } else if (shape == 3) {
+            a = 1;
+        }
+        const std::int64_t b = pick(5);
+        rows.push_back(Row{{a == 3 && shape == 0 ? Value::null(DataType::Int64) : Value{a},
+                            b == 4 ? Value::null(DataType::String) : Value{texts[b]},
+                            Value{static_cast<double>(pick(3)) - 0.5}, Value{static_cast<std::int64_t>(i)}}});
+    }
+    return rows;
+}
+
+// The offsets a sort returns are each row's first key difference from its predecessor, and coding changes the column reads alone.
+void test_sort_offsets_match_neighbors() {
+    std::mt19937_64 generator{7};
+    std::uint64_t coded_columns = 0;
+    std::uint64_t plain_columns = 0;
+    std::uint64_t decided = 0;
+    for (std::size_t count : {0, 1, 2, 3, 5, 17, 64, 100, 257, 1000, 3000}) {
+        for (int shape = 0; shape < 4; shape++) {
+            auto rows = coded_rows(generator, count, shape);
+            auto plain_rows = rows;
+            ExecutionStats coded{};
+            ExecutionStats plain{};
+            ExecutionStats oracle{};
+            const RowComparator coded_comparator{coded_schema(), coded_key(), coded};
+            const RowComparator plain_comparator{coded_schema(), coded_key(), plain};
+            const RowComparator oracle_comparator{coded_schema(), coded_key(), oracle};
+            std::vector<std::uint8_t> offsets;
+            stable_merge_sort(rows, coded_comparator, offsets);
+            stable_merge_sort(plain_rows, plain_comparator);
+            check_output(rows, plain_rows);
+            require(offsets.size() == count, "the sort returned the wrong number of offsets");
+            for (std::size_t i = 0; i < count; i++) {
+                std::size_t expected = 0;
+                if (i > 0) {
+                    (void)oracle_comparator.compare_from(rows[i - 1], rows[i], 0, expected);
+                }
+                require(offsets[i] == expected, "a sorted row's offset is not its first key difference from its predecessor");
+            }
+            require(coded.row_comparisons == plain.row_comparisons, "coding changed the number of row comparisons");
+            require(coded.key_column_comparisons <= plain.key_column_comparisons, "coding read more key columns");
+            coded_columns += coded.key_column_comparisons;
+            plain_columns += plain.key_column_comparisons;
+            decided += coded.offset_decided_comparisons;
+        }
+    }
+    require(coded_columns < plain_columns && decided > 0, "offset-value coding saved no key column reads");
+}
+
 void test_late_compound_key_failure_preserves_rows() {
     check_invalid_input_unchanged(integer_schema(),
         SortKey{KeyColumn{0}, KeyColumn{1}}, {
@@ -571,6 +640,7 @@ int main() {
         {"seeded sizes and comparison bound", test_seeded_sizes_and_comparison_bound},
         {"presorted input takes linear comparisons", test_presorted_input_takes_linear_comparisons},
         {"ordered stretches stay stable", test_ordered_stretches_stay_stable},
+        {"sort offsets match neighbors", test_sort_offsets_match_neighbors},
         {"late compound-key failure preserves rows", test_late_compound_key_failure_preserves_rows},
         {"wrong width preserves rows", test_wrong_width_preserves_rows},
         {"invalid non-key column preserves rows", test_invalid_non_key_column_preserves_rows},

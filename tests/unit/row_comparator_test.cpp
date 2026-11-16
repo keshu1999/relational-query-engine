@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -393,6 +395,94 @@ void test_strict_weak_order_with_nan_and_null() {
 
 }
 
+// A four-column key over every type, mixing directions and NULL orders, so offsets meet every comparison rule.
+Schema coded_schema() {
+    return Schema{std::vector<Column>{{"a", DataType::Int64, true}, {"b", DataType::String, true},
+                                      {"c", DataType::Double, true}, {"d", DataType::Boolean, true}}};
+}
+
+SortKey coded_key() {
+    return SortKey{KeyColumn{0}, KeyColumn{1, SortDirection::Descending, NullOrder::First},
+                   KeyColumn{2, SortDirection::Ascending, NullOrder::First}, KeyColumn{3, SortDirection::Descending}};
+}
+
+// Values drawn from small domains, so rows often share long key prefixes, with NULLs, NaN and both signed zeros.
+Row coded_row(std::mt19937_64& rng) {
+    const auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<std::uint64_t>(n)); };
+    const int a = pick(4);
+    const int b = pick(5);
+    const int c = pick(6);
+    const int d = pick(3);
+    const char* texts[] = {"", "a", "ab", "b"};
+    const double doubles[] = {-0.0, 0.0, 1.5, std::nan(""), -2.0};
+    return Row{{a == 3 ? Value::null(DataType::Int64) : Value{std::int64_t{a}},
+                b == 4 ? Value::null(DataType::String) : Value{texts[b]},
+                c == 5 ? Value::null(DataType::Double) : Value{doubles[c]},
+                d == 2 ? Value::null(DataType::Boolean) : Value{d == 1}}};
+}
+
+void test_compare_from_reports_first_difference() {
+    ExecutionStats stats{};
+    const RowComparator comparator{coded_schema(), coded_key(), stats};
+    const Row base{{Value{1}, Value{"x"}, Value{2.0}, Value{true}}};
+    const Row rows[] = {Row{{Value{2}, Value{"x"}, Value{2.0}, Value{true}}}, Row{{Value{1}, Value{"w"}, Value{2.0}, Value{true}}},
+                        Row{{Value{1}, Value{"x"}, Value{3.0}, Value{true}}}, Row{{Value{1}, Value{"x"}, Value{2.0}, Value{false}}}};
+    std::size_t offset = 0;
+    for (std::size_t position = 0; position < 4; position++) {
+        require(comparator.compare_from(base, rows[position], 0, offset) != 0 && offset == position,
+                "compare_from did not report the first differing key position");
+    }
+    require(comparator.compare(base, base) == 0 && comparator.compare_from(base, base, 0, offset) == 0 && offset == 4,
+            "equal keys must report the key arity");
+    const auto columns = stats.key_column_comparisons;
+    require(comparator.compare_from(base, rows[3], 3, offset) == -1 && offset == 3 && stats.key_column_comparisons == columns + 1,
+            "compare_from must start at the given position");
+    require(comparator.key_arity() == 4, "key arity must count the key columns");
+}
+
+// Every coded comparison must order rows as a full comparison does and report the loser's offset against the winner.
+void test_coded_comparisons_match_full_comparisons() {
+    std::mt19937_64 rng{11};
+    ExecutionStats stats{};
+    const RowComparator comparator{coded_schema(), coded_key(), stats};
+    std::size_t decided = 0;
+    for (int trial = 0; trial < 20000; trial++) {
+        std::vector<Row> rows{coded_row(rng), coded_row(rng), coded_row(rng)};
+        std::stable_sort(rows.begin(), rows.begin() + 1 + static_cast<std::ptrdiff_t>(rng() % 3), comparator);
+        const auto base = std::min_element(rows.begin(), rows.end(), comparator) - rows.begin();
+        const Row& left = rows[(base + 1) % 3];
+        const Row& right = rows[(base + 2) % 3];
+        std::size_t left_offset = 0;
+        std::size_t right_offset = 0;
+        std::size_t expected_offset = 0;
+        (void)comparator.compare_from(rows[base], left, 0, left_offset);
+        (void)comparator.compare_from(rows[base], right, 0, right_offset);
+        const int expected = comparator.compare_from(left, right, 0, expected_offset);
+        const auto before = stats.offset_decided_comparisons;
+        std::size_t loser_offset = 0;
+        const int actual = comparator.compare_coded(left, left_offset, right, right_offset, loser_offset);
+        decided += stats.offset_decided_comparisons - before;
+        require(actual == expected, "a coded comparison ordered rows differently from a full comparison");
+        require(loser_offset == expected_offset, "a coded comparison reported the wrong offset for its loser");
+    }
+    require(decided > 2000, "offsets settled too few of the coded comparisons");
+}
+
+void test_offsets_settle_comparisons_without_columns() {
+    ExecutionStats stats{};
+    const RowComparator comparator{coded_schema(), coded_key(), stats};
+    const Row row{{Value{1}, Value{"x"}, Value{2.0}, Value{true}}};
+    std::size_t loser = 0;
+    require(comparator.compare_coded(row, 3, row, 1, loser) == -1 && loser == 1, "the larger offset must sort first");
+    require(comparator.compare_coded(row, 0, row, 2, loser) == 1 && loser == 0, "the smaller offset must lose");
+    require(comparator.compare_coded(row, 4, row, 4, loser) == 0 && loser == 4, "keys equal to the base must tie");
+    require(stats.key_column_comparisons == 0 && stats.row_comparisons == 3 && stats.offset_decided_comparisons == 3,
+            "offset-decided comparisons must count as row comparisons without reading columns");
+    require(comparator.compare_coded(row, RowComparator::unknown_offset, row, 2, loser) == 0 && loser == 4 &&
+            stats.key_column_comparisons == 4 && stats.offset_decided_comparisons == 3,
+            "an unknown offset must compare every key column");
+}
+
 int main() {
     return rqe::test::run_tests({
         {"key column defaults", test_key_column_defaults},
@@ -418,5 +508,8 @@ int main() {
         {"input rows unchanged", test_input_rows_unchanged},
         {"stable sort integration", test_stable_sort_integration},
         {"strict weak order with NaN and NULL", test_strict_weak_order_with_nan_and_null},
+        {"compare from reports the first difference", test_compare_from_reports_first_difference},
+        {"coded comparisons match full comparisons", test_coded_comparisons_match_full_comparisons},
+        {"offsets settle comparisons without columns", test_offsets_settle_comparisons_without_columns},
     });
 }

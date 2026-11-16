@@ -16,6 +16,8 @@ struct ExecutionOptions {
     std::filesystem::path temporary_directory = std::filesystem::temp_directory_path();
     std::uint64_t random_seed = 42;
     bool tracing_enabled = false;
+    // Whether sorts carry offset-value codes, which settle many comparisons without reading key columns.
+    bool offset_value_coding = true;
 };
 
 class ExecutionContext {

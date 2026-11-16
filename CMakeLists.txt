@@ -164,6 +164,13 @@ add_custom_target(run-sort-distributions
     USES_TERMINAL
     VERBATIM
 )
+add_custom_target(run-sort-coding
+    COMMAND $<TARGET_FILE:rqe_driver> sort 50000 1048576 duplicates compound
+    COMMAND $<TARGET_FILE:rqe_driver> sort 50000 1048576 duplicates compound uncoded
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
 add_custom_target(run-sort-sweep-full
     COMMAND $<TARGET_FILE:rqe_driver> sort-sweep 100000000 random single 700000
     DEPENDS rqe_driver

@@ -19,6 +19,10 @@ struct ExecutionStats {
 
     // One entry per successful Sort open(), in completion order.
     std::vector<SortMetrics> sort_metrics;
+
+    // Row comparisons that offset-value codes settled without reading any key column, a subset of row_comparisons.
+    // It comes last so that positional initializers of the fields above keep their meaning.
+    std::uint64_t offset_decided_comparisons = 0;
 };
 
 }
