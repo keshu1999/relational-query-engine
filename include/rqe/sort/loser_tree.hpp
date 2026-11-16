@@ -31,12 +31,11 @@ public:
 
 // Stable multiway merge of pre-sorted sources, where tied keys resolve to the lower source index, so callers must pass sources in original input order.
 // Offset-value codes settle most matches without reading key columns, since every loser on the winner's path is coded against that winner.
-// Tree bookkeeping is reserved against the budget, and each source's current row carries its own storage charges.
-// Without coding, every match compares key columns from the first and streamed offsets are unknown.
-// The comparator must outlive the tree.
+// Tree bookkeeping is reserved against the budget, each source's current row carries its own storage charges, and the comparator must outlive the tree.
 // A source or allocation failure is terminal and leaves output unspecified.
 class LoserTree {
 public:
+    // Without coding, every match compares key columns from the first, and streamed offsets are unknown.
     LoserTree(std::vector<std::unique_ptr<MergeSource>> sources,
               const RowComparator& comparator, MemoryBudget& memory, bool coding = true);
 

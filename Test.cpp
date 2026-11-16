@@ -806,6 +806,8 @@ void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::Exe
         report << "rows_scanned=" << stats.rows_scanned << '\n'
                << "rows_output=" << rows << '\n'
                << "row_comparisons=" << stats.row_comparisons << '\n'
+               << "key_column_comparisons=" << stats.key_column_comparisons << '\n'
+               << "offset_decided_comparisons=" << stats.offset_decided_comparisons << '\n'
                << "sort_passes=" << stats.sort_metrics.size() << '\n';
         print_sort_metrics(report, stats);
         report << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'

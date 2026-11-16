@@ -68,7 +68,7 @@ intermediate_merges=2
 intermediate_fan_ins=5,9
 final_fan_in=4
 chained_runs=0
-peak_accounted_bytes=59667
+peak_accounted_bytes=59771
 bytes_written=366750
 PASS: sort
 ```
@@ -475,7 +475,7 @@ Measured with these commands, against the same engine without adaptive sorting:
 |---|---|---|---|---|
 | 200,000 ascending rows in 1 MiB | 200,000 instead of 2,221,919 | 0 instead of 1 | 1 instead of 28 | 19.8 MB instead of 32.6 MB |
 | 200,000 descending rows in 1 MiB | 200,001 instead of 1,835,051 | 0 instead of 1 | 1 instead of 28 | 19.8 MB instead of 32.6 MB |
-| 200,000 random rows in 1 MiB | 3,638,995 instead of 3,631,524 | 1, unchanged | 28, unchanged | 32.5 MB, unchanged |
+| 200,000 random rows in 1 MiB | 3,638,995 instead of 3,631,524 | 1, unchanged | 28, unchanged | 32.5 MB instead of 32.6 MB |
 | 2,000 ascending or descending rows in memory | 1,999 instead of 10,864 and 11,088 | none | none | none |
 | 2,000 random rows in memory | 19,471 instead of 19,395 | none | none | none |
 
@@ -514,14 +514,14 @@ Measured with these commands and the driver's `uncoded` option. The queries have
 |---|---|---|---|---|
 | 50,000 duplicate-heavy rows in 1 MiB, compound key | 715,497, unchanged | 506,675 instead of 1,082,603 (53% fewer) | 259,001 | 4.95 MB, unchanged |
 | The same with a single-column key | 708,192, unchanged | 139,660 instead of 708,192 (80% fewer) | 568,532 | 4.95 MB, unchanged |
-| 20,000 duplicate-heavy rows in 64 KiB, 142 runs and 22 early merges, compound key | 265,545, unchanged | 191,219 instead of 401,067 (52% fewer) | 94,391 | 5.69 MB, unchanged |
-| 20,000 rows with NULL keys in 64 KiB, compound key | 253,508, unchanged | 258,507 instead of 290,265 (11% fewer) | 0 | 5.58 MB, unchanged |
+| 20,000 duplicate-heavy rows in 64 KiB, 142 runs and 21 early merges, compound key | 266,269, unchanged | 192,197 instead of 402,693 (52% fewer) | 94,151 | 5.68 MB, unchanged |
+| 20,000 rows with NULL keys in 64 KiB, compound key | 254,144, unchanged | 259,143 instead of 291,098 (11% fewer) | 0 | 5.56 MB, unchanged |
 | 2,000 duplicate-heavy rows in memory, compound key | 19,047, unchanged | 13,557 instead of 27,050 (50% fewer) | 7,491 | none |
 | 50,000 random rows in 1 MiB | 735,750, unchanged | 735,750, unchanged | 0 | 4.95 MB, unchanged |
-| `query-5 in-sort 20000 65536`, grouping inside Sort | 238,984 instead of 302,916 (21% fewer) | 208,924 instead of 302,916 (31% fewer) | 30,060 | 2.78 MB, unchanged |
-| `query-6 in-sort 20000 65536`, distinct inside Sort | 290,505 instead of 377,699 (23% fewer) | 278,071 instead of 468,568 (41% fewer) | 30,436 | 4.14 MB, unchanged |
+| `query-5 in-sort 20000 65536`, grouping inside Sort | 239,355 instead of 303,103 (21% fewer) | 208,190 instead of 303,103 (31% fewer) | 31,165 | 2.77 MB, unchanged |
+| `query-6 in-sort 20000 65536`, distinct inside Sort | 317,325 instead of 410,216 (23% fewer) | 281,989 instead of 508,779 (45% fewer) | 53,338 | 4.50 MB, unchanged |
 
-NULL keys sort last and share their first column, so comparisons among them start at the second column, which saves reads without settling any comparison by offsets alone. Random keys differ in their first column, so they gain nothing. Peak accounted memory rises by the offsets and their sort scratch, 5,520 bytes at 1 MiB, always within the budget.
+NULL keys sort last and share their first column, so comparisons among them start at the second column, which saves reads without settling any comparison by offsets alone. Random keys differ in their first column, so they gain nothing. Peak accounted memory rises by the offsets and their sort scratch, 5,507 bytes at 1 MiB, always within the budget. The counts come from macOS with the default temporary directory. Each run is charged for its file path, so sorts that spill at small budgets shift slightly with the directory's path length, while coded and uncoded sorts always make the same comparisons and writes.
 
 The tests below run under `make test-sort`, except the run file test, which runs under `make test-storage`.
 
