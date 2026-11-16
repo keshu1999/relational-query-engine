@@ -3,7 +3,7 @@
 A C++20 query execution engine for memory-constrained relational processing. Plans are trees of Volcano-style iterators that share one enforced memory budget, and every operator can run between witnesses that verify its result while the plan executes.
 
 - **Bounded memory:** Rows, buffers, run files, join groups, and witness state are charged to one budget before they are allocated.
-- **External merge sort without cliffs:** Stable with graceful degradation as input outgrows memory, and reports comparison counts against log2(N!).
+- **External merge sort without cliffs:** Stable with graceful degradation as input outgrows memory, adaptive to input already in key order, and reports comparison counts against log2(N!).
 - **In-sort and in-stream aggregation:** Duplicate removal and `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`, inside the sort or over sorted input.
 - **Merge-join family:** Inner, outer, semi, and anti joins, and intersection, union, and difference, with SQL NULL semantics.
 - **Runtime verification:** Input/output witnesses check each operator's result while the plan runs and fail the query on a mismatch.
@@ -269,7 +269,7 @@ Each new run is compared with the run before it. A run whose first key is at or 
 
 Chaining keeps only the key columns of the newest run's first and last rows. It stops for the rest of a sort when four such copies would take more than an eighth of the budget, when sixteen of the widest rows no longer fit in memory, or when memory runs short: before an input row would be rejected, and before growing the run list or copying keys would leave a spill without room. Admission reserves nothing for chaining, so until its first spill a sort uses memory exactly as it would without chaining, and the final merge frees the kept keys before planning its memory. Sorts with very wide keys or rows therefore run as they would without chaining.
 
-While run descriptors fit in their eighth of the budget, presorted input beyond memory therefore needs no intermediate merge and a final merge of one input. With `Test.exe sort 200000 1048576 ascending`, the sort takes 200,000 comparisons instead of 2,221,919, skips the merge pass, and writes 19.8 MB instead of 32.6 MB, while random keys pay 0.2% more comparisons for the scans. A merge of a contiguous window inside one chain keeps the chain whole and copies its runs back to back through one reader, without comparisons. When chains outnumber the final fan-in they are dropped and the runs merge as usual. Run descriptors still share an eighth of the budget, so at budgets of a few tens of KiB a long presorted input reaches that limit and its runs merge early, which rewrites them but costs no comparisons.
+While run descriptors fit in their eighth of the budget, presorted input beyond memory therefore needs no intermediate merge and a final merge of one input. With `Test.exe sort 200000 1048576 ascending`, the sort takes 200,000 comparisons, needs no merge pass, and writes 19.8 MB, where the same engine without adaptive sorting takes 2,221,919 comparisons, one merge pass, and 32.6 MB. Random keys pay 0.2% more comparisons for the scans. A merge of a contiguous window inside one chain keeps the chain whole and copies its runs back to back through one reader, without comparisons. When chains outnumber the final fan-in they are dropped and the runs merge as usual. Run descriptors still share an eighth of the budget, so at budgets of a few tens of KiB a long presorted input reaches that limit and its runs merge early, which rewrites them but costs no comparisons.
 
 ### Grouping and Duplicate Removal
 
@@ -375,7 +375,7 @@ ctest --test-dir build-asan --output-on-failure
 
 **Slow tests.** The boundary-input matrix is the longest suite, especially under sanitizers. Run the other suites by label, for example `make test-sort`.
 
-**Slow sweeps.** `sort-sweep` runs a few dozen full sorts, about twenty to find each boundary by binary search and one per table row. At large budgets each sort holds hundreds of thousands of rows, so use a Release build. `sort-sweep 100000000 random single 700000` takes about 20 seconds in Release.
+**Slow sweeps.** `sort-sweep` runs a few dozen full sorts, about twenty to find each boundary by binary search and one per table row. At large budgets each sort holds hundreds of thousands of rows, so use a Release build. `sort-sweep 100000000 random single 700000` takes about 15 seconds in Release.
 
 ## Status and Roadmap
 
@@ -424,6 +424,57 @@ ctest --test-dir build-asan --output-on-failure
 - arithmetic expressions in conditions and projections
 - a catalog with durable tables and `INSERT`, `UPDATE`, and `DELETE`
 - a SQL parser, planner, and optimizer producing these same physical plans
+
+## Extra Credit
+
+One of the six extensions beyond the core engine is implemented. The other five are also listed under Not Yet Implemented above.
+
+| Extension | Status |
+|---|---|
+| Adaptive sort for pre-sorted input | Implemented, described below and in [Adaptive Sorting](#adaptive-sorting) |
+| Asynchronous read-ahead and forecasting | Not implemented |
+| Offset-value coding | Not implemented |
+| Cache-size runs in memory | Not implemented |
+| Hash join | Not implemented |
+| Merge sort across memory, SSD, and HDD tiers | Not implemented |
+
+### Adaptive Sort for Pre-Sorted Input
+
+Sort takes advantage of input that already arrives in key order, rising or falling, both in memory and beyond it.
+
+- In memory, a batch whose keys never fall, or never rise, ties included, takes one comparison per row, because the merge sort merges the ordered stretches it finds instead of sorting from scratch.
+- Beyond memory, runs that arrive in key order form a chain that the final merge reads as one input, so presorted input needs no intermediate merge while run descriptors fit in their eighth of the budget.
+- Ties keep their input order throughout. Chaining switches off for keys or rows too wide to copy cheaply and when memory runs short, and until its first spill a sort uses memory exactly as it would without chaining.
+
+Run it:
+
+```sh
+./build/Test.exe sort 200000 1048576 ascending   # chained_runs above zero and final_fan_in=1
+./build/Test.exe sort 200000 1048576 random      # no chains and one intermediate merge, for comparison
+make sort-distributions                          # every key distribution with a compound key
+```
+
+Measured with these commands, against the same engine without adaptive sorting:
+
+| Input | Comparisons | Intermediate merges | Final merge inputs | Bytes written |
+|---|---|---|---|---|
+| 200,000 ascending rows in 1 MiB | 200,000 instead of 2,221,919 | 0 instead of 1 | 1 instead of 28 | 19.8 MB instead of 32.6 MB |
+| 200,000 descending rows in 1 MiB | 200,001 instead of 1,835,051 | 0 instead of 1 | 1 instead of 28 | 19.8 MB instead of 32.6 MB |
+| 200,000 random rows in 1 MiB | 3,638,995 instead of 3,631,524 | 1, unchanged | 28, unchanged | 32.5 MB, unchanged |
+| 2,000 ascending or descending rows in memory | 1,999 instead of 10,864 and 11,088 | none | none | none |
+| 2,000 random rows in memory | 19,471 instead of 19,395 | none | none | none |
+
+Random input pays 0.2 to 0.4% more comparisons for the scan that looks for ordered stretches.
+
+The tests below all run under `make test-sort`.
+
+- The merge sort takes exactly one comparison per row on seven monotone shapes, including falling keys with ties, and keeps ties in input order.
+- Presorted runs chain into one merge input, rising and falling, with ties, valleys, and peaks, and after early merges at small budgets.
+- Ascending, descending, and constant keys in the boundary-input matrix form one chain with no intermediate merge, in Sort and in in-sort distinct and grouping.
+- The driver's presorted sorts stay within 0.15 times log2(N!) comparisons.
+- Wide keys, wide rows, and a grouping with a late wide key sort under the budgets that sufficed without chaining, and chaining switches off for them.
+
+Its limits are listed under Partial above. Falling input with repeated keys does not chain across runs, and at budgets of a few tens of KiB a long presorted input still merges runs early, though those merges cost no comparisons.
 
 ## Configuration
 
