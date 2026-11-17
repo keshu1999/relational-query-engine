@@ -604,14 +604,26 @@ private:
     // Offsets are an optimization, so admission reserves nothing for them, and spill and merge decisions read memory as if they were not held.
     void sort_rows(std::size_t count) {
         release_offsets();
+        const std::size_t cache_rows = cache_run_rows();
         const std::size_t with_offsets = count * (sizeof(Row) + 2) + 4 * allocation_slack_bytes;
         if (coding_ && context_.memory().remaining_bytes() >= with_offsets) {
             const std::size_t before = context_.memory().used_bytes();
-            stable_merge_sort(rows_, count, comparator_, offsets_);
+            metrics_.cache_runs += stable_merge_sort(rows_, count, comparator_, offsets_, cache_rows);
             offsets_bytes_ = context_.memory().used_bytes() - before;
         } else {
-            stable_merge_sort(rows_, count, comparator_);
+            metrics_.cache_runs += stable_merge_sort(rows_, count, comparator_, cache_rows);
         }
+    }
+
+    // Rows per cache-sized run, from the bytes each row of the batch holds, or 0 when cache runs are off.
+    [[nodiscard]] std::size_t cache_run_rows() const noexcept {
+        const std::size_t cache_bytes = context_.options().cache_bytes;
+        if (cache_bytes == 0 || rows_.empty()) {
+            return 0;
+        }
+        const std::size_t used = held_bytes();
+        const std::size_t row_bytes = std::max<std::size_t>(1, (used > opened_used_ ? used - opened_used_ : 0) / rows_.size());
+        return std::max<std::size_t>(2, cache_bytes / row_bytes);
     }
 
     // Keeps admitting only if collapsing freed a quarter of the batch, which bounds the repeated sorting.

@@ -37,8 +37,9 @@ ctest --test-dir build --output-on-failure
 
 | Command | Purpose |
 |---|---|
-| `Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded]` | Sort generated rows under a budget and report the sort's measurements |
-| `Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [MAX_ROWS]` | Find the largest in-memory and single-merge inputs and tabulate sorts around both |
+| `Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached]` | Sort generated rows under a budget and report the sort's measurements |
+| `Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [MAX_ROWS]` | Find the largest in-memory and single-merge inputs and tabulate sorts around both |
+| `Test.exe sort-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded]` | Time the same sort with and without cache-sized runs, after a witnessed sort of each |
 | `Test.exe run --input FILE --schema SPEC [options]` | Run a filter, sort, distinct, grouping, join, or projection over CSV or run files (see below) |
 | `Test.exe query-1` ... `query-4 [ROWS MEMORY_BYTES]` | Run a join example on sample data, or on generated data under a budget |
 | `Test.exe query-5\|query-6 [in-stream\|in-sort] [ROWS MEMORY_BYTES]` | Run a grouping example with the aggregation in a streaming operator or inside the sort |
@@ -50,7 +51,7 @@ ctest --test-dir build --output-on-failure
 - `sort` generates `(key INT64 nullable, seq INT64, payload STRING)` rows, where `seq` is the input position.
 - `DISTRIBUTION` is `random` (default), `ascending`, `descending`, `duplicates` (ten key values), `constant`, or `nulls` (every fourth key NULL, sorted last).
 - A compound key orders `seq` descending after the key. The driver independently checks key order and, among tied keys, the order stability requires.
-- `uncoded` sorts without offset-value coding, for comparison.
+- `uncoded` sorts without offset-value coding, and `uncached` without cache-sized runs, for comparison.
 
 Sort, query, and file commands report the sort's measurements. An abridged example from `Test.exe sort 2000 65536`, whose first runs grow from a small spill to full batches:
 
@@ -75,6 +76,7 @@ PASS: sort
 
 - `row_comparisons` counts every comparison of two rows, `key_column_comparisons` the key columns those comparisons read, and `offset_decided_comparisons` the row comparisons that offset-value codes settled without reading any key column.
 - `in_memory_rows` counts rows that were sorted and merged without ever being written.
+- `cache_runs` counts the cache-sized runs that in-memory sorts formed and merged at once.
 - `chained_runs` counts runs the final merge read straight after another run, because their keys already followed in order, and `final_fan_in` counts such a chain as one input.
 - Queries report their last sort in detail and count every sort's runs in `all_sorts_initial_runs`.
 - `sort-sweep` prints one table row per input size, with runs, rows written, merges, and comparisons per log2(N!).
@@ -111,7 +113,8 @@ PASS: sort
 | `--output FILE` | Write a new `.csv`, `.tsv`, or run file instead of printing |
 | `--memory BYTES`, `--stats` | Set the budget, and print the measurements to standard error |
 | `--no-header`, `--no-witness` | CSV files without a header line, and running without witnesses |
-| `--no-offset-coding` | Sort without offset-value coding, which changes only the comparison counts |
+| `--no-offset-coding` | Sort without offset-value coding, which changes only the comparison counts and peak memory |
+| `--no-cache-runs` | Sort each in-memory batch whole instead of as cache-sized runs, which changes only the comparison counts, peak memory, and time |
 
 Every step runs between witnesses unless `--no-witness` is given. In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument and condition errors exit with 2 before anything runs, and a failure while running, such as a malformed record, exits with 1 after the rows printed so far.
 
@@ -133,6 +136,7 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | `make sort-spill`, `make sort-sweep` | Sort 20,000 rows under 64 KiB. Sweep the sort's boundaries at 1 MiB |
 | `make sort-sweep-full` | Sweep at the full 100 MB budget up to 700,000 rows. Run it with `BUILD_DIR=out/release BUILD_TYPE=Release`, about 15 seconds |
 | `make sort-distributions` | Sort 50,000 rows in 1 MiB for each key distribution, with a compound key. Ascending, descending, and constant keys show adaptive sorting: `chained_runs` above zero and one final merge input |
+| `make sort-cache` | Time 200,000 rows sorted in memory with and without cache-sized runs. Use a Release build, since Debug timings say little |
 | `make sort-coding` | Sort 50,000 duplicate-heavy rows in 1 MiB with a compound key, with and without offset-value coding, which reads fewer key columns for the same comparisons and bytes written |
 | `make query-1` ... `make query-6` | Run each example query on its sample data |
 | `make queries-spill` | Run every example query on generated data under budgets small enough that every sort spills |
@@ -283,6 +287,10 @@ The in-memory merge sort produces offsets as it merges, and its scan for ordered
 
 Row comparisons are still counted one per match, so `offset_decided_comparisons` and the drop in `key_column_comparisons` show the saving. Offsets take one byte per row, with as much again as scratch while a batch sorts, and only from memory free at that moment, and they last only until the batch's runs are written. Every spill and merge decision reads memory as if the offsets were not held, and the offsets give way before any allocation that needs their bytes, so a sort spills, merges, and writes exactly as it would without coding. Rows that stay in memory join the final merge without offsets, because the merge stays open while consumers and siblings use memory. Keys of 255 or more columns sort without coding, and `--no-offset-coding` or the driver's `uncoded` option turns it off.
 
+### Cache-Sized Runs
+
+A batch larger than the processor cache, `CACHE_SIZE` in `include/MemHierarchy.h` (1 MB), is sorted as runs of about that size, each sorted on its own while it stays in the cache, and then merged all at once through a tree of losers that keeps the offset-value codes. That replaces the merge sort's passes over the whole batch beyond the cache with a single pass. Ties go to the earlier run, so the sort stays stable. Each run holds as many rows as fit in the cache at the batch's average held bytes per row. The merge's bookkeeping, a few words per run, is charged to the budget only when it fits, and otherwise the batch sorts whole, so spills, merges, and output are identical with and without cache-sized runs and the peak memory rises by at most that bookkeeping. Batches that fit in the cache, which includes every sort at budgets under about 1 MB, and input the scan finds already in order sort as before. `--no-cache-runs` or the driver's `uncached` option turns them off.
+
 ### Grouping and Duplicate Removal
 
 Grouping moves rows through three formats:
@@ -340,6 +348,8 @@ The boundary-input matrix (`make test-boundaries`) runs Sort, duplicate removal 
 - join and set results in the key order each mode promises, with right and full outer rows ordered by whichever side is present, before the rows are compared with the oracle
 
 The driver tests also hold the sort to its reported measurements. For every distribution and both key forms, in memory at the full budget, spilling under 64 KiB, and across many runs under 1 MiB, the listed run sizes must add up to the reported sums, written and resident rows must add up to the input, and comparisons must stay within 1.15 times log2(N!), or within 0.15 times for keys already in order. With input many times the budget (10,000 rows under 32 KiB and 50,000 under 64 KiB), where merges are few-way and runs merge early, the bound for unordered keys is 1.25 times.
+
+Cache-sized runs are tested against the whole-batch sort for stretch sizes from two rows to more than the input, with and without offsets, and on and off in Sort in memory, spilling, and with distinct, which must give identical rows and spills.
 
 Offset-value coding is tested on and off over spilling, chained, and grouping sorts, which must produce identical rows and bytes written while reading fewer key columns, and the driver tests require coded and uncoded sorts to make the same comparisons, runs, merges, and writes.
 
@@ -413,6 +423,7 @@ ctest --test-dir build-asan --output-on-failure
 - Size-aware intermediate merges: When runs outnumber the final fan-in, the smallest contiguous runs merge first, sized so every later merge uses the full fan-in
 - Adaptive I/O buffers: Buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass
 - Early merging: Once run descriptors would take an eighth of the budget, Sort merges runs during run formation, each time taking the window that rewrites the fewest bytes per run removed, so comparisons stay near log2(N!) even with input many times the budget
+- Cache-sized runs: In-memory batches larger than the processor cache sort as cache-sized runs merged at once, which replaces the merge sort's passes over memory beyond the cache with one
 - Offset-value coding: Each row carries the first key column where it differs from the row before it, in memory and in run files, so merges and groupings settle most comparisons of keys that share leading columns without reading them, and spill exactly as they would without coding
 - Adaptive sorting: Ordered stretches in a batch merge without a full sort, and runs that arrive in key order, rising or falling, are read back to back as one merge input, so presorted input takes one comparison per row in memory and, while run descriptors fit in their share of the budget, no merge pass beyond it
 - In-sort aggregation: Tied keys collapse in memory before any spill and again in every merge, so a grouping whose result fits in memory never writes a run
@@ -428,6 +439,7 @@ ctest --test-dir build-asan --output-on-failure
 - Falling input with repeated keys sorts each batch in one comparison per row, but its runs chain only where a run boundary falls between two different keys, so with more runs than one final merge reads, its chains are dropped and it merges as usual.
 - When run descriptors allow only a handful of runs, as at 16 KiB with a long temporary directory path, input far beyond the budget still rewrites large runs repeatedly. 20,000 rows under 16 KiB take 1.44 to 2.83 times log2(N!) comparisons across 19 path lengths measured.
 - For distinct and grouping inside Sort, the witness filters that check kept rows and `MIN`/`MAX` values are probabilistic and weaken as they fill, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests. InStream checks all of them exactly.
+- Cache-sized runs speed up in-memory sorting only modestly here, because the budget limits a batch to a few hundred thousand rows. A merge of many runs also pays for every tree level, so partly ordered keys take up to about a quarter more comparisons than the whole-batch merge sort, which stops early when one side runs out.
 - Offset-value codes stay inside Sort. InStream grouping, merge join, and the rows a sort keeps in memory for its final merge compare without them, and keys whose first column already differs, such as unique single-column keys, gain nothing.
 - Set operations implement DISTINCT semantics only. The ALL variants are not available.
 - Conditions compare columns and literals but have no arithmetic or functions, and `run` applies one operation per invocation.
@@ -435,7 +447,6 @@ ctest --test-dir build-asan --output-on-failure
 **Not Yet Implemented**:
 
 - asynchronous read-ahead with forecasting for merge inputs
-- cache-sized runs merged into memory-sized runs
 - hash join as an alternative to merge join
 - merge sorting across memory, SSD, and HDD tiers
 - arithmetic expressions in conditions and projections
@@ -444,14 +455,14 @@ ctest --test-dir build-asan --output-on-failure
 
 ## Extra Credit
 
-Two of the six extensions beyond the core engine are implemented. The other four are also listed under Not Yet Implemented above.
+Three of the six extensions beyond the core engine are implemented. The other three are also listed under Not Yet Implemented above.
 
 | Extension | Status |
 |---|---|
 | Adaptive sort for pre-sorted input | Implemented, described below and in [Adaptive Sorting](#adaptive-sorting) |
 | Asynchronous read-ahead and forecasting | Not implemented |
 | Offset-value coding | Implemented, described below and in [Offset-Value Coding](#offset-value-coding) |
-| Cache-size runs in memory | Not implemented |
+| Cache-size runs in memory | Implemented, described below and in [Cache-Sized Runs](#cache-sized-runs) |
 | Hash join | Not implemented |
 | Merge sort across memory, SSD, and HDD tiers | Not implemented |
 
@@ -510,7 +521,7 @@ make sort-coding                                                   # both sorts 
 ./build/Test.exe sort 50000 1048576 duplicates compound uncoded   # the same sort without coding
 ```
 
-Measured with these commands and the driver's `uncoded` option. The queries have no such option, so they are compared with the engine before offset-value coding, whose reports match `uncoded` exactly across the driver's sort and query commands.
+Measured with these commands and the driver's `uncoded` option. The queries have no such option, so they are compared with the engine before offset-value coding, whose reports match the current engine's exactly across the driver's sort and query commands when both `uncoded` and `uncached` are given.
 
 | Input | Row comparisons | Key columns read | Settled by offsets alone | Bytes written |
 |---|---|---|---|---|
@@ -536,9 +547,45 @@ The tests below run under `make test-sort`, except the run file test, which runs
 
 Its limits are listed under Partial above. Codes stay inside Sort, and keys whose first column already differs gain nothing.
 
+### Cache-Size Runs in Memory
+
+Sort orders an in-memory batch larger than the processor cache as cache-sized runs, sorted one at a time, and then merges them all at once.
+
+- Each run holds as many rows as fit in `CACHE_SIZE` (1 MB in `include/MemHierarchy.h`) at the batch's bytes per row, so each run's sort stays in the cache.
+- One merge through a tree of losers replaces the merge sort's passes over the whole batch beyond the cache, keeping stability and offset-value codes.
+- It is on by default and changes only comparison counts, time, and peak memory, which rises by at most the merge's bookkeeping of a few words per run. Spills, merges, bytes written, and output are identical with and without it, and the bookkeeping is used only when it fits in the budget.
+
+Run it, preferably in a Release build:
+
+```sh
+make BUILD_DIR=out/release BUILD_TYPE=Release sort-cache    # sort-bench 200000 100000000
+./out/release/Test.exe sort 200000 100000000 random          # cache_runs above zero
+./out/release/Test.exe sort 200000 100000000 random uncached # the same sort with whole batches
+```
+
+Measured with `sort-bench` in a Release build on macOS, as the median of five runs each. Times vary by a few percent between runs and machines, so treat them as indicative:
+
+| Input | Cache-sized runs | Median time | Row comparisons | Bytes written |
+|---|---|---|---|---|
+| 200,000 random rows in memory | 62 | 194 ms instead of 208 ms (7% faster) | 3,275,913 instead of 3,272,870 (0.1% more) | none |
+| 200,000 duplicate-heavy rows in memory | 62 | 129 ms instead of 136 ms (5% faster) | 3,155,505 instead of 3,150,347 (0.2% more) | none |
+| 200,000 random rows in memory, compound key | 62 | 195 ms instead of 216 ms (10% faster) | 3,275,913 instead of 3,272,870 (0.1% more) | none |
+| 1,500,000 random rows in 100 MB, spilling | 511 | 2,616 ms instead of 2,714 ms (4% faster) | 30,609,150 instead of 30,473,105 (0.4% more) | 148.5 MB, unchanged |
+
+The gain is modest because the budget limits an in-memory batch to a few hundred thousand rows of this shape, where the whole-batch sort makes only a few passes beyond the cache, and generating and scanning the rows takes part of each time.
+
+The tests below run under `make test-sort`.
+
+- The merge sort with cache-sized runs gives exactly the whole-batch sort's order, ties included, for stretch sizes from two rows to more than the input, on random, rising, falling, and constant keys, with each row's offset its first key difference from the row before it.
+- Input already in order keeps its one comparison per row, and a budget that holds only the whole-batch sort makes the sort fall back to it.
+- Sort with cache-sized runs on and off, in memory, spilling, and with distinct, gives identical rows, bytes written, runs, and merges.
+- The driver checks that cache-sized runs are used exactly when enabled, and `sort-bench` checks both orders with witnesses before timing them.
+
+Its limits are listed under Partial above. The gain is modest at the batch sizes the budget allows, and partly ordered keys take more comparisons.
+
 ## Configuration
 
-- `include/MemHierarchy.h` defines the modeled hierarchy: A 1 MB cache, 100 MB of memory (`MEMORY_SIZE`), and SSD and HDD latency and bandwidth, with transfer sizes of 256 KiB for SSD and 4 MiB for HDD chosen to keep latency near 7% and 11% of each transfer. These parameters do not yet enable automatic storage tiers.
+- `include/MemHierarchy.h` defines the modeled hierarchy: A 1 MB cache, 100 MB of memory (`MEMORY_SIZE`), and SSD and HDD latency and bandwidth, with transfer sizes of 256 KiB for SSD and 4 MiB for HDD chosen to keep latency near 7% and 11% of each transfer. In-memory sorts size their cache-sized runs from the cache. These parameters do not yet enable automatic storage tiers.
 - `include/rqe/config/execution_defaults.hpp` sets the 64 MiB default for contexts created through the C++ API. Budgets can also be set per `ExecutionContext`.
 
 ## Project Layout

@@ -171,6 +171,12 @@ add_custom_target(run-sort-coding
     USES_TERMINAL
     VERBATIM
 )
+add_custom_target(run-sort-cache
+    COMMAND $<TARGET_FILE:rqe_driver> sort-bench 200000 100000000
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
 add_custom_target(run-sort-sweep-full
     COMMAND $<TARGET_FILE:rqe_driver> sort-sweep 100000000 random single 700000
     DEPENDS rqe_driver

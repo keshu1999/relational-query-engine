@@ -6,7 +6,7 @@ BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -78,6 +78,9 @@ sort-distributions: configure
 sort-coding: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-coding --parallel "$(JOBS)"
 
+sort-cache: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-cache --parallel "$(JOBS)"
+
 sort-sweep-full: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-sweep-full --parallel "$(JOBS)"
 
@@ -133,6 +136,7 @@ help:
 	  'make sort-in-memory Sort 1,000 rows at the full budget, entirely in memory' \
 	  'make sort-distributions Sort 50,000 rows in 1 MiB for each key distribution with a compound key' \
 	  'make sort-coding  Sort 50,000 duplicate-heavy rows in 1 MiB with and without offset-value coding' \
+	  'make sort-cache   Time 200,000 rows sorted in memory with and without cache-sized runs (use BUILD_TYPE=Release)' \
 	  'make sort-spill   Sort 20,000 generated rows under 64 KiB, spilling and merging runs' \
 	  'make sort-sweep   Tabulate sorts around the in-memory and single-merge boundaries at 1 MiB' \
 	  'make sort-sweep-full Sweep at the full 100 MB budget up to 700,000 rows (use BUILD_TYPE=Release)' \
@@ -156,4 +160,4 @@ help:
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
 	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2' \
-	  'SQL parsing and the planned sort optimizations are not available yet.'
+	  'SQL parsing, read-ahead, hash join, and storage tiers are not available yet.'

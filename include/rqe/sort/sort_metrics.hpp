@@ -43,6 +43,8 @@ struct SortMetrics {
     // Runs the final merge read straight after another run of the same chain instead of merging them.
     std::size_t chained_runs = 0;
     std::size_t merge_buffer_bytes = 0;
+    // Cache-sized runs that in-memory sorts formed and merged at once, across every batch.
+    std::uint64_t cache_runs = 0;
 
     void record_initial_run(const RunMetrics& run);
 

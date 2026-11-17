@@ -27,11 +27,13 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -111,11 +113,12 @@ void require_stdout() {
 
 void print_usage(std::ostream& output) {
     output << "Usage: Test.exe [scan|sort|witness|--help]\n"
-           << "       Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded]\n"
-           << "       Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded] [MAX_ROWS]\n"
+           << "       Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded] [uncached]\n"
+           << "       Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded] [uncached] [MAX_ROWS]\n"
+           << "       Test.exe sort-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded]\n"
            << "       Test.exe run --input FILE --schema SPEC [--where CONDITION] [OPERATION]\n"
            << "                    [--select COLUMNS] [--memory BYTES] [--output FILE] [--stats]\n"
-           << "                    [--no-header] [--no-witness] [--no-offset-coding]\n"
+           << "                    [--no-header] [--no-witness] [--no-offset-coding] [--no-cache-runs]\n"
            << "           OPERATION is --sort KEYS, --distinct [KEYS], --group KEYS --agg AGGREGATES,\n"
            << "           or --join FILE --join-schema SPEC [--on PAIRS] [--mode MODE], and --in-stream\n"
            << "           moves distinct or grouping out of the sort.\n"
@@ -132,6 +135,8 @@ void print_usage(std::ostream& output) {
            << "MEMORY_BYTES (at most MEMORY_SIZE); DISTRIBUTION is random (default),\n"
            << "ascending, descending, duplicates, constant or nulls. sort-sweep finds the\n"
            << "largest in-memory and single-merge inputs and tabulates sorts around them.\n"
+           << "uncoded and uncached turn off offset-value coding and cache-sized runs, and\n"
+           << "sort-bench times one sort with and without cache-sized runs.\n"
            << "Queries 1-4 read students, enrollment and courses; queries 5-6 read\n"
            << "T(A INT64, B STRING). Every operator in a query runs between witnesses.\n"
            << "Without ROWS a query runs its fixture and verifies the printed rows;\n"
@@ -256,6 +261,7 @@ void print_sort_metrics(std::ostream& output, const rqe::ExecutionStats& stats) 
     list("intermediate_run_rows", metrics.intermediate_merges, [](const auto& merge) { return merge.produced.rows; });
     output << "final_fan_in=" << metrics.final_fan_in << '\n'
            << "chained_runs=" << metrics.chained_runs << '\n'
+           << "cache_runs=" << metrics.cache_runs << '\n'
            << "merge_buffer_bytes=" << metrics.merge_buffer_bytes << '\n';
 }
 
@@ -365,6 +371,7 @@ struct SortArguments {
     bool compound = false;
     std::uint64_t max_rows = 200000;
     bool coding = true;
+    bool cached = true;
 };
 
 struct QueryArguments {
@@ -419,13 +426,16 @@ std::uint64_t parse_rows(std::string_view text) {
     return *rows;
 }
 
-// sort takes ROWS and MEMORY_BYTES first, and sort-sweep takes MEMORY_BYTES first.
+// sort and sort-bench take ROWS and MEMORY_BYTES first, and sort-sweep takes MEMORY_BYTES first.
 // The optional words after them may come in any order.
-SortArguments parse_sort_arguments(bool sweep, int argc, char* argv[]) {
+// sort-bench always times both ways, so it takes no uncached.
+SortArguments parse_sort_arguments(std::string_view mode, int argc, char* argv[]) {
+    const bool sweep = mode == "sort-sweep";
+    const bool bench = mode == "sort-bench";
     const std::vector<std::string_view> rest(argv + 2, argv + argc);
     const std::size_t required = sweep ? 1 : 2;
     if (rest.size() < required) {
-        throw std::invalid_argument(sweep ? "sort-sweep needs MEMORY_BYTES" : "sort needs ROWS and MEMORY_BYTES");
+        throw std::invalid_argument(std::string{mode} + (sweep ? " needs MEMORY_BYTES" : " needs ROWS and MEMORY_BYTES"));
     }
     SortArguments arguments;
     if (!sweep) {
@@ -441,6 +451,8 @@ SortArguments parse_sort_arguments(bool sweep, int argc, char* argv[]) {
             arguments.compound = rest[i] == "compound";
         } else if (rest[i] == "uncoded") {
             arguments.coding = false;
+        } else if (rest[i] == "uncached" && !bench) {
+            arguments.cached = false;
         } else if (const auto max_rows = parse_number(rest[i]); sweep && max_rows) {
             if (*max_rows == 0) {
                 throw std::invalid_argument("MAX_ROWS must be positive");
@@ -449,7 +461,8 @@ SortArguments parse_sort_arguments(bool sweep, int argc, char* argv[]) {
         } else {
             throw std::invalid_argument("unknown option '" + std::string{rest[i]} +
                                         "' (options: random, ascending, descending, duplicates, constant, nulls, "
-                                        "single, compound, uncoded" + (sweep ? ", or a positive MAX_ROWS)" : ")"));
+                                        "single, compound, uncoded" + (bench ? "" : ", uncached") +
+                                        (sweep ? ", or a positive MAX_ROWS)" : ")"));
         }
     }
     return arguments;
@@ -501,9 +514,12 @@ struct SortOutcome {
 
 // Runs one witnessed sort and independently checks key order and, among tied keys, the order seq requires.
 SortOutcome sort_once(std::uint64_t rows, std::size_t memory_bytes, rqe::queries::KeyDistribution distribution,
-                      bool compound, bool coding, bool witnessed = true) {
+                      bool compound, bool coding, bool cached, bool witnessed = true) {
     auto execution_options = rqe::project::make_execution_options(memory_bytes);
     execution_options.offset_value_coding = coding;
+    if (!cached) {
+        execution_options.cache_bytes = 0;
+    }
     rqe::ExecutionContext context{execution_options};
     rqe::queries::QueryOptions options;
     options.witnessed = witnessed;
@@ -559,12 +575,13 @@ void print_sort_header(std::ostream& output, std::string_view mode, const SortAr
            << "distribution=" << distribution_name(arguments.distribution) << '\n'
            << "key=" << (arguments.compound ? "compound" : "single") << '\n'
            << "memory_bytes=" << arguments.memory_bytes << '\n'
-           << "offset_coding=" << (arguments.coding ? "on" : "off") << '\n';
+           << "offset_coding=" << (arguments.coding ? "on" : "off") << '\n'
+           << "cache_size_runs=" << (mode == "sort-bench" ? "compared" : arguments.cached ? "on" : "off") << '\n';
 }
 
 void run_sort(const SortArguments& arguments) {
     const auto outcome = sort_once(arguments.rows, arguments.memory_bytes, arguments.distribution,
-                                   arguments.compound, arguments.coding);
+                                   arguments.compound, arguments.coding, arguments.cached);
     rqe::ExecutionStats stats;
     stats.sort_metrics.push_back(outcome.metrics);
     std::ostringstream report;
@@ -607,10 +624,48 @@ std::uint64_t largest_holding(std::uint64_t low, std::uint64_t max_rows, Holds&&
 
 // Sorts on both sides of the largest in-memory input and the largest single-merge input, so the table shows whether I/O and comparisons change smoothly.
 // The boundary search runs without witnesses, since it only needs the metrics, and every table row is witnessed.
+// Times one sort with cache-sized runs and with whole batches, five times each and alternating, after a witnessed sort of each checks the output.
+// Medians vary between machines and builds, so they are reported but never asserted.
+void run_sort_bench(const SortArguments& arguments) {
+    const auto once = [&](bool cached, bool witnessed) {
+        return sort_once(arguments.rows, arguments.memory_bytes, arguments.distribution, arguments.compound,
+                         arguments.coding, cached, witnessed);
+    };
+    const auto cached = once(true, true);
+    const auto whole = once(false, true);
+    if (cached.rows != whole.rows || cached.bytes_written != whole.bytes_written) {
+        throw std::runtime_error("Cache-sized runs changed the rows or the spills");
+    }
+    std::vector<double> cached_ms;
+    std::vector<double> whole_ms;
+    for (int round = 0; round < 5; round++) {
+        for (const bool use_cache : {true, false}) {
+            const auto start = std::chrono::steady_clock::now();
+            (void)once(use_cache, false);
+            (use_cache ? cached_ms : whole_ms)
+                .push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+    }
+    std::sort(cached_ms.begin(), cached_ms.end());
+    std::sort(whole_ms.begin(), whole_ms.end());
+    std::ostringstream report;
+    print_sort_header(report, "sort-bench", arguments);
+    report << std::fixed << std::setprecision(1) << "rows_output=" << cached.rows << '\n'
+           << "cache_runs=" << cached.metrics.cache_runs << '\n'
+           << "row_comparisons_cached=" << cached.comparisons << '\n'
+           << "row_comparisons_whole=" << whole.comparisons << '\n'
+           << "bytes_written=" << cached.bytes_written << '\n'
+           << "median_ms_cached=" << cached_ms[2] << '\n'
+           << "median_ms_whole=" << whole_ms[2] << '\n'
+           << "faster_percent=" << 100 * (whole_ms[2] - cached_ms[2]) / whole_ms[2] << '\n'
+           << "PASS: sort-bench\n";
+    emit(std::cout, report.str(), use_color(1));
+}
+
 void run_sort_sweep(const SortArguments& arguments) {
     const auto search = [&](std::uint64_t rows) {
         return sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound, arguments.coding,
-                         false).metrics;
+                         arguments.cached, false).metrics;
     };
     const std::uint64_t max_rows = arguments.max_rows;
     const std::uint64_t fit = largest_holding(1, max_rows, [&](std::uint64_t rows) {
@@ -641,7 +696,7 @@ void run_sort_sweep(const SortArguments& arguments) {
            << "\tbytes_written\tcomparisons\tcomparisons_per_log2_factorial\tpeak_accounted_bytes\n";
     for (const auto rows : sizes) {
         const auto outcome = sort_once(rows, arguments.memory_bytes, arguments.distribution, arguments.compound,
-                                       arguments.coding);
+                                       arguments.coding, arguments.cached);
         const auto& metrics = outcome.metrics;
         report << rows << '\t' << metrics.initial_run_count << '\t' << metrics.initial_run_rows << '\t'
                << metrics.in_memory_rows << '\t' << metrics.intermediate_merge_count << '\t'
@@ -659,6 +714,7 @@ struct RunArguments {
     bool stats = false;
     bool witnessed = true;
     bool coding = true;
+    bool cached = true;
 };
 
 rqe::MergeJoinMode parse_mode(std::string_view text) {
@@ -746,6 +802,8 @@ RunArguments parse_run_arguments(int argc, char* argv[]) {
             arguments.witnessed = false;
         } else if (flag == "--no-offset-coding") {
             arguments.coding = false;
+        } else if (flag == "--no-cache-runs") {
+            arguments.cached = false;
         } else {
             throw std::invalid_argument("unknown flag '" + std::string{flag} + "'");
         }
@@ -838,6 +896,9 @@ int run_command(int argc, char* argv[]) {
     try {
         auto execution_options = rqe::project::make_execution_options(arguments.memory_bytes);
         execution_options.offset_value_coding = arguments.coding;
+        if (!arguments.cached) {
+            execution_options.cache_bytes = 0;
+        }
         rqe::ExecutionContext context{execution_options};
         run_pipeline(arguments, *plan, context, buffer_bytes);
         require_stdout();
@@ -1015,15 +1076,16 @@ int main(int argc, char* argv[]) {
     }
     const bool query = is_query_mode(mode);
     const bool sweep = mode == "sort-sweep";
+    const bool bench = mode == "sort-bench";
     // sort without arguments stays the twenty-row demo.
-    const bool generated_sort = sweep || (mode == "sort" && argc > 2);
+    const bool generated_sort = sweep || bench || (mode == "sort" && argc > 2);
     std::optional<QueryArguments> query_arguments;
     std::optional<SortArguments> sort_arguments;
     try {
         if (query) {
             query_arguments = parse_query_arguments(mode, argc, argv);
         } else if (generated_sort) {
-            sort_arguments = parse_sort_arguments(sweep, argc, argv);
+            sort_arguments = parse_sort_arguments(mode, argc, argv);
         } else if (mode == "file-demo" || mode == "file-sort") {
             if (argc != (mode == "file-demo" ? 3 : 4)) {
                 throw std::invalid_argument(mode == "file-demo" ? "file-demo takes one OUTPUT path"
@@ -1035,8 +1097,8 @@ int main(int argc, char* argv[]) {
             }
         } else {
             throw std::invalid_argument("unknown command '" + std::string{mode} +
-                                        "' (commands: scan, sort, sort-sweep, witness, run, file-demo, file-sort, "
-                                        "query-1 to query-6)");
+                                        "' (commands: scan, sort, sort-sweep, sort-bench, witness, run, file-demo, "
+                                        "file-sort, query-1 to query-6)");
         }
     } catch (const std::invalid_argument& error) {
         return argument_error(error.what());
@@ -1048,6 +1110,8 @@ int main(int argc, char* argv[]) {
             run_query(*query_arguments);
         } else if (sweep) {
             run_sort_sweep(*sort_arguments);
+        } else if (bench) {
+            run_sort_bench(*sort_arguments);
         } else if (generated_sort) {
             run_sort(*sort_arguments);
         } else if (mode == "file-demo") {

@@ -10,7 +10,7 @@ Storage hierarchy:
 // These are project parameters, not detected hardware characteristics.
 
 // CPU cache of 1 MB.
-// Cache-sized run formation is not implemented yet.
+// In-memory sorts order runs of this many bytes of rows and then merge them at once.
 #define CACHE_SIZE 1000000UL
 
 // Main memory of 100 MB, which caps every project execution budget.

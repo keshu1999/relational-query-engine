@@ -4,6 +4,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -230,8 +233,73 @@ void merge_natural_runs(RowVector& rows, RowVector& scratch, RunEnds& ends, std:
     }
 }
 
+// Merges the sorted stretches [r * run_rows, min(count, (r + 1) * run_rows)) at once through a tree of losers, ties going to the earlier stretch.
+// With offsets each stretch's first row is coded 0 and every later row against the row before it, so losers stay coded against the winner.
+// tree holds three entries per stretch: its position, a tree node's loser, and its offset against the last row written.
+template <typename RowVector, typename OffsetVector, typename IndexVector>
+void merge_cache_runs(RowVector& rows, RowVector& scratch, std::size_t count, std::size_t run_rows,
+                      const RowComparator& comparator, Offsets<OffsetVector>& offsets, IndexVector& tree) {
+    const std::size_t k = (count + run_rows - 1) / run_rows;
+    std::size_t* const position = tree.data();
+    std::size_t* const losers = position + k;
+    std::size_t* const offset = losers + k;
+    const auto exhausted = [&](std::size_t r) { return position[r] == std::min(count, (r + 1) * run_rows); };
+    for (std::size_t r = 0; r < k; r++) {
+        position[r] = r * run_rows;
+        offset[r] = offsets ? 0 : RowComparator::unknown_offset;
+    }
+    const auto play = [&](std::size_t a, std::size_t b) {
+        if (exhausted(a) || exhausted(b)) {
+            return exhausted(a) && exhausted(b) ? std::min(a, b) : exhausted(a) ? b : a;
+        }
+        if (!offsets) {
+            const int order = comparator.compare(rows[position[a]], rows[position[b]]);
+            return order < 0 || (order == 0 && a < b) ? a : b;
+        }
+        std::size_t loser_offset = 0;
+        const int order = comparator.compare_coded(rows[position[a]], offset[a], rows[position[b]], offset[b], loser_offset);
+        const std::size_t winner = order < 0 || (order == 0 && a < b) ? a : b;
+        offset[winner == a ? b : a] = loser_offset;
+        return winner;
+    };
+    // Leaves k to 2k - 1 stand for stretches 0 to k - 1, as in LoserTree.
+    const auto build = [&](const auto& self, std::size_t node) -> std::size_t {
+        if (node >= k) {
+            return node - k;
+        }
+        const std::size_t left = self(self, 2 * node);
+        const std::size_t right = self(self, 2 * node + 1);
+        const std::size_t winner = play(left, right);
+        losers[node] = winner == left ? right : left;
+        return winner;
+    };
+    std::size_t winner = build(build, 1);
+    for (std::size_t out = 0; out < count; out++) {
+        scratch[out] = std::move(rows[position[winner]]);
+        if (offsets) {
+            (*offsets.scratch)[out] = key_offset_code(offset[winner]);
+        }
+        position[winner]++;
+        if (offsets && !exhausted(winner)) {
+            offset[winner] = offsets.get(position[winner]);
+        }
+        for (std::size_t node = (winner + k) / 2; node >= 1; node /= 2) {
+            const std::size_t next = play(losers[node], winner);
+            losers[node] = next == winner ? losers[node] : winner;
+            winner = next;
+        }
+    }
+    for (std::size_t i = 0; i < count; i++) {
+        rows[i] = std::move(scratch[i]);
+        if (offsets) {
+            (*offsets.codes)[i] = (*offsets.scratch)[i];
+        }
+    }
+}
+
 template <typename RowVector, typename OffsetVector>
-void stable_merge_sort_impl(RowVector& rows, std::size_t count, const RowComparator& comparator, OffsetVector* codes) {
+std::size_t stable_merge_sort_impl(RowVector& rows, std::size_t count, const RowComparator& comparator, OffsetVector* codes,
+                                   std::size_t cache_rows = 0) {
     // Validate before any row moves, because a late comparison failure could discard rows already moved into scratch.
     for (std::size_t i = 0; i < count; i++) {
         comparator.validate_row(rows[i]);
@@ -242,7 +310,7 @@ void stable_merge_sort_impl(RowVector& rows, std::size_t count, const RowCompara
         codes->assign(count, 0);
     }
     if (count < 2) {
-        return;
+        return 0;
     }
 
     RowVector scratch(count, rows.get_allocator());
@@ -254,9 +322,27 @@ void stable_merge_sort_impl(RowVector& rows, std::size_t count, const RowCompara
     const std::size_t limit = std::clamp<std::size_t>(count / 64, 2, max_natural_runs);
     if (const std::size_t runs = find_natural_runs(rows, count, comparator, ends, limit, offsets); runs > 0) {
         merge_natural_runs(rows, scratch, ends, runs, comparator, offsets);
-        return;
+        return 0;
+    }
+    // Cache-sized stretches need a little bookkeeping, allocated before any stretch sorts, and without it the rows sort whole.
+    if (cache_rows > 1 && count > cache_rows) {
+        using IndexAllocator = typename std::allocator_traits<typename RowVector::allocator_type>::template rebind_alloc<std::size_t>;
+        const std::size_t stretches = (count + cache_rows - 1) / cache_rows;
+        std::optional<std::vector<std::size_t, IndexAllocator>> tree;
+        try {
+            tree.emplace(3 * stretches, 0, IndexAllocator(rows.get_allocator()));
+        } catch (const std::bad_alloc&) {
+        }
+        if (tree) {
+            for (std::size_t begin = 0; begin < count; begin += cache_rows) {
+                sort_range(rows, scratch, begin, std::min(count, begin + cache_rows), comparator, offsets);
+            }
+            merge_cache_runs(rows, scratch, count, cache_rows, comparator, offsets, *tree);
+            return stretches;
+        }
     }
     sort_range(rows, scratch, 0, count, comparator, offsets);
+    return 0;
 }
 
 }
@@ -285,6 +371,31 @@ void stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparato
         throw std::invalid_argument("Sort prefix is longer than the rows");
     }
     stable_merge_sort_impl(rows, count, comparator, &offsets);
+}
+
+std::size_t stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparator& comparator, std::size_t cache_rows) {
+    if (count > rows.size()) {
+        throw std::invalid_argument("Sort prefix is longer than the rows");
+    }
+    return stable_merge_sort_impl(rows, count, comparator, static_cast<KeyOffsets*>(nullptr), cache_rows);
+}
+
+std::size_t stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparator& comparator, KeyOffsets& offsets,
+                              std::size_t cache_rows) {
+    if (count > rows.size()) {
+        throw std::invalid_argument("Sort prefix is longer than the rows");
+    }
+    return stable_merge_sort_impl(rows, count, comparator, &offsets, cache_rows);
+}
+
+std::size_t stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator, std::size_t cache_rows) {
+    return stable_merge_sort_impl(rows, rows.size(), comparator, static_cast<std::vector<std::uint8_t>*>(nullptr),
+                                  cache_rows);
+}
+
+std::size_t stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator, std::vector<std::uint8_t>& offsets,
+                              std::size_t cache_rows) {
+    return stable_merge_sort_impl(rows, rows.size(), comparator, &offsets, cache_rows);
 }
 
 }

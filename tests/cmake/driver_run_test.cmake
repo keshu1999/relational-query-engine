@@ -134,6 +134,23 @@ if(NOT coded_output STREQUAL last_output OR NOT coded_row_comparisons EQUAL unco
     message(FATAL_ERROR "--no-offset-coding changed more than the key columns read\n${coded_error}\n${last_error}")
 endif()
 
+# A sort larger than the cache uses cache-sized runs unless --no-cache-runs is given, and the rows stay the same.
+set(lines "g,v\n")
+foreach(i RANGE 0 14999)
+    math(EXPR g "(${i} * 7919) % 15013")
+    string(APPEND lines "${g},${i}\n")
+endforeach()
+file(WRITE "${work}/large_in_memory.csv" "${lines}")
+set(in_memory --input "${work}/large_in_memory.csv" --schema "g:int64,v:int64" --sort g --stats)
+run_command(0 ${in_memory})
+set(cached_output "${last_output}")
+set(cached_error "${last_error}")
+run_command(0 ${in_memory} --no-cache-runs)
+if(NOT cached_error MATCHES "\ncache_runs=[1-9][0-9]*\n" OR NOT last_error MATCHES "\ncache_runs=0\n" OR
+   NOT cached_output STREQUAL last_output)
+    message(FATAL_ERROR "--no-cache-runs did not switch cache-sized runs off alone\n${cached_error}\n${last_error}")
+endif()
+
 expect_rejected(2 "unknown flag '--bogus'" ${people} --bogus)
 expect_rejected(2 "needs --input and --schema" --input "${work}/people.csv")
 expect_rejected(2 "at most one of" ${people} --sort id --group dept --agg "count(*)")

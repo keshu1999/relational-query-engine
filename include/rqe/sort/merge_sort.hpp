@@ -29,6 +29,16 @@ void stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparato
 void stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparator& comparator, KeyOffsets& offsets);
 void stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator, std::vector<std::uint8_t>& offsets);
 
+// With cache_rows, rows not already in order sort as stretches of cache_rows rows, sized to stay in the processor cache, merged all at once.
+// Ties go to the earlier stretch, so the sort stays stable, and it returns how many stretches it merged, or 0 when it sorted the rows whole.
+// The merge's bookkeeping is charged to the rows' allocator before any row moves, and when it does not fit the rows sort whole.
+std::size_t stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparator& comparator, std::size_t cache_rows);
+std::size_t stable_merge_sort(BudgetedRows& rows, std::size_t count, const RowComparator& comparator, KeyOffsets& offsets,
+                              std::size_t cache_rows);
+std::size_t stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator, std::size_t cache_rows);
+std::size_t stable_merge_sort(std::vector<Row>& rows, const RowComparator& comparator, std::vector<std::uint8_t>& offsets,
+                              std::size_t cache_rows);
+
 }
 
 #endif

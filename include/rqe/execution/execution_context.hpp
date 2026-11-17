@@ -18,6 +18,8 @@ struct ExecutionOptions {
     bool tracing_enabled = false;
     // Whether sorts carry offset-value codes, which settle many comparisons without reading key columns.
     bool offset_value_coding = true;
+    // Bytes of rows an in-memory sort orders as one cache-sized run before merging the runs at once, or 0 to sort each batch whole.
+    std::size_t cache_bytes = config::default_cache_bytes;
 };
 
 class ExecutionContext {

@@ -131,6 +131,23 @@ foreach(case IN ITEMS "2000;100000000;duplicates;compound" "3000;65536;duplicate
     endif()
 endforeach()
 
+# Cache-sized runs apply to batches larger than the cache and change neither the rows nor the verification.
+run_sort(0 sort 30000 100000000 random single)
+set(cached "${last_output}")
+run_sort(0 sort 30000 100000000 random single uncached)
+if(NOT cached MATCHES "cache_size_runs=on\n" OR NOT cached MATCHES "\ncache_runs=[1-9][0-9]*\n" OR
+   NOT last_output MATCHES "cache_size_runs=off\n" OR NOT last_output MATCHES "\ncache_runs=0\n" OR
+   NOT cached MATCHES "rows_output=30000\n" OR NOT last_output MATCHES "rows_output=30000\n" OR
+   NOT cached MATCHES "PASS: sort\n$" OR NOT last_output MATCHES "PASS: sort\n$")
+    message(FATAL_ERROR "sort 30000 100000000: cache-sized runs were not used exactly when enabled\n${cached}\n${last_output}")
+endif()
+run_sort(0 sort-bench 20000 100000000)
+if(NOT last_output MATCHES "cache_size_runs=compared\n" OR NOT last_output MATCHES "\ncache_runs=[1-9][0-9]*\n" OR
+   NOT last_output MATCHES "median_ms_cached=" OR
+   NOT last_output MATCHES "PASS: sort-bench\n$")
+    message(FATAL_ERROR "sort-bench did not compare cache-sized runs with whole batches\n${last_output}")
+endif()
+
 foreach(rows IN ITEMS 0 1 2)
     run_sort(0 sort ${rows} 65536)
     if(NOT last_output MATCHES "rows_output=${rows}\n" OR NOT last_output MATCHES "initial_runs=0\n")
@@ -168,7 +185,9 @@ foreach(case IN ITEMS "sort needs ROWS and MEMORY_BYTES|sort|10"
                       "unknown option '500'|sort|10|65536|random|single|500"
                       "sort-sweep needs MEMORY_BYTES|sort-sweep"
                       "MAX_ROWS must be positive|sort-sweep|65536|0"
-                      "unknown option 'bogus'|sort-sweep|65536|bogus")
+                      "unknown option 'bogus'|sort-sweep|65536|bogus"
+                      "sort-bench needs ROWS and MEMORY_BYTES|sort-bench|10"
+                      "unknown option 'uncached'|sort-bench|20000|100000000|uncached")
     string(REPLACE "|" ";" fields "${case}")
     list(POP_FRONT fields reason)
     run_sort(2 ${fields})

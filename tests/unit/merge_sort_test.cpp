@@ -475,6 +475,66 @@ void test_sort_offsets_match_neighbors() {
     require(coded_columns < plain_columns && decided > 0, "offset-value coding saved no key column reads");
 }
 
+// Cache-sized stretches merged at once give exactly the whole sort's order, ties included, with each offset the row's first key difference.
+// Stretch sizes run from single rows to more than the input, over random, rising, falling and constant keys, with and without offsets.
+void test_cache_runs_match_whole_sort() {
+    std::mt19937_64 generator{11};
+    for (std::size_t count : {0, 1, 2, 3, 63, 64, 65, 129, 1000, 3001}) {
+        for (std::size_t run_rows : {1, 2, 3, 7, 64, 500, 5000}) {
+            for (int shape = 0; shape < 4; shape++) {
+                const auto input = coded_rows(generator, count, shape);
+                auto whole = input;
+                ExecutionStats whole_stats{};
+                stable_merge_sort(whole, RowComparator{coded_schema(), coded_key(), whole_stats});
+                const std::size_t expected = run_rows > 1 && count > run_rows ? (count + run_rows - 1) / run_rows : 0;
+                std::uint64_t uncoded_comparisons = 0;
+                for (bool coded : {false, true}) {
+                    auto rows = input;
+                    ExecutionStats stats{};
+                    const RowComparator comparator{coded_schema(), coded_key(), stats};
+                    std::vector<std::uint8_t> offsets;
+                    const std::size_t stretches = coded ? stable_merge_sort(rows, comparator, offsets, run_rows)
+                                                        : stable_merge_sort(rows, comparator, run_rows);
+                    check_output(rows, whole);
+                    require(stretches == 0 || stretches == expected, "the sort reported the wrong number of cache runs");
+                    require(shape != 0 || count < 129 || stretches == expected, "unordered keys skipped the cache runs");
+                    // A many-way merge pays for every tree level, while binary merges stop early on partly ordered keys.
+                    const std::uint64_t allowance = whole_stats.row_comparisons * (shape == 0 ? 8 : 30) / 100;
+                    require(stats.row_comparisons <= whole_stats.row_comparisons + allowance + stretches,
+                            "cache runs took far more comparisons than the whole sort");
+                    if (!coded) {
+                        uncoded_comparisons = stats.row_comparisons;
+                        continue;
+                    }
+                    require(stats.row_comparisons == uncoded_comparisons, "offsets changed the cache-run comparisons");
+                    require(offsets.size() == count, "the sort returned the wrong number of offsets");
+                    ExecutionStats oracle{};
+                    const RowComparator oracle_comparator{coded_schema(), coded_key(), oracle};
+                    for (std::size_t i = 1; i < count; i++) {
+                        std::size_t difference = 0;
+                        (void)oracle_comparator.compare_from(rows[i - 1], rows[i], 0, difference);
+                        require(offsets[i] == difference, "a cache-run row's offset is not its first key difference");
+                    }
+                    require(count == 0 || offsets[0] == 0, "the first sorted row's offset is not 0");
+                }
+            }
+        }
+    }
+}
+
+// Input already in key order keeps its one comparison per row, since the scan for ordered stretches comes before cache runs.
+void test_cache_runs_leave_presorted_input_linear() {
+    std::vector<std::int64_t> keys(1000);
+    for (std::size_t i = 0; i < keys.size(); i++) {
+        keys[i] = static_cast<std::int64_t>(i / 3);
+    }
+    auto rows = rows_with_keys(keys);
+    ExecutionStats stats{};
+    const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
+    require(stable_merge_sort(rows, comparator, 64) == 0 && stats.row_comparisons == 999,
+            "presorted input left its linear path for cache runs");
+}
+
 void test_late_compound_key_failure_preserves_rows() {
     check_invalid_input_unchanged(integer_schema(),
         SortKey{KeyColumn{0}, KeyColumn{1}}, {
@@ -552,6 +612,40 @@ std::size_t budgeted_vector_charge(std::size_t count) {
     }
     require(budget.used_bytes() == 0, "calibration leaked its allocation");
     return charge;
+}
+
+// The merge's bookkeeping takes memory only when it fits, so a budget that holds the whole sort holds this one too.
+void test_cache_runs_fall_back_when_bookkeeping_does_not_fit() {
+    std::mt19937_64 generator{5};
+    std::vector<std::int64_t> keys(200);
+    for (auto& key : keys) {
+        key = static_cast<std::int64_t>(generator() % 50);
+    }
+    const auto expected = rows_with_keys(keys);
+    std::vector<Row> whole = expected;
+    ExecutionStats whole_stats{};
+    stable_merge_sort(whole, RowComparator{integer_schema(), SortKey{KeyColumn{0}}, whole_stats});
+    const auto charge = budgeted_vector_charge(keys.size());
+    for (const std::size_t extra : {std::size_t{0}, std::size_t{4096}}) {
+        MemoryBudget budget{2 * charge + extra};
+        {
+            BudgetedRows rows{BudgetAllocator<Row>{budget}};
+            rows.reserve(keys.size());
+            for (const auto& row : expected) {
+                rows.push_back(row);
+            }
+            ExecutionStats stats{};
+            const RowComparator comparator{integer_schema(), SortKey{KeyColumn{0}}, stats};
+            const std::size_t stretches = stable_merge_sort(rows, rows.size(), comparator, 16);
+            require(stretches == (extra == 0 ? 0 : 13), "cache runs ignored whether their bookkeeping fits");
+            require(budget.peak_bytes() <= 2 * charge + extra && budget.used_bytes() == charge,
+                    "cache runs broke the budget or leaked their bookkeeping");
+            for (std::size_t i = 0; i < rows.size(); i++) {
+                rqe::test::check_row(rows[i], whole[i]);
+            }
+        }
+        require(budget.used_bytes() == 0, "the budgeted sort leaked storage");
+    }
 }
 
 void test_budgeted_sort_exact_fit_and_stability() {
@@ -648,6 +742,9 @@ int main() {
         {"invalid singleton rejected", test_invalid_singleton_rejected},
         {"empty key still validates rows", test_empty_key_still_validates_rows},
         {"budgeted sort exact fit and stability", test_budgeted_sort_exact_fit_and_stability},
+        {"cache runs match the whole sort", test_cache_runs_match_whole_sort},
+        {"cache runs leave presorted input linear", test_cache_runs_leave_presorted_input_linear},
+        {"cache runs fall back when bookkeeping does not fit", test_cache_runs_fall_back_when_bookkeeping_does_not_fit},
         {"budgeted scratch failure preserves input", test_budgeted_sort_scratch_failure_preserves_input},
         {"budgeted sort validates before scratch allocation", test_budgeted_sort_validates_before_scratch_allocation},
     });

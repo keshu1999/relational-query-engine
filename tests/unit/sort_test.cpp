@@ -504,11 +504,13 @@ struct CodingRun {
 // Run files charge memory by path length, so runs being compared share a directory and spill at the same rows.
 CodingRun run_with_coding(const std::vector<Row>& input, const Schema& schema, const SortKey& key, std::size_t budget,
                           const std::optional<Grouping>& grouping, bool coding,
-                          const rqe::test::TemporaryDirectory& directory) {
+                          const rqe::test::TemporaryDirectory& directory,
+                          std::size_t cache_bytes = config::default_cache_bytes) {
     auto scan = std::make_unique<ScanPlan>(schema, input);
     const SortPlan plan = grouping ? SortPlan{std::move(scan), key, *grouping} : SortPlan{std::move(scan), key};
     ExecutionOptions options{budget, directory.path().string(), 42, false};
     options.offset_value_coding = coding;
+    options.cache_bytes = cache_bytes;
     ExecutionContext context{options};
     auto iterator = plan.make_iterator(context);
     iterator->open();
@@ -619,6 +621,31 @@ void test_offset_value_coding_changes_column_reads_only() {
             }
         }
         require(shown, (std::string{item.label} + ": no size joins runs the way this case needs").c_str());
+    }
+}
+
+// Cache-sized runs change how a batch is sorted in memory, never the rows, the spills, or the merges.
+// Batches here exceed the 1 MiB cache, in memory, spilling, and with distinct inside the sort.
+void test_cache_runs_change_only_the_in_memory_sort() {
+    const Schema schema{{{"a", DataType::Int64}, {"b", DataType::String, true}, {"id", DataType::Int64}}};
+    const SortKey key{KeyColumn{0}, KeyColumn{1, SortDirection::Descending, NullOrder::First}};
+    struct Case { const char* label; int shape; std::int64_t rows; std::size_t budget; bool distinct; };
+    const Case cases[] = {{"in memory", 3, 30000, 16 * 1024 * 1024, false}, {"spilling", 0, 60000, 2 * 1024 * 1024, false},
+                          {"distinct", 3, 60000, 2 * 1024 * 1024, true}};
+    for (const auto& item : cases) {
+        const auto input = coding_input(item.shape, item.rows);
+        const std::optional<Grouping> grouping = item.distinct ? std::optional<Grouping>{Grouping::distinct()} : std::nullopt;
+        const rqe::test::TemporaryDirectory directory;
+        const auto cached = run_with_coding(input, schema, key, item.budget, grouping, true, directory);
+        const auto whole = run_with_coding(input, schema, key, item.budget, grouping, true, directory, 0);
+        const std::string label = item.label;
+        const auto& on = cached.stats.sort_metrics.back();
+        const auto& off = whole.stats.sort_metrics.back();
+        require(cached.rows == whole.rows, (label + ": cache runs changed the sorted rows").c_str());
+        require(cached.stats.bytes_written == whole.stats.bytes_written && on.initial_run_count == off.initial_run_count &&
+                on.intermediate_merge_count == off.intermediate_merge_count,
+                (label + ": cache runs changed the spills or merges").c_str());
+        require(on.cache_runs > 0 && off.cache_runs == 0, (label + ": cache runs were not used exactly when enabled").c_str());
     }
 }
 
@@ -1054,6 +1081,7 @@ int main() {
         {"presorted runs chain", test_presorted_runs_chain},
         {"chaining gives way to wide keys and rows", test_chaining_gives_way_to_wide_keys_and_rows},
         {"offset-value coding changes column reads only", test_offset_value_coding_changes_column_reads_only},
+        {"cache runs change only the in-memory sort", test_cache_runs_change_only_the_in_memory_sort},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"spilling grows with the excess", test_spilling_grows_with_the_excess},
