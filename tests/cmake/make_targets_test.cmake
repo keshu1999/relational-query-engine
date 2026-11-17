@@ -2,11 +2,11 @@ if(NOT DEFINED MAKE_PROGRAM OR NOT DEFINED SOURCE_DIR OR NOT DEFINED BUILD_DIR O
     message(FATAL_ERROR "MAKE_PROGRAM, SOURCE_DIR, BUILD_DIR and FIXTURES are required")
 endif()
 
-# Runs one target through the top-level Makefile against this build, as a user would, and keeps its output.
+# Runs one target through the top-level Makefile against this build, as a user would, with any further make arguments, and keeps its output.
 # A parent make's job settings do not reach the nested one, so the target runs the same way under make test and under ctest.
 function(run_target target)
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS --unset=MAKELEVEL NO_COLOR=1
-                            "${MAKE_PROGRAM}" -C "${SOURCE_DIR}" ${target} "CMAKE=${CMAKE_COMMAND}"
+                            "${MAKE_PROGRAM}" -C "${SOURCE_DIR}" ${target} ${ARGN} "CMAKE=${CMAKE_COMMAND}"
                             "BUILD_DIR=${BUILD_DIR}" "BUILD_TYPE=${BUILD_TYPE}"
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 1800)
     string(REPLACE "\r\n" "\n" output "${output}")
@@ -35,6 +35,16 @@ function(expect_rows target)
         message(FATAL_ERROR "make ${target}: expected rows\n${expected}\nnot found in\n${last_output}")
     endif()
 endfunction()
+
+# make links the driver it built, here into the build directory so that the source directory stays as it was.
+set(driver_link "${BUILD_DIR}/driver-link.exe")
+file(REMOVE "${driver_link}")
+run_target(all "DRIVER_LINK=${driver_link}")
+execute_process(COMMAND "${driver_link}" scan RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 120)
+if(NOT result EQUAL 0 OR NOT output MATCHES "PASS: scan")
+    message(FATAL_ERROR "make did not link a driver that runs: exit ${result}\n${output}\n${error}")
+endif()
+file(REMOVE "${driver_link}")
 
 expect_passes(demo-scan "PASS: scan")
 expect_passes(demo-sort "PASS: sort")

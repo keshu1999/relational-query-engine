@@ -21,6 +21,8 @@ make test                                 # run every test suite
 make demo-run                             # group a CSV file by department
 ```
 
+`make` also links the driver into the source directory, so `./Test.exe` runs the build that `make` made last.
+
 For an optimized build, use `make BUILD_DIR=out/release BUILD_TYPE=Release`. Use it for large sorts and sweeps, which run several times slower in Debug. CMake also works directly:
 
 ```sh
@@ -33,7 +35,7 @@ ctest --test-dir build --output-on-failure
 
 ### Driver
 
-`build/Test.exe` is the command-line driver.
+`build/Test.exe` is the command-line driver, which `make` also links as `./Test.exe`.
 
 | Command | Purpose |
 |---|---|
@@ -122,8 +124,8 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 
 | Target | Purpose |
 |---|---|
-| `make`, `make test` | Build everything. Run every test suite |
-| `make clean` | Remove every CMake build directory (`build`, `build-*`, `cmake-build-*`, `out/*`, and `BUILD_DIR`), then configure `BUILD_DIR` again without compiling, so `compile_commands.json` stays current for editors |
+| `make`, `make test` | Build everything and link the driver as `./Test.exe`. Run every test suite |
+| `make clean` | Remove every CMake build directory (`build`, `build-*`, `cmake-build-*`, `out/*`, and `BUILD_DIR`) and the `./Test.exe` link, then configure `BUILD_DIR` again without compiling, so `compile_commands.json` stays current for editors |
 | `make test-unit` | Component tests |
 | `make test-sort` | Comparator, merge sort, loser tree, Sort, and the sort commands |
 | `make test-grouping` | Duplicate removal and grouping in Sort and InStream |
@@ -146,7 +148,7 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | `make demo-scan`, `demo-sort`, `demo-witness`, `demo-file-sort` | The twenty-row and file demonstrations |
 
 - `make help` lists all targets.
-- `BUILD_DIR`, `BUILD_TYPE`, and `JOBS` select the build directory, configuration, and parallelism.
+- `BUILD_DIR`, `BUILD_TYPE`, and `JOBS` select the build directory, configuration, and parallelism, and `DRIVER_LINK` names the driver link.
 
 ## Example Queries
 
@@ -267,7 +269,7 @@ An operator that holds rows between calls, such as a finished sort feeding a joi
 
 Sort admits rows while the remaining budget covers the row, sort scratch space, a run writer, and room for the next row. When memory fills, it stably sorts and spills a prefix of the batch, sized to free at least twice what merging that run will cost. Later spills write as many rows as all earlier ones, so runs quickly reach batch size. Because each prefix holds its keys' earliest rows, a run's position in the run list is its tie order, which keeps the sort stable across runs. At the end of input the rows still in memory become the last input of the final merge, after spilling as many of them as earlier runs hold (so a sort far beyond memory keeps none) and as many as the merge's readers need. Data written therefore grows with the excess over memory rather than jumping to the whole input.
 
-Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. Fan-in is also capped at a quarter of the process's open-file limit, less a reserve of sixteen and read when each sort opens, so several sorts can merge at once without running out of descriptors, and further merge passes cover the rest. Resident rows open no file and do not count. Each run descriptor is charged for its full path, so at budgets of a few tens of KiB a long temporary directory path leaves room for fewer runs before early merging starts and raises the bytes written. Each early merge takes the contiguous window that rewrites the fewest bytes per run it removes, so similar small runs merge first and a large run is rewritten only when that is cheapest. With `Test.exe sort 100000 65536`, which writes over 700 runs where descriptors allow a few dozen, the sort takes 1.07 to 1.13 times log2(N!) comparisons and writes 40 to 47 MB, across 19 temporary directory path lengths measured. Always merging down by a fixed width rewrote the newest merged run every time, and took 1.59 to 2.15 times and 61 to 92 MB, depending on the temporary directory's path length, which sets how many descriptors fit. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
+Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. Fan-in is also capped at a quarter of the process's open-file limit, less a reserve of sixteen and read when each sort opens, so several sorts can merge at once without running out of descriptors, and further merge passes cover the rest. Resident rows open no file and do not count. Each run descriptor is charged for its full path, so at budgets of a few tens of KiB a long temporary directory path leaves room for fewer runs before early merging starts and raises the bytes written. Each early merge takes the contiguous window that rewrites the fewest bytes per run it removes, so similar small runs merge first and a large run is rewritten only when that is cheapest. With `Test.exe sort 100000 65536`, which writes over 700 runs where descriptors allow a few dozen, the sort takes 1.07 to 1.13 times log2(N!) comparisons and writes 40 to 47 MB, across 19 temporary directory path lengths from 6 to 150 characters. Paths of 185 to 320 characters raise the writes to 48 to 56 MB. Always merging down by a fixed width rewrote the newest merged run every time, and took 1.59 to 2.15 times and 61 to 92 MB, depending on the temporary directory's path length, which sets how many descriptors fit. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
 
 ### Adaptive Sorting
 
@@ -357,7 +359,7 @@ The sort tests also cover string keys up to an eighth of the budget wide and row
 
 `make test` runs every test with `TMPDIR=/tmp`, because sorts at budgets of a few KiB charge each run for its path and the tests check how those sorts spill and merge. A test binary run directly uses the environment's `TMPDIR` instead, so a long one can change those checks.
 
-The `make_targets` test runs every feature, query, and demo target in Make Targets, except `sort-sweep-full` and `clean`, through the Makefile against the current build. Each self-checking command must print exactly its expected PASS lines, and the example-data demos must print their expected rows. It shares the build directory, so it runs alone.
+The `make_targets` test runs every feature, query, and demo target in Make Targets, except `sort-sweep-full` and `clean`, through the Makefile against the current build. It also runs `make` itself and requires the driver it links to run, with the link placed in the build directory. Each self-checking command must print exactly its expected PASS lines, and the example-data demos must print their expected rows. It shares the build directory, so it runs alone.
 
 For a sanitizer build:
 
@@ -437,7 +439,8 @@ ctest --test-dir build-asan --output-on-failure
 
 - Memory release moves the rows an operator holds, but not a running merge's buffers, so very small budgets can still fail in multi-sort plans.
 - Falling input with repeated keys sorts each batch in one comparison per row, but its runs chain only where a run boundary falls between two different keys, so with more runs than one final merge reads, its chains are dropped and it merges as usual.
-- When run descriptors allow only a handful of runs, as at 16 KiB with a long temporary directory path, input far beyond the budget still rewrites large runs repeatedly. 20,000 rows under 16 KiB take 1.44 to 2.83 times log2(N!) comparisons across 19 path lengths measured.
+- When run descriptors allow only a handful of runs, as at 16 KiB with a long temporary directory path, input far beyond the budget still rewrites large runs repeatedly. 20,000 rows under 16 KiB take 1.44 to 2.83 times log2(N!) comparisons across 19 path lengths from 6 to 150 characters, and 3.2 to 3.7 times at 185 to 320 characters.
+- Just past the largest in-memory input, the final merge passes every row through a tree over all its inputs while most rows still come from the one in memory, so comparisons rise before they settle. On random keys the ratio to log2(N!) peaks at 1.11 to 1.12 at 64 KiB, 1 MiB, and 10 MB, and at 1.18 at 100 MB, where it stays above 1.15 from about 271,500 to 290,200 rows.
 - For distinct and grouping inside Sort, the witness filters that check kept rows and `MIN`/`MAX` values are probabilistic and weaken as they fill, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests. InStream checks all of them exactly.
 - Cache-sized runs speed up in-memory sorting only modestly here, because the budget limits a batch to a few hundred thousand rows. A merge of many runs also pays for every tree level, so partly ordered keys take up to about a quarter more comparisons than the whole-batch merge sort, which stops early when one side runs out.
 - Offset-value codes stay inside Sort. InStream grouping, merge join, and the rows a sort keeps in memory for its final merge compare without them, and keys whose first column already differs, such as unique single-column keys, gain nothing.
@@ -563,14 +566,14 @@ make BUILD_DIR=out/release BUILD_TYPE=Release sort-cache    # sort-bench 200000 
 ./out/release/Test.exe sort 200000 100000000 random uncached # the same sort with whole batches
 ```
 
-Measured with `sort-bench` in a Release build on macOS, as the median of five runs each. Times vary by a few percent between runs and machines, so treat them as indicative:
+Measured with `sort-bench` in a Release build on macOS, as the median of five runs each. Over three repeats of the whole measurement each gain stayed between about 4% and 10%, so treat the times as indicative:
 
 | Input | Cache-sized runs | Median time | Row comparisons | Bytes written |
 |---|---|---|---|---|
-| 200,000 random rows in memory | 62 | 194 ms instead of 208 ms (7% faster) | 3,275,913 instead of 3,272,870 (0.1% more) | none |
-| 200,000 duplicate-heavy rows in memory | 62 | 129 ms instead of 136 ms (5% faster) | 3,155,505 instead of 3,150,347 (0.2% more) | none |
-| 200,000 random rows in memory, compound key | 62 | 195 ms instead of 216 ms (10% faster) | 3,275,913 instead of 3,272,870 (0.1% more) | none |
-| 1,500,000 random rows in 100 MB, spilling | 511 | 2,616 ms instead of 2,714 ms (4% faster) | 30,609,150 instead of 30,473,105 (0.4% more) | 148.5 MB, unchanged |
+| 200,000 random rows in memory | 62 | 174 ms instead of 187 ms (7% faster) | 3,275,913 instead of 3,272,870 (0.1% more) | none |
+| 200,000 duplicate-heavy rows in memory | 62 | 112 ms instead of 122 ms (8% faster) | 3,155,505 instead of 3,150,347 (0.2% more) | none |
+| 200,000 random rows in memory, compound key | 62 | 177 ms instead of 189 ms (6% faster) | 3,275,913 instead of 3,272,870 (0.1% more) | none |
+| 1,500,000 random rows in 100 MB, spilling | 511 | 2,475 ms instead of 2,588 ms (4% faster) | 30,609,150 instead of 30,473,105 (0.4% more) | 148.5 MB, unchanged |
 
 The gain is modest because the budget limits an in-memory batch to a few hundred thousand rows of this shape, where the whole-batch sort makes only a few passes beyond the cache, and generating and scanning the rows takes part of each time.
 

@@ -5,14 +5,20 @@ CTEST ?= ctest
 BUILD_DIR ?= build
 BUILD_TYPE ?= Debug
 JOBS ?= 2
+# The link to the built driver that make leaves in this directory.
+DRIVER_LINK ?= Test.exe
 
 .PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
 
+# The driver is also linked here, so ./Test.exe runs the build that make made last.
+# A directory that cannot hold the link does not fail the build.
 all: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --parallel "$(JOBS)"
+	@dir="$$(cd "$(BUILD_DIR)" && pwd)" && ln -sfn "$$dir/Test.exe" "$(DRIVER_LINK)" 2>/dev/null || \
+	  echo "Could not link $(DRIVER_LINK). Run $(BUILD_DIR)/Test.exe instead."
 
 test: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" --output-on-failure
@@ -113,6 +119,7 @@ query-6: configure
 
 # Removes every CMake build tree in the source directory, and BUILD_DIR wherever it is, but only directories holding a CMakeCache.txt and never the source directory itself.
 # BUILD_DIR is then configured again without compiling, so the compile_commands.json that editors read stays current.
+# The driver link goes with the builds it pointed into.
 clean:
 	@for dir in build build-* cmake-build-* out/* "$(BUILD_DIR)"; do \
 	  if [ -f "$$dir/CMakeCache.txt" ] && [ "$$(cd "$$dir" && pwd -P)" != "$$(pwd -P)" ]; then \
@@ -120,12 +127,13 @@ clean:
 	  fi; \
 	done
 	@rmdir out 2>/dev/null || true
+	@if [ -L "$(DRIVER_LINK)" ]; then rm -f "$(DRIVER_LINK)"; fi
 	@$(MAKE) --no-print-directory configure
 	@ln -sfn "$(BUILD_DIR)/compile_commands.json" compile_commands.json
 
 help:
 	@printf '%s\n' \
-	  'make              Build the library, Test.exe driver, and tests' \
+	  'make              Build the library, Test.exe driver, and tests, and link the driver as ./Test.exe' \
 	  'make demo-scan    Run and verify the fixed in-memory Scan demo' \
 	  'make demo-sort    Run and verify Scan + standalone stable merge sort' \
 	  'make demo-witness Run Scan + Sort with input/output witnesses' \
@@ -148,7 +156,7 @@ help:
 	  'make query-5      Run count(A) group by B, in-stream and in-sort' \
 	  'make query-6      Run count(distinct A) group by B, in-stream and in-sort' \
 	  'make test         Run all tests' \
-	  'make clean        Remove every build directory, then configure BUILD_DIR again so compile_commands.json stays current' \
+	  'make clean        Remove every build directory and the driver link, then configure BUILD_DIR again so compile_commands.json stays current' \
 	  'make test-unit    Run unit tests' \
 	  'make test-sort    Run comparator, merge-sort, loser-tree, Sort, and sort driver tests' \
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
@@ -159,5 +167,5 @@ help:
 	  'make test-query-N Run query N'"'"'s own test file (N = 1 to 6)' \
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
-	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2' \
+	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2 DRIVER_LINK=Test.exe' \
 	  'SQL parsing, read-ahead, hash join, and storage tiers are not available yet.'
