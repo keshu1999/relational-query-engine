@@ -1,0 +1,33 @@
+#ifndef RQE_STORAGE_MODELED_DEVICE_HPP
+#define RQE_STORAGE_MODELED_DEVICE_HPP
+
+#include <chrono>
+#include <cstddef>
+#include <mutex>
+
+namespace rqe {
+
+// A storage device that serves one transfer at a time, each taking its latency plus its size over its bandwidth.
+// Run files still go to the real file system, and the device only makes each transfer last as long as it would take there.
+// Threads share it, so it locks the one time it keeps.
+class ModeledDevice {
+public:
+    // Throws invalid_argument unless the latency is from 0 to an hour and the bandwidth is finite and at least one byte per second, so every transfer's time stays in range.
+    ModeledDevice(double latency_seconds, double bandwidth_bytes_per_second);
+
+    ModeledDevice(const ModeledDevice&) = delete;
+    ModeledDevice& operator=(const ModeledDevice&) = delete;
+
+    // Returns once a transfer of bytes that began at start would have finished, after the transfers already queued.
+    void finish(std::chrono::steady_clock::time_point start, std::size_t bytes);
+
+private:
+    std::chrono::duration<double> latency_;
+    double bandwidth_;
+    std::mutex mutex_;
+    std::chrono::steady_clock::time_point free_at_{};
+};
+
+}
+
+#endif

@@ -498,6 +498,7 @@ std::string row_text(const Row& row) {
 struct CodingRun {
     std::vector<std::string> rows;
     ExecutionStats stats;
+    std::size_t peak_bytes = 0;
 };
 
 // Runs one sort, optionally grouping, with or without offset-value coding, and checks its memory and cleanup.
@@ -505,12 +506,13 @@ struct CodingRun {
 CodingRun run_with_coding(const std::vector<Row>& input, const Schema& schema, const SortKey& key, std::size_t budget,
                           const std::optional<Grouping>& grouping, bool coding,
                           const rqe::test::TemporaryDirectory& directory,
-                          std::size_t cache_bytes = config::default_cache_bytes) {
+                          std::size_t cache_bytes = config::default_cache_bytes, bool read_ahead = true) {
     auto scan = std::make_unique<ScanPlan>(schema, input);
     const SortPlan plan = grouping ? SortPlan{std::move(scan), key, *grouping} : SortPlan{std::move(scan), key};
     ExecutionOptions options{budget, directory.path().string(), 42, false};
     options.offset_value_coding = coding;
     options.cache_bytes = cache_bytes;
+    options.read_ahead = read_ahead;
     ExecutionContext context{options};
     auto iterator = plan.make_iterator(context);
     iterator->open();
@@ -524,6 +526,7 @@ CodingRun run_with_coding(const std::vector<Row>& input, const Schema& schema, c
     require(context.memory().peak_bytes() <= budget && context.memory().used_bytes() == 0 &&
             std::filesystem::is_empty(directory.path()), "a coded sort broke its budget or cleanup");
     run.stats = context.stats();
+    run.peak_bytes = context.memory().peak_bytes();
     return run;
 }
 
@@ -646,6 +649,46 @@ void test_cache_runs_change_only_the_in_memory_sort() {
                 on.intermediate_merge_count == off.intermediate_merge_count,
                 (label + ": cache runs changed the spills or merges").c_str());
         require(on.cache_runs > 0 && off.cache_runs == 0, (label + ": cache runs were not used exactly when enabled").c_str());
+    }
+}
+
+// Reading ahead changes only how large the merge buffers are and how long inputs wait, never the rows, comparisons, spills or bytes read.
+// Its spare buffers come out of the memory planned for the inputs' buffers, so peak memory never rises.
+// Each run's first block is read on demand, and where no input ends early, most later blocks are read ahead.
+void test_read_ahead_changes_only_buffers_and_waits() {
+    const Schema schema{{{"a", DataType::Int64}, {"b", DataType::String, true}, {"id", DataType::Int64}}};
+    const SortKey key{KeyColumn{0}, KeyColumn{1, SortDirection::Descending, NullOrder::First}};
+    struct Case { const char* label; int shape; std::int64_t rows; std::size_t budget; bool distinct; bool inputs_end_late; };
+    const Case cases[] = {{"intermediate merges", 0, 60000, 256 * 1024, false, true},
+                          {"rising chains", 6, 60000, 512 * 1024, false, true},
+                          {"falling chains", 7, 60000, 2 * 1024 * 1024, false, false},
+                          {"distinct", 3, 60000, 256 * 1024, true, true}};
+    for (const auto& item : cases) {
+        const auto input = coding_input(item.shape, item.rows);
+        const std::optional<Grouping> grouping = item.distinct ? std::optional<Grouping>{Grouping::distinct()} : std::nullopt;
+        const rqe::test::TemporaryDirectory directory;
+        const auto ahead = run_with_coding(input, schema, key, item.budget, grouping, true, directory);
+        const auto demand = run_with_coding(input, schema, key, item.budget, grouping, true, directory,
+                                            config::default_cache_bytes, false);
+        const std::string label = item.label;
+        const auto& on = ahead.stats.sort_metrics.back();
+        const auto& off = demand.stats.sort_metrics.back();
+        require(ahead.rows == demand.rows, (label + ": read-ahead changed the sorted rows").c_str());
+        require(ahead.stats.row_comparisons == demand.stats.row_comparisons &&
+                ahead.stats.key_column_comparisons == demand.stats.key_column_comparisons &&
+                ahead.stats.bytes_read == demand.stats.bytes_read && ahead.stats.bytes_written == demand.stats.bytes_written &&
+                on.initial_run_count == off.initial_run_count && on.intermediate_merge_count == off.intermediate_merge_count &&
+                on.final_fan_in == off.final_fan_in && on.chained_runs == off.chained_runs,
+                (label + ": read-ahead changed the comparisons, runs, merges or bytes").c_str());
+        require(ahead.peak_bytes <= demand.peak_bytes, (label + ": read-ahead raised peak memory").c_str());
+        require(on.read_ahead_buffers > 0 && on.prefetched_blocks > 0 && off.read_ahead_buffers == 0 &&
+                off.prefetched_blocks == 0 && off.demand_blocks == 0,
+                (label + ": read-ahead was not used exactly when enabled").c_str());
+        require(on.demand_blocks >= on.initial_run_count + on.intermediate_merge_count && on.prefetched_blocks > 0 &&
+                (!item.inputs_end_late || on.prefetched_blocks > on.demand_blocks),
+                (label + ": too few blocks were read ahead").c_str());
+        require(item.shape != 0 || on.intermediate_merge_count > 0, (label + ": the case merged no runs early").c_str());
+        require(item.shape < 6 || on.chained_runs > 0, (label + ": the case chained no runs").c_str());
     }
 }
 
@@ -1082,6 +1125,7 @@ int main() {
         {"chaining gives way to wide keys and rows", test_chaining_gives_way_to_wide_keys_and_rows},
         {"offset-value coding changes column reads only", test_offset_value_coding_changes_column_reads_only},
         {"cache runs change only the in-memory sort", test_cache_runs_change_only_the_in_memory_sort},
+        {"read-ahead changes only buffers and waits", test_read_ahead_changes_only_buffers_and_waits},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"spilling grows with the excess", test_spilling_grows_with_the_excess},

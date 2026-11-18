@@ -4,6 +4,7 @@
 #include "rqe/data/row.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/sort/sort_key.hpp"
 #include "rqe/storage/temp_run_file.hpp"
 
 #include <cstddef>
@@ -46,6 +47,54 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Blocks that the inputs of read-ahead merges read, and the forecasting behind them.
+struct ReadAheadMetrics {
+    // Blocks read when an input needed them, including each input's first.
+    std::uint64_t demand_blocks = 0;
+    // Blocks read ahead on the background thread and then used.
+    std::uint64_t prefetched_blocks = 0;
+    // Prefetched blocks still being read when their input needed them, and the seconds spent waiting for them.
+    std::uint64_t prefetch_waits = 0;
+    double prefetch_wait_seconds = 0;
+    // Key comparisons that chose which input to read ahead for, counted apart from the merge's own.
+    std::uint64_t forecast_comparisons = 0;
+};
+
+// Spare buffers and a background thread that the run readers of one merge share.
+// Whenever a spare is free, it reads the next block of the input whose buffered rows end with the smallest key, since that input empties first.
+// The readers and this object belong to one thread, and the background thread touches only a file whose reader waits for it.
+class ReadAhead {
+public:
+    // Splits the memory planned for inputs buffers of planned_buffer_bytes into one smaller buffer per input and spare_buffers spares.
+    // The buffers, their allocation headers and this object's bookkeeping stay within that plan, and the spares and bookkeeping are charged to the context budget.
+    // Throws invalid_argument when the split leaves no buffer, and the schema and key must outlive this object, whose readers must all close before it is destroyed.
+    ReadAhead(const Schema& schema, const SortKey& key, ExecutionContext& context,
+              std::size_t inputs, std::size_t planned_buffer_bytes, std::size_t spare_buffers);
+    ~ReadAhead();
+    ReadAhead(const ReadAhead&) = delete;
+    ReadAhead& operator=(const ReadAhead&) = delete;
+
+    // The buffer each input and spare gets from that split, or 0 when the plan leaves none.
+    [[nodiscard]] static std::size_t split_buffer_bytes(std::size_t inputs, std::size_t planned_buffer_bytes,
+                                                        std::size_t spare_buffers) noexcept;
+    // Bytes the bookkeeping takes beside the buffers.
+    [[nodiscard]] static std::size_t bookkeeping_bytes(std::size_t inputs, std::size_t spare_buffers) noexcept;
+
+    // Starts reading ahead once every input holds its first block, so the first forecasts see them all.
+    void start();
+    // Tells read-ahead that one input read its last block, so it frees the spares that would hold more than reading on demand for the inputs left.
+    void finish_input() noexcept;
+    [[nodiscard]] std::size_t buffer_bytes() const noexcept;
+    // The spares it started with, some of which it may have freed since.
+    [[nodiscard]] std::size_t spare_buffers() const noexcept;
+    [[nodiscard]] const ReadAheadMetrics& metrics() const noexcept;
+
+private:
+    friend class RunReader;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // The file must stay unchanged and the context alive while reading.
 // Buffers, decoded rows and bookkeeping are charged to the context budget.
 // Errors: invalid_argument (format), filesystem_error (I/O), bad_alloc (budget).
@@ -53,6 +102,10 @@ class RunReader {
 public:
     RunReader(const std::filesystem::path& path, const Schema& schema,
               ExecutionContext& context, std::size_t buffer_bytes);
+    // Reads as input index of a merge whose blocks read_ahead reads ahead, in buffers of its size.
+    // A reader beyond the inputs read_ahead was made for reads each block when it needs it.
+    RunReader(const std::filesystem::path& path, const Schema& schema,
+              ExecutionContext& context, ReadAhead& read_ahead, std::size_t index);
     ~RunReader();
     RunReader(const RunReader&) = delete;
     RunReader& operator=(const RunReader&) = delete;

@@ -36,6 +36,11 @@ namespace {
 // Covers the budget's per-allocation header (24 bytes on this platform) with margin.
 constexpr std::size_t allocation_slack_bytes = 64;
 constexpr std::size_t minimum_buffer_bytes = 64;
+// Spare buffers a merge reads ahead into, carved out of the memory planned for its inputs' buffers.
+// An input waits for at most one block at a time, so a merge never takes more spares than it has inputs.
+constexpr std::size_t read_ahead_spares = 4;
+// Below this, smaller buffers would spend more on per-transfer latency than reading ahead saves.
+constexpr std::size_t read_ahead_floor_bytes = 4096;
 
 // Readers one merge may hold open: a quarter of the process's open-file limit after a reserve, so sorts running side by side and their writers still fit.
 // Each sort reads the limit when it opens, since a program may change it between executions.
@@ -53,17 +58,38 @@ std::size_t descriptor_fan_in_limit() {
     return std::max<std::size_t>(2, (descriptors > reserved ? descriptors - reserved : 0) / 4);
 }
 
+// Opens a merge input's reader, sharing the merge's read-ahead when it has one.
+void open_reader(std::optional<RunReader>& reader, const std::filesystem::path& path, const Schema& schema,
+                 ExecutionContext& context, std::size_t buffer_bytes, ReadAhead* read_ahead, std::size_t index) {
+    if (read_ahead) {
+        reader.emplace(path, schema, context, *read_ahead, index);
+    } else {
+        reader.emplace(path, schema, context, buffer_bytes);
+    }
+}
+
 class RunReaderSource final : public MergeSource {
 public:
-    RunReaderSource(const std::filesystem::path& path, const Schema& schema,
-                    ExecutionContext& context, std::size_t buffer_bytes)
-        : reader_(path, schema, context, buffer_bytes) {}
+    RunReaderSource(const std::filesystem::path& path, const Schema& schema, ExecutionContext& context,
+                    std::size_t buffer_bytes, ReadAhead* read_ahead = nullptr, std::size_t index = 0)
+        : read_ahead_(read_ahead) {
+        open_reader(reader_, path, schema, context, buffer_bytes, read_ahead, index);
+    }
 
-    bool next(Row& output) override { return reader_.next(output); }
-    bool next_coded(Row& output, std::size_t& offset) override { return reader_.next(output, offset); }
+    bool next(Row& output) override { return finished(reader_->next(output)); }
+    bool next_coded(Row& output, std::size_t& offset) override { return finished(reader_->next(output, offset)); }
 
 private:
-    RunReader reader_;
+    // Tells the merge's read-ahead once, when the run has been read to its end.
+    bool finished(bool more) noexcept {
+        if (!more && read_ahead_) {
+            std::exchange(read_ahead_, nullptr)->finish_input();
+        }
+        return more;
+    }
+
+    ReadAhead* read_ahead_ = nullptr;
+    std::optional<RunReader> reader_;
 };
 
 // A run's path string lives outside the budgeted allocators, so it is charged separately.
@@ -207,9 +233,11 @@ private:
 class ChainSource final : public MergeSource {
 public:
     ChainSource(const RunList& runs, std::size_t first, std::size_t count, bool falling, HeldRows* front, HeldRows* back,
-                std::size_t held_offset, const Schema& schema, ExecutionContext& context, std::size_t buffer_bytes)
+                std::size_t held_offset, const Schema& schema, ExecutionContext& context, std::size_t buffer_bytes,
+                ReadAhead* read_ahead = nullptr, std::size_t index = 0)
         : runs_(runs), first_(first), count_(count), falling_(falling), front_(front), back_(back),
-          held_offset_(held_offset), schema_(schema), context_(context), buffer_bytes_(buffer_bytes) {}
+          held_offset_(held_offset), schema_(schema), context_(context), buffer_bytes_(buffer_bytes),
+          read_ahead_(read_ahead), index_(index) {}
 
     bool next(Row& output) override {
         std::size_t offset = 0;
@@ -228,7 +256,7 @@ public:
         while (position_ < count_) {
             if (!reader_) {
                 const std::size_t index = run_index(position_);
-                reader_.emplace(runs_[index].file.path(), schema_, context_, buffer_bytes_);
+                open_reader(reader_, runs_[index].file.path(), schema_, context_, buffer_bytes_, read_ahead_, index_);
                 if (position_ > 0) {
                     joint_offset_ = key_offset(runs_[std::max(index, run_index(position_ - 1))].link_offset);
                 }
@@ -240,6 +268,10 @@ public:
             }
             reader_.reset();
             position_++;
+        }
+        // The chain's runs are all read, so its read-ahead learns that this input is done.
+        if (read_ahead_) {
+            std::exchange(read_ahead_, nullptr)->finish_input();
         }
         if (back_ && !back_started_) {
             back_started_ = true;
@@ -281,6 +313,8 @@ private:
     const Schema& schema_;
     ExecutionContext& context_;
     std::size_t buffer_bytes_;
+    ReadAhead* read_ahead_;
+    std::size_t index_;
     std::size_t position_ = 0;
     std::optional<RunReader> reader_;
 };
@@ -411,6 +445,7 @@ public:
             } catch (...) {
             }
             merge_.reset();
+            read_ahead_.reset();
             held_.reset();
             pending_.reset();
             release_rows();
@@ -427,7 +462,13 @@ public:
             throw std::logic_error("Sort iterator must be closed after a failure");
         }
         try {
-            return next_row(output);
+            if (next_row(output)) {
+                return true;
+            }
+            // Every reader has closed, so the read-ahead's bookkeeping goes as soon as the merge ends.
+            settle_read_ahead();
+            read_ahead_.reset();
+            return false;
         } catch (...) {
             failed_ = true;
             throw;
@@ -435,7 +476,9 @@ public:
     }
 
     void close() override {
+        settle_read_ahead();
         merge_.reset();
+        read_ahead_.reset();
         held_.reset();
         pending_.reset();
         release_rows();
@@ -922,22 +965,27 @@ private:
         auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
         RunWriter writer(file, schema_, context_, io_buffer_bytes);
         {
+            std::size_t buffer = io_buffer_bytes;
+            const auto read_ahead = plan_read_ahead(one_chain ? 1 : width, buffer);
             // The runs of one chain are already in order with each other, so they are copied back to back without comparisons.
             std::vector<std::unique_ptr<MergeSource>> sources;
             if (one_chain) {
                 const bool falling = runs_[begin + 1].link == RunLink::Before;
                 sources.push_back(std::make_unique<ChainSource>(runs_, begin, width, falling, nullptr, nullptr,
                                                                 RowComparator::unknown_offset, schema_, context_,
-                                                                io_buffer_bytes));
+                                                                buffer, read_ahead.get(), 0));
             } else {
                 sources.reserve(width);
                 for (std::size_t i = begin; i < begin + width; i++) {
                     sources.push_back(std::make_unique<RunReaderSource>(
-                        runs_[i].file.path(), schema_, context_, io_buffer_bytes));
+                        runs_[i].file.path(), schema_, context_, buffer, read_ahead.get(), i - begin));
                 }
             }
             // The merge's offsets follow its rows into the new run, which starts at 0, and a group keeps its first row's offset.
             LoserTree tree{std::move(sources), comparator_, context_.memory(), coding_};
+            if (read_ahead) {
+                read_ahead->start();
+            }
             Row row;
             std::size_t offset = 0;
             std::optional<Row> pending;
@@ -963,6 +1011,9 @@ private:
             }
             if (pending) {
                 append_merged(writer, *pending, pending_offset);
+            }
+            if (read_ahead) {
+                record_read_ahead(metrics_, *read_ahead);
             }
         }
         RunDescriptor merged{std::move(file), writer.finish(), std::move(charge)};
@@ -1040,6 +1091,7 @@ private:
             }
         }
 
+        read_ahead_ = plan_read_ahead(file_inputs(), buffer);
         metrics_.merge_buffer_bytes = buffer;
         if (!rows_.empty()) {
             held_ = std::make_unique<HeldRows>(rows_, schema_, context_);
@@ -1055,15 +1107,17 @@ private:
                 end++;
             }
             const bool newest = end == runs_.size();
+            const std::size_t index = sources.size();
             if (end - begin == 1 && !(newest && resident)) {
-                sources.push_back(std::make_unique<RunReaderSource>(runs_[begin].file.path(), schema_, context_, buffer));
+                sources.push_back(std::make_unique<RunReaderSource>(runs_[begin].file.path(), schema_, context_, buffer,
+                                                                    read_ahead_.get(), index));
             } else {
                 const bool falling = end - begin > 1 && runs_[begin + 1].link == RunLink::Before;
                 HeldRows* front = newest && resident && resident_first ? resident : nullptr;
                 HeldRows* back = newest && resident && !resident_first ? resident : nullptr;
                 sources.push_back(std::make_unique<ChainSource>(runs_, begin, end - begin, falling, front, back,
                                                                 coded(held_offset), schema_,
-                                                                context_, buffer));
+                                                                context_, buffer, read_ahead_.get(), index));
             }
             metrics_.chained_runs += end - begin - 1;
             begin = end;
@@ -1073,6 +1127,61 @@ private:
         }
         metrics_.final_fan_in = sources.size();
         merge_ = std::make_unique<LoserTree>(std::move(sources), comparator_, context_.memory(), coding_);
+        if (read_ahead_) {
+            read_ahead_->start();
+        }
+    }
+
+    // The final merge's inputs that read run files, one per chain of runs.
+    [[nodiscard]] std::size_t file_inputs() const noexcept {
+        std::size_t inputs = 0;
+        for (std::size_t i = 0; i < runs_.size(); i++) {
+            inputs += runs_[i].link == RunLink::None || i == 0 ? 1 : 0;
+        }
+        return inputs;
+    }
+
+    // Splits the memory planned for inputs buffers of buffer_bytes into that many buffers plus spares, so the merge reads ahead in the same memory.
+    // It then lowers buffer_bytes to the smaller size, unless reading ahead is off or the smaller buffers would fall below the floor.
+    [[nodiscard]] std::unique_ptr<ReadAhead> plan_read_ahead(std::size_t inputs, std::size_t& buffer_bytes) {
+        const std::size_t spares = std::min(inputs, read_ahead_spares);
+        if (!context_.options().read_ahead || inputs == 0 ||
+            ReadAhead::split_buffer_bytes(inputs, buffer_bytes, spares) < read_ahead_floor_bytes) {
+            return nullptr;
+        }
+        try {
+            auto read_ahead = std::make_unique<ReadAhead>(schema_, key_, context_, inputs, buffer_bytes, spares);
+            buffer_bytes = read_ahead->buffer_bytes();
+            return read_ahead;
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+    }
+
+    // Adds a finished merge's read-ahead counts to metrics.
+    static void record_read_ahead(SortMetrics& metrics, const ReadAhead& read_ahead) {
+        const auto& counts = read_ahead.metrics();
+        metrics.read_ahead_buffers = std::max(metrics.read_ahead_buffers, read_ahead.spare_buffers());
+        metrics.demand_blocks += counts.demand_blocks;
+        metrics.prefetched_blocks += counts.prefetched_blocks;
+        metrics.prefetch_waits += counts.prefetch_waits;
+        metrics.prefetch_wait_seconds += counts.prefetch_wait_seconds;
+        metrics.forecast_comparisons += counts.forecast_comparisons;
+    }
+
+    // The registered metrics take the final merge's read-ahead counts on top of the earlier merges', so this may run more than once.
+    void settle_read_ahead() {
+        if (!read_ahead_ || !is_open_) {
+            return;
+        }
+        auto& live = live_metrics();
+        live.read_ahead_buffers = metrics_.read_ahead_buffers;
+        live.demand_blocks = metrics_.demand_blocks;
+        live.prefetched_blocks = metrics_.prefetched_blocks;
+        live.prefetch_waits = metrics_.prefetch_waits;
+        live.prefetch_wait_seconds = metrics_.prefetch_wait_seconds;
+        live.forecast_comparisons = metrics_.forecast_comparisons;
+        record_read_ahead(live, *read_ahead_);
     }
 
     void release_rows() noexcept {
@@ -1256,6 +1365,8 @@ private:
     std::size_t offsets_bytes_ = 0;
     RunList runs_;
     std::unique_ptr<HeldRows> held_;
+    // The final merge's read-ahead, which outlives the readers inside the merge.
+    std::unique_ptr<ReadAhead> read_ahead_;
     std::unique_ptr<LoserTree> merge_;
     // Group the final merge is combining, in intermediate form.
     std::optional<Row> pending_;

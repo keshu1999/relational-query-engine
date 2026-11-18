@@ -180,6 +180,10 @@ add_executable(rqe_run_file_test unit/run_file_test.cpp)
 target_link_libraries(rqe_run_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME run_file COMMAND rqe_run_file_test)
 
+add_executable(rqe_read_ahead_test unit/read_ahead_test.cpp)
+target_link_libraries(rqe_read_ahead_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME read_ahead COMMAND rqe_read_ahead_test)
+
 add_executable(rqe_file_scan_test unit/file_scan_test.cpp)
 target_link_libraries(rqe_file_scan_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME file_scan COMMAND rqe_file_scan_test)
@@ -281,6 +285,7 @@ set_tests_properties(sort_grouping PROPERTIES LABELS "unit;sort;grouping")
 set_tests_properties(merge_join_operator PROPERTIES LABELS "unit;join")
 set_tests_properties(witness_join PROPERTIES LABELS "unit;join;witness")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
+set_tests_properties(read_ahead PROPERTIES LABELS "unit;storage;sort")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)
     add_test(NAME driver_${driver_case}

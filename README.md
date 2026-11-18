@@ -39,9 +39,10 @@ ctest --test-dir build --output-on-failure
 
 | Command | Purpose |
 |---|---|
-| `Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached]` | Sort generated rows under a budget and report the sort's measurements |
-| `Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [MAX_ROWS]` | Find the largest in-memory and single-merge inputs and tabulate sorts around both |
+| `Test.exe sort ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [synchronous] [ssd\|hdd]` | Sort generated rows under a budget and report the sort's measurements |
+| `Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [synchronous] [ssd\|hdd] [MAX_ROWS]` | Find the largest in-memory and single-merge inputs and tabulate sorts around both |
 | `Test.exe sort-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded]` | Time the same sort with and without cache-sized runs, after a witnessed sort of each |
+| `Test.exe read-ahead-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [ssd\|hdd]` | Time the same sort with and without merge read-ahead, after a witnessed sort of each that must compare, read, and write alike |
 | `Test.exe run --input FILE --schema SPEC [options]` | Run a filter, sort, distinct, grouping, join, or projection over CSV or run files (see below) |
 | `Test.exe query-1` ... `query-4 [ROWS MEMORY_BYTES]` | Run a join example on sample data, or on generated data under a budget |
 | `Test.exe query-5\|query-6 [in-stream\|in-sort] [ROWS MEMORY_BYTES]` | Run a grouping example with the aggregation in a streaming operator or inside the sort |
@@ -53,7 +54,8 @@ ctest --test-dir build --output-on-failure
 - `sort` generates `(key INT64 nullable, seq INT64, payload STRING)` rows, where `seq` is the input position.
 - `DISTRIBUTION` is `random` (default), `ascending`, `descending`, `duplicates` (ten key values), `constant`, or `nulls` (every fourth key NULL, sorted last).
 - A compound key orders `seq` descending after the key. The driver independently checks key order and, among tied keys, the order stability requires.
-- `uncoded` sorts without offset-value coding, and `uncached` without cache-sized runs, for comparison.
+- `uncoded` sorts without offset-value coding, `uncached` without cache-sized runs, and `synchronous` without merge read-ahead, for comparison.
+- `ssd` or `hdd` makes every run file transfer take as long as that device in `include/MemHierarchy.h` would, its latency plus the transfer's size over its bandwidth, one transfer at a time. The files still go to the real temporary directory.
 
 Sort, query, and file commands report the sort's measurements. An abridged example from `Test.exe sort 2000 65536`, whose first runs grow from a small spill to full batches:
 
@@ -79,6 +81,7 @@ PASS: sort
 - `row_comparisons` counts every comparison of two rows, `key_column_comparisons` the key columns those comparisons read, and `offset_decided_comparisons` the row comparisons that offset-value codes settled without reading any key column.
 - `in_memory_rows` counts rows that were sorted and merged without ever being written.
 - `cache_runs` counts the cache-sized runs that in-memory sorts formed and merged at once.
+- `read_ahead_buffers` counts the spare buffers a merge read ahead into, `demand_blocks` the blocks its inputs read when they needed them, `prefetched_blocks` the blocks read ahead before that, and `forecast_comparisons` the key comparisons that chose which input to read ahead for, which `row_comparisons` leaves out. `merge_buffer_bytes` is each merge input's buffer, smaller with read-ahead because the spares share the same memory.
 - `chained_runs` counts runs the final merge read straight after another run, because their keys already followed in order, and `final_fan_in` counts such a chain as one input.
 - Queries report their last sort in detail and count every sort's runs in `all_sorts_initial_runs`.
 - `sort-sweep` prints one table row per input size, with runs, rows written, merges, and comparisons per log2(N!).
@@ -117,6 +120,7 @@ PASS: sort
 | `--no-header`, `--no-witness` | CSV files without a header line, and running without witnesses |
 | `--no-offset-coding` | Sort without offset-value coding, which changes only the comparison counts and peak memory |
 | `--no-cache-runs` | Sort each in-memory batch whole instead of as cache-sized runs, which changes only the comparison counts, peak memory, and time |
+| `--no-read-ahead` | Merge runs reading each block only when it is needed, which changes only the merge buffers' size, time, and peak memory, which read-ahead never raises |
 
 Every step runs between witnesses unless `--no-witness` is given. In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument and condition errors exit with 2 before anything runs, and a failure while running, such as a malformed record, exits with 1 after the rows printed so far.
 
@@ -139,6 +143,7 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 | `make sort-sweep-full` | Sweep at the full 100 MB budget up to 700,000 rows. Run it with `BUILD_DIR=out/release BUILD_TYPE=Release`, about 15 seconds |
 | `make sort-distributions` | Sort 50,000 rows in 1 MiB for each key distribution, with a compound key. Ascending, descending, and constant keys show adaptive sorting: `chained_runs` above zero and one final merge input |
 | `make sort-cache` | Time 200,000 rows sorted in memory with and without cache-sized runs. Use a Release build, since Debug timings say little |
+| `make sort-read-ahead` | Time 300,000 rows with a compound key in 2 MB with and without merge read-ahead, with run files on the modeled SSD. Use a Release build, about 20 seconds |
 | `make sort-coding` | Sort 50,000 duplicate-heavy rows in 1 MiB with a compound key, with and without offset-value coding, which reads fewer key columns for the same comparisons and bytes written |
 | `make query-1` ... `make query-6` | Run each example query on its sample data |
 | `make queries-spill` | Run every example query on generated data under budgets small enough that every sort spills |
@@ -261,7 +266,7 @@ Public interfaces live in `include/rqe/`, grouped by layer:
 
 ### Memory Accounting
 
-Budgeted allocators charge row and string storage, sort buffers and scratch space, encoded and decoded rows, run-file and CSV buffers, CSV field lists, an estimate of each open run file's bookkeeping, run descriptors and their paths, loser-tree state, join key groups, and witness state. Run and CSV files bypass the C library's stream buffers, which would sit outside the budget. A request that would exceed the budget fails with `std::bad_alloc` before allocating. Plan and iterator objects, schemas held by operators, error messages, the standard output stream's own buffer, and the statistics themselves are not charged, so the budget bounds accounted memory rather than process RSS. The driver caps every budget at `MEMORY_SIZE` from `include/MemHierarchy.h` (100 MB).
+Budgeted allocators charge row and string storage, sort buffers and scratch space, encoded and decoded rows, run-file and CSV buffers, CSV field lists, an estimate of each open run file's bookkeeping, run descriptors and their paths, loser-tree state, read-ahead's spare buffers and bookkeeping, join key groups, and witness state. Run and CSV files bypass the C library's stream buffers, which would sit outside the budget. A request that would exceed the budget fails with `std::bad_alloc` before allocating. Plan and iterator objects, schemas held by operators, error messages, the standard output stream's own buffer, the read-ahead thread's stack, and the statistics themselves are not charged, so the budget bounds accounted memory rather than process RSS. The driver caps every budget at `MEMORY_SIZE` from `include/MemHierarchy.h` (100 MB).
 
 An operator that holds rows between calls, such as a finished sort feeding a join, moves them to temporary storage through `release_memory` when a sibling needs the memory, without changing its output. It returns the net bytes freed after the small bookkeeping each new run keeps, and it writes no run that would free less than twice that bookkeeping. A merge join asks its left input to release whatever it holds beyond half the budget before opening its right input, and a sort short of memory asks its own input to release before it spills.
 
@@ -269,7 +274,7 @@ An operator that holds rows between calls, such as a finished sort feeding a joi
 
 Sort admits rows while the remaining budget covers the row, sort scratch space, a run writer, and room for the next row. When memory fills, it stably sorts and spills a prefix of the batch, sized to free at least twice what merging that run will cost. Later spills write as many rows as all earlier ones, so runs quickly reach batch size. Because each prefix holds its keys' earliest rows, a run's position in the run list is its tie order, which keeps the sort stable across runs. At the end of input the rows still in memory become the last input of the final merge, after spilling as many of them as earlier runs hold (so a sort far beyond memory keeps none) and as many as the merge's readers need. Data written therefore grows with the excess over memory rather than jumping to the whole input.
 
-Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. Fan-in is also capped at a quarter of the process's open-file limit, less a reserve of sixteen and read when each sort opens, so several sorts can merge at once without running out of descriptors, and further merge passes cover the rest. Resident rows open no file and do not count. Each run descriptor is charged for its full path, so at budgets of a few tens of KiB a long temporary directory path leaves room for fewer runs before early merging starts and raises the bytes written. Each early merge takes the contiguous window that rewrites the fewest bytes per run it removes, so similar small runs merge first and a large run is rewritten only when that is cheapest. With `Test.exe sort 100000 65536`, which writes over 700 runs where descriptors allow a few dozen, the sort takes 1.07 to 1.13 times log2(N!) comparisons and writes 40 to 47 MB, across 19 temporary directory path lengths from 6 to 150 characters. Paths of 185 to 320 characters raise the writes to 48 to 56 MB. Always merging down by a fixed width rewrote the newest merged run every time, and took 1.59 to 2.15 times and 61 to 92 MB, depending on the temporary directory's path length, which sets how many descriptors fit. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer.
+Merge planning sizes the fan-in from the largest row seen, not the average, so a merge's readers fit the memory it planned for even when row sizes vary. Fan-in is also capped at a quarter of the process's open-file limit, less a reserve of sixteen and read when each sort opens, so several sorts can merge at once without running out of descriptors, and further merge passes cover the rest. Resident rows open no file and do not count. Each run descriptor is charged for its full path, so at budgets of a few tens of KiB a long temporary directory path leaves room for fewer runs before early merging starts and raises the bytes written. Each early merge takes the contiguous window that rewrites the fewest bytes per run it removes, so similar small runs merge first and a large run is rewritten only when that is cheapest. With `Test.exe sort 100000 65536`, which writes over 700 runs where descriptors allow a few dozen, the sort takes 1.07 to 1.13 times log2(N!) comparisons and writes 40 to 47 MB, across 19 temporary directory path lengths from 6 to 150 characters. Paths of 185 to 320 characters raise the writes to 48 to 56 MB. Always merging down by a fixed width rewrote the newest merged run every time, and took 1.59 to 2.15 times and 61 to 92 MB, depending on the temporary directory's path length, which sets how many descriptors fit. If the runs outnumber the final fan-in, contiguous windows of runs (contiguity preserves stability) merge first, sized so that every later merge uses the full fan-in and chosen to rewrite the fewest bytes. I/O buffers start at a sixteenth of the budget, capped at the 256 KiB SSD transfer size, and shrink toward 16 KiB when that saves a merge pass. The final merge streams from a loser tree directly to the consumer, and every merge reads its runs ahead as [Read-Ahead and Forecasting](#read-ahead-and-forecasting) describes.
 
 ### Adaptive Sorting
 
@@ -292,6 +297,16 @@ Row comparisons are still counted one per match, so `offset_decided_comparisons`
 ### Cache-Sized Runs
 
 A batch larger than the processor cache, `CACHE_SIZE` in `include/MemHierarchy.h` (1 MB), is sorted as runs of about that size, each sorted on its own while it stays in the cache, and then merged all at once through a tree of losers that keeps the offset-value codes. That replaces the merge sort's passes over the whole batch beyond the cache with a single pass. Ties go to the earlier run, so the sort stays stable. Each run holds as many rows as fit in the cache at the batch's average held bytes per row. The merge's bookkeeping, a few words per run, is charged to the budget only when it fits, and otherwise the batch sorts whole, so spills, merges, and output are identical with and without cache-sized runs and the peak memory rises by at most that bookkeeping. Batches that fit in the cache, which includes every sort at budgets under about 1 MB, and input the scan finds already in order sort as before. `--no-cache-runs` or the driver's `uncached` option turns them off.
+
+### Read-Ahead and Forecasting
+
+A merge reads each input's run file one block at a time into that input's buffer. With read-ahead, a background thread reads an input's next block into a spare buffer before the input needs it, and when the input's buffer runs out the two buffers swap. Spares go to inputs by forecasting. An input's buffer runs out just after its last whole row leaves the merge, and rows leave in key order, so the input whose last buffered row has the smallest key needs a block first, with ties going to the earlier input as in the merge itself. Forecasts compare the key fields of those rows in place, without decoding them, and are counted apart from the merge's own comparisons. Each time an input takes a block, the freed spare goes to the input forecast to run out next among those not already waiting for one, so while every input is still open each block after a run's first is read ahead.
+
+The spares come out of the memory the merge planned for its inputs' buffers. The planned buffers become one smaller buffer per input plus up to four spares, never more than the inputs, after the spares' allocation headers and read-ahead's bookkeeping are taken out. Fan-in, runs, comparisons, and bytes written are therefore identical to reading on demand, as are bytes read unless a consumer stops early, and peak memory can only fall. A merge whose smaller buffers would fall below 4 KiB reads on demand, as every merge does at a 64 KiB budget. When an input ends, reading on demand would free its buffer, so read-ahead frees the spares that the remaining inputs' share of the plan no longer pays for, each as soon as no block is being read into it.
+
+The background thread reads queued blocks one at a time, and it touches a spare buffer and its input's file only while that block is in flight, which the merge waits out before using either. A merge that stops early waits for the blocks in flight, counts them as read although nothing uses them, and frees every buffer. A failed background read fails its input when the input takes the block, and if the thread cannot start the merge reads on demand. `--no-read-ahead` or the driver's `synchronous` option turns read-ahead off.
+
+`include/MemHierarchy.h` models an SSD with 100 µs latency and 200 MB/s and an HDD with 5 ms and 100 MB/s. The driver's `ssd` and `hdd` options make every run file transfer, reads and writes alike, take as long as that device would, one transfer at a time, so read-ahead can be measured against a device slower than the machine's own. On the real file system the operating system's cache serves freshly written runs at memory speed, so there is little to hide.
 
 ### Grouping and Duplicate Removal
 
@@ -353,6 +368,8 @@ The driver tests also hold the sort to its reported measurements. For every dist
 
 Cache-sized runs are tested against the whole-batch sort for stretch sizes from two rows to more than the input, with and without offsets, and on and off in Sort in memory, spilling, and with distinct, which must give identical rows and spills.
 
+Read-ahead is tested against reading on demand in merges of 1 to 17 runs and in sorts with intermediate merges, rising and falling chains, and distinct, which must give identical rows, comparisons, runs, merges, and bytes read and written without raising peak memory, and the driver tests compare sorts with and without `synchronous` the same way.
+
 Offset-value coding is tested on and off over spilling, chained, and grouping sorts, which must produce identical rows and bytes written while reading fewer key columns, and the driver tests require coded and uncoded sorts to make the same comparisons, runs, merges, and writes.
 
 The sort tests also cover string keys up to an eighth of the budget wide and rows so wide that few fit in memory, under the budgets that sufficed before chaining, and require chaining to switch off for them while narrow presorted keys still chain. The query tests run joins at budgets where every sort spills and siblings need the memory a finished sort holds.
@@ -370,6 +387,8 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
 cmake --build build-asan --parallel
 ctest --test-dir build-asan --output-on-failure
 ```
+
+A ThreadSanitizer build, with `-fsanitize=thread` in place of the flags above, checks the read-ahead thread. Its runtime defines the global `operator delete` that `tests/unit/csv_test.cpp` replaces to count allocations, so that test does not link under it, and `make_targets`, whose `make` builds every target, fails with it.
 
 ## Troubleshooting
 
@@ -427,6 +446,7 @@ ctest --test-dir build-asan --output-on-failure
 - Early merging: Once run descriptors would take an eighth of the budget, Sort merges runs during run formation, each time taking the window that rewrites the fewest bytes per run removed, so comparisons stay near log2(N!) even with input many times the budget
 - Cache-sized runs: In-memory batches larger than the processor cache sort as cache-sized runs merged at once, which replaces the merge sort's passes over memory beyond the cache with one
 - Offset-value coding: Each row carries the first key column where it differs from the row before it, in memory and in run files, so merges and groupings settle most comparisons of keys that share leading columns without reading them, and spill exactly as they would without coding
+- Merge read-ahead: A background thread reads each merge input's next block into a spare buffer before the input needs it, giving spares first to the input whose buffered rows end with the smallest key, within the memory the merge already planned
 - Adaptive sorting: Ordered stretches in a batch merge without a full sort, and runs that arrive in key order, rising or falling, are read back to back as one merge input, so presorted input takes one comparison per row in memory and, while run descriptors fit in their share of the budget, no merge pass beyond it
 - In-sort aggregation: Tied keys collapse in memory before any spill and again in every merge, so a grouping whose result fits in memory never writes a run
 - Cooperative memory: A finished sort moves the rows it holds to temporary storage when a sibling needs the memory, and a merge join keeps half the budget for its right input
@@ -444,12 +464,14 @@ ctest --test-dir build-asan --output-on-failure
 - For distinct and grouping inside Sort, the witness filters that check kept rows and `MIN`/`MAX` values are probabilistic and weaken as they fill, and floating-point aggregates and `MIN`/`MAX` extremes rely on the oracle tests. InStream checks all of them exactly.
 - Cache-sized runs speed up in-memory sorting only modestly here, because the budget limits a batch to a few hundred thousand rows. A merge of many runs also pays for every tree level, so partly ordered keys take up to about a quarter more comparisons than the whole-batch merge sort, which stops early when one side runs out.
 - Offset-value codes stay inside Sort. InStream grouping, merge join, and the rows a sort keeps in memory for its final merge compare without them, and keys whose first column already differs, such as unique single-column keys, gain nothing.
+- Read-ahead hides a merge's reads behind its own work, but spills still wait for their writes, so it gains most when merging takes about as long as reading. On the real file system it gains nothing, because the operating system's cache already serves the runs, and under the modeled HDD's 5 ms per transfer the smaller buffers' extra transfers cancel what it hides.
+- Each merge has one background thread, which reads one block at a time in the order they were queued, an input waits for at most one block at a time, and the first block of every run, each run of a chain included, is read on demand.
+- Spares are freed as inputs end, so when inputs end one after another, as runs whose keys do not overlap do, the last of them read on demand. When an input ends while every spare is receiving a block, those spares are freed only as their inputs take the blocks, so for that short while the merge can hold up to its spares' worth more than reading on demand would.
 - Set operations implement DISTINCT semantics only. The ALL variants are not available.
 - Conditions compare columns and literals but have no arithmetic or functions, and `run` applies one operation per invocation.
 
 **Not Yet Implemented**:
 
-- asynchronous read-ahead with forecasting for merge inputs
 - hash join as an alternative to merge join
 - merge sorting across memory, SSD, and HDD tiers
 - arithmetic expressions in conditions and projections
@@ -458,12 +480,12 @@ ctest --test-dir build-asan --output-on-failure
 
 ## Extra Credit
 
-Three of the six extensions beyond the core engine are implemented. The other three are also listed under Not Yet Implemented above.
+Four of the six extensions beyond the core engine are implemented. The other two are also listed under Not Yet Implemented above.
 
 | Extension | Status |
 |---|---|
 | Adaptive sort for pre-sorted input | Implemented, described below and in [Adaptive Sorting](#adaptive-sorting) |
-| Asynchronous read-ahead and forecasting | Not implemented |
+| Asynchronous read-ahead and forecasting | Implemented, described below and in [Read-Ahead and Forecasting](#read-ahead-and-forecasting) |
 | Offset-value coding | Implemented, described below and in [Offset-Value Coding](#offset-value-coding) |
 | Cache-size runs in memory | Implemented, described below and in [Cache-Sized Runs](#cache-sized-runs) |
 | Hash join | Not implemented |
@@ -586,9 +608,51 @@ The tests below run under `make test-sort`.
 
 Its limits are listed under Partial above. The gain is modest at the batch sizes the budget allows, and partly ordered keys take more comparisons.
 
+### Asynchronous Read-Ahead and Forecasting
+
+Every merge reads its run files ahead of need on a background thread, and forecasting decides which input's next block to read first.
+
+- An input's buffer runs out just after its last whole row leaves the merge, so the input whose buffered rows end with the smallest key needs a block first. Forecasting compares those keys in place in the buffers, and while every input is open each block after a run's first is read before the input needs it.
+- A background thread reads the chosen blocks into spare buffers, and an input that runs out swaps its buffer for the spare holding its next block, waiting only if that block is still being read.
+- The spares come out of the memory the merge planned for its inputs' buffers, so fan-in, runs, comparisons, bytes written, and output are identical with and without read-ahead, as are bytes read unless a consumer stops early, and peak memory never rises. As inputs end, the spares their share of the plan paid for are freed.
+- It is on by default, and `--no-read-ahead` or the driver's `synchronous` option turns it off.
+
+Run it, preferably in a Release build:
+
+```sh
+make BUILD_DIR=out/release BUILD_TYPE=Release sort-read-ahead                    # read-ahead-bench 300000 2000000 random compound ssd
+./out/release/Test.exe sort 300000 2000000 random compound ssd                  # prefetched_blocks above zero
+./out/release/Test.exe sort 300000 2000000 random compound ssd synchronous      # every block read on demand
+```
+
+Measured with `read-ahead-bench` in a Release build on macOS with the default temporary directory, as the median of five runs each way:
+
+| Input | Run files | Blocks read ahead | Median time |
+|---|---|---|---|
+| 300,000 random rows in 2 MB, compound key, 61 runs, 1 intermediate merge, final fan-in 30 | Modeled SSD | 1,589 of 1,651 | 1,520 ms instead of 2,110 ms (28% faster) |
+| The same | Real file system | 1,589 of 1,651 | 478 ms instead of 470 ms (2% slower) |
+| The same, measured once | Modeled HDD | 1,589 of 1,651 | 18.3 s instead of 18.2 s (0.6% slower) |
+| 300,000 random rows in 10 MB, 15 runs | Modeled SSD | 135 of 150 | 812 ms instead of 941 ms (14% faster) |
+| 1,000,000 random rows in 10 MB, compound key, 40 runs, measured once | Modeled SSD | 1,654 of 1,694 | 2,924 ms instead of 3,500 ms (16% faster) |
+
+Over three repeats the gains stayed between 20% and 28% in the first row and between 13% and 14% in the fourth, and the real file system stayed 2% to 3% slower, so treat the times as indicative. The bench requires both ways to give identical rows, comparisons, and bytes read and written, and every row did. The blocks not read ahead are each run's first block.
+
+Under the modeled SSD the 2 MB sort reads and writes 44.7 MB each way, and read-ahead hides the merges' reads behind their comparisons while the spills still wait for their writes. The modeled device sleeps for each transfer, and the operating system wakes a sleeping thread a little late, so modeled transfers take somewhat longer than the model's figures and the times vary between repeats. On the real file system the operating system's cache serves the freshly written runs, so there is nothing to hide, and the smaller buffers and the hand-offs to the background thread cost a little. Under the modeled HDD nearly all of the time is transfers at 5 ms each, the merge waits for the device either way, and the smaller buffers need 14% more of them, which cancels what read-ahead hides.
+
+The tests below run under `make test-sort`, except the `run` check, which runs under `make test-driver`.
+
+- Forecast comparisons in place order 300 rows with NULLs, NaN, signed zeros, infinities, extreme integers, and strings that differ only in high bytes exactly as the comparator does, under five keys mixing directions and NULL orders.
+- Merges of 1 to 17 runs with one to four spares give the same rows, bytes read, and comparisons as reading on demand. With runs that end on the same key, so that no run ends before the merge's last rows, they read at most one block per run on demand beyond each run's first.
+- A merge with read-ahead, followed row by row beside one reading on demand, never exceeds the other's peak, and once its spares are idle after a run ends it holds no more than the other.
+- Closing a merge with blocks in flight on a slow modeled device, a file that shrinks under its reader, and readers beyond those read-ahead was made for all end cleanly with every buffer freed.
+- Sorts with intermediate merges, rising and falling chains, and distinct give identical rows, comparisons, runs, merges, and bytes with and without read-ahead, without raising peak memory, and read most blocks ahead where runs overlap in key.
+- The driver compares three sorts with and without `synchronous` the same way, checks `run --no-read-ahead`, and `read-ahead-bench` checks both ways with witnesses before timing them.
+
+Its limits are listed under Partial above. Spills still wait for their writes, the real file system's cache leaves little to hide, and the modeled HDD's per-transfer latency cancels the gain.
+
 ## Configuration
 
-- `include/MemHierarchy.h` defines the modeled hierarchy: A 1 MB cache, 100 MB of memory (`MEMORY_SIZE`), and SSD and HDD latency and bandwidth, with transfer sizes of 256 KiB for SSD and 4 MiB for HDD chosen to keep latency near 7% and 11% of each transfer. In-memory sorts size their cache-sized runs from the cache. These parameters do not yet enable automatic storage tiers.
+- `include/MemHierarchy.h` defines the modeled hierarchy: A 1 MB cache, 100 MB of memory (`MEMORY_SIZE`), and SSD and HDD latency and bandwidth, with transfer sizes of 256 KiB for SSD and 4 MiB for HDD chosen to keep latency near 7% and 11% of each transfer. In-memory sorts size their cache-sized runs from the cache, and the driver's `ssd` and `hdd` options time run file transfers by the devices' latency and bandwidth. These parameters do not yet enable automatic storage tiers.
 - `include/rqe/config/execution_defaults.hpp` sets the 64 MiB default for contexts created through the C++ API. Budgets can also be set per `ExecutionContext`.
 
 ## Project Layout

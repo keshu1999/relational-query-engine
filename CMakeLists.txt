@@ -50,6 +50,7 @@ add_library(rqe
     src/storage/row_codec.cpp
     src/storage/temp_run_file.cpp
     src/storage/run_file.cpp
+    src/storage/modeled_device.cpp
     src/storage/result_writer.cpp
     src/storage/csv.cpp
     src/operator/csv_scan.cpp
@@ -63,8 +64,13 @@ target_include_directories(
         ${PROJECT_SOURCE_DIR}/include
 )
 
+# Merges read ahead on a background thread.
+find_package(Threads REQUIRED)
+
 target_link_libraries(
     rqe
+    PUBLIC
+        Threads::Threads
     PRIVATE
         rqe_project_options
         rqe_project_warnings
@@ -173,6 +179,12 @@ add_custom_target(run-sort-coding
 )
 add_custom_target(run-sort-cache
     COMMAND $<TARGET_FILE:rqe_driver> sort-bench 200000 100000000
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+add_custom_target(run-sort-read-ahead
+    COMMAND $<TARGET_FILE:rqe_driver> read-ahead-bench 300000 2000000 random compound ssd
     DEPENDS rqe_driver
     USES_TERMINAL
     VERBATIM

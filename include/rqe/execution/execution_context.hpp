@@ -4,10 +4,12 @@
 #include "rqe/config/execution_defaults.hpp"
 #include "rqe/execution/execution_stats.hpp"
 #include "rqe/execution/memory_budget.hpp"
+#include "rqe/storage/modeled_device.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 
 namespace rqe {
 
@@ -20,6 +22,12 @@ struct ExecutionOptions {
     bool offset_value_coding = true;
     // Bytes of rows an in-memory sort orders as one cache-sized run before merging the runs at once, or 0 to sort each batch whole.
     std::size_t cache_bytes = config::default_cache_bytes;
+    // Whether merges forecast which run file input empties its buffer first and read that input's next block on a background thread.
+    bool read_ahead = true;
+    // Run file transfers also take as long as a device with this latency and bandwidth would take, one transfer at a time.
+    // Both at 0, the default, leave transfers at the speed of the real file system, and any other values must suit ModeledDevice.
+    double device_latency_seconds = 0;
+    double device_bandwidth_bytes_per_second = 0;
 };
 
 class ExecutionContext {
@@ -36,11 +44,14 @@ public:
     [[nodiscard]] const MemoryBudget& memory() const noexcept;
     [[nodiscard]] ExecutionStats& stats() noexcept;
     [[nodiscard]] const ExecutionStats& stats() const noexcept;
+    // The device that run file transfers wait for, or nullptr when the options model none.
+    [[nodiscard]] ModeledDevice* device() const noexcept;
 
 private:
     ExecutionOptions options_;
     MemoryBudget memory_;
     ExecutionStats stats_{};
+    std::unique_ptr<ModeledDevice> device_;
 };
 
 }

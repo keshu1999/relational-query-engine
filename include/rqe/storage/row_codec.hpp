@@ -5,8 +5,10 @@
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/execution/memory_budget.hpp"
+#include "rqe/sort/sort_key.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -34,6 +36,12 @@ public:
     // The caller owns the input span and keeps it valid throughout this call.
     [[nodiscard]] static Row decode(
         std::span<const std::byte> bytes, const Schema& schema, MemoryBudget& budget);
+
+    // Orders two encoded rows by key as RowComparator does, reading their key fields in place without decoding or allocating.
+    // Returns -1, 0 or 1, or nothing when either record is malformed, and counts no comparison.
+    [[nodiscard]] static std::optional<int> compare_keys(
+        std::span<const std::byte> left, std::span<const std::byte> right,
+        const Schema& schema, const SortKey& key) noexcept;
 };
 
 }

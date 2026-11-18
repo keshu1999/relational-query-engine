@@ -45,6 +45,16 @@ struct SortMetrics {
     std::size_t merge_buffer_bytes = 0;
     // Cache-sized runs that in-memory sorts formed and merged at once, across every batch.
     std::uint64_t cache_runs = 0;
+    // The most spare buffers any merge read ahead into, or 0 when every merge read each block only when it needed it.
+    std::size_t read_ahead_buffers = 0;
+    // Blocks the inputs of read-ahead merges read when they needed them, and blocks that forecasting had already read.
+    std::uint64_t demand_blocks = 0;
+    std::uint64_t prefetched_blocks = 0;
+    // Prefetched blocks still being read when needed and the seconds spent waiting, which vary from run to run.
+    std::uint64_t prefetch_waits = 0;
+    double prefetch_wait_seconds = 0;
+    // Key comparisons that chose which input to read ahead for, which row comparisons leave out.
+    std::uint64_t forecast_comparisons = 0;
 
     void record_initial_run(const RunMetrics& run);
 

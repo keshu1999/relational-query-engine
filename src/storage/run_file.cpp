@@ -1,16 +1,22 @@
 #include "rqe/storage/run_file.hpp"
+#include "rqe/storage/modeled_device.hpp"
 #include "rqe/storage/row_codec.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace rqe {
 
@@ -30,6 +36,8 @@ constexpr std::size_t unknown_offset = static_cast<std::size_t>(-1);
 constexpr std::uint64_t footer_bytes = 24;
 constexpr std::uint64_t checksum_bytes = 8;
 constexpr std::uint64_t minimum_row_bytes = 13;
+// Covers the budget's header on each allocation, with margin.
+constexpr std::size_t allocation_header_bound = 64;
 
 std::uint8_t type_tag(DataType type) {
     switch (type) {
@@ -67,6 +75,37 @@ std::uint64_t checksum(std::span<const std::byte> bytes) {
 std::uint64_t record_checksum(std::span<const std::byte> encoded, std::uint64_t offset_code) {
     return (checksum(encoded) ^ offset_code) * 1099511628211ULL;
 }
+
+class BufferedFile;
+struct ReadAheadState;
+
+// One block the background thread reads, which it writes only while the block is queued and its reader reads back once it is finished.
+struct Prefetch {
+    std::FILE* stream = nullptr;
+    std::byte* data = nullptr;
+    std::size_t count = 0;
+    std::size_t result = 0;
+    int error = 0;
+    bool failed = false;
+    bool finished = false;
+};
+
+// What read-ahead keeps for one open reader of its merge.
+struct ReadAheadInput {
+    ReadAheadState* owner = nullptr;
+    // The reader's file, or nullptr while the slot is free.
+    BufferedFile* file = nullptr;
+    // The merge input the reader serves, which settles forecasts that tie as the merge settles tied keys.
+    std::size_t index = 0;
+    // Whether a spare buffer is receiving the file's next block, and which spare.
+    bool pending = false;
+    std::size_t spare = 0;
+    Prefetch request;
+    // Whether a block arrived after the forecast was taken.
+    bool refilled = true;
+    // The encoded row of the last record whole in the buffer, or empty when the next record already runs past it.
+    std::span<const std::byte> forecast;
+};
 
 // One explicit budgeted buffer, with stdio's own data buffering disabled.
 class BufferedFile {
@@ -127,13 +166,14 @@ public:
         }
     }
 
-    void read(std::span<std::byte> bytes) {
+    // A reader that reads ahead passes its input, so a block already read ahead replaces the empty buffer.
+    void read(std::span<std::byte> bytes, ReadAheadInput* input = nullptr) {
         if (bytes.size() > remaining()) {
             throw std::invalid_argument("Run file: truncated record");
         }
         while (!bytes.empty()) {
             if (begin_ == end_) {
-                fill();
+                fill(input);
             }
             const auto count = std::min(bytes.size(), end_ - begin_);
             std::memcpy(bytes.data(), buffer_.data() + begin_, count);
@@ -152,9 +192,9 @@ public:
         write(bytes);
     }
 
-    std::uint64_t read_integer() {
+    std::uint64_t read_integer(ReadAheadInput* input = nullptr) {
         std::array<std::byte, 8> bytes{};
-        read(bytes);
+        read(bytes, input);
         std::uint64_t value = 0;
         for (int i = 0; i < 8; i++) {
             value |= std::uint64_t{std::to_integer<std::uint8_t>(bytes[i])} << (8 * i);
@@ -165,6 +205,18 @@ public:
     std::uint64_t remaining() const noexcept { return size_ - position_; }
     std::uint64_t size() const noexcept { return size_; }
     std::uint64_t transferred() const noexcept { return transferred_; }
+    ExecutionContext& context() const noexcept { return context_; }
+    // The buffered bytes not yet read, which begin at a record boundary between a reader's records.
+    std::span<const std::byte> buffered() const noexcept { return {buffer_.data() + begin_, end_ - begin_}; }
+    bool more_to_transfer() const noexcept { return transferred_ < size_; }
+
+    // Queues the next block for the background thread to read into a spare buffer the size of this one.
+    void prefetch(ReadAheadInput& input, std::size_t spare, EncodedRow& buffer) noexcept {
+        input.request = Prefetch{stream_, buffer.data(),
+                                 static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), size_ - transferred_))};
+        input.spare = spare;
+        input.pending = true;
+    }
 
     void verify_end() {
         if (remaining() != 0) {
@@ -222,6 +274,7 @@ private:
 
     void flush() {
         std::size_t offset = 0;
+        const auto start = std::chrono::steady_clock::now();
         while (offset < end_) {
             errno = 0;
             const auto count = std::fwrite(buffer_.data() + offset, 1, end_ - offset, stream_);
@@ -233,14 +286,25 @@ private:
             }
             offset += count;
         }
+        if (auto* device = context_.device()) {
+            device->finish(start, end_);
+        }
         end_ = 0;
     }
 
-    void fill() {
+    void fill(ReadAheadInput* input) {
+        if (input && input->pending) {
+            take_prefetched(*input);
+            return;
+        }
         const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(buffer_.size(), size_ - transferred_));
+        const auto start = std::chrono::steady_clock::now();
         errno = 0;
         end_ = std::fread(buffer_.data(), 1, count, stream_);
         const int error = errno;
+        if (auto* device = context_.device()) {
+            device->finish(start, end_);
+        }
         begin_ = 0;
         transferred_ = checked_add(transferred_, end_);
         context_.stats().bytes_read = checked_add(context_.stats().bytes_read, end_);
@@ -250,7 +314,14 @@ private:
         if (end_ == 0) {
             throw std::invalid_argument("Run file: unexpected physical EOF");
         }
+        if (input) {
+            note_demand(*input);
+        }
     }
+
+    // Swaps in the block read ahead into a spare buffer, waiting for it if it is still being read.
+    void take_prefetched(ReadAheadInput& input);
+    void note_demand(ReadAheadInput& input) noexcept;
 
     std::filesystem::path path_;
     ExecutionContext& context_;
@@ -264,6 +335,282 @@ private:
     std::uint64_t transferred_ = 0;
     bool writing_;
 };
+
+// The encoded row of the last record lying whole in bytes, which begin at a record boundary, or an empty span when none does.
+std::span<const std::byte> last_whole_record(std::span<const std::byte> bytes) noexcept {
+    constexpr std::size_t word_bytes = 8;
+    std::span<const std::byte> last;
+    while (bytes.size() >= word_bytes + checksum_bytes) {
+        std::uint64_t word = 0;
+        for (std::size_t i = 0; i < word_bytes; i++) {
+            word |= std::uint64_t{std::to_integer<std::uint8_t>(bytes[i])} << (8 * i);
+        }
+        const std::uint64_t length = word & length_mask;
+        if (word == 0 || length > bytes.size() - word_bytes - checksum_bytes) {
+            break;
+        }
+        last = bytes.subspan(word_bytes, static_cast<std::size_t>(length));
+        bytes = bytes.subspan(word_bytes + static_cast<std::size_t>(length) + checksum_bytes);
+    }
+    return last;
+}
+
+// The spare buffers, reader slots and background thread of one merge's read-ahead.
+// Every member except the queue belongs to the merge's thread, and the queue and each queued block are shared under the mutex.
+struct ReadAheadState {
+    ReadAheadState(const Schema& sort_schema, const SortKey& sort_key, ExecutionContext& execution,
+                   std::size_t inputs, std::size_t planned, std::size_t spare_buffers)
+        : schema(sort_schema), key(sort_key), context(execution),
+          planned_buffer_bytes(planned),
+          buffer_bytes(ReadAhead::split_buffer_bytes(inputs, planned, spare_buffers)),
+          inputs_left(inputs), active_spares(spare_buffers), queue(spare_buffers, nullptr) {
+        if (buffer_bytes == 0) {
+            throw std::invalid_argument("Read-ahead needs at least one input and a plan that leaves each buffer room");
+        }
+        bookkeeping = execution.memory().reserve(ReadAhead::bookkeeping_bytes(inputs, spare_buffers));
+        const std::size_t buffer = buffer_bytes;
+        spares.reserve(spare_buffers);
+        free_spares.reserve(spare_buffers);
+        for (std::size_t i = 0; i < spare_buffers; i++) {
+            spares.emplace_back(BudgetAllocator<std::byte>{execution.memory()});
+            spares.back().resize(buffer);
+            free_spares.push_back(i);
+        }
+        slots.resize(inputs);
+        for (auto& slot : slots) {
+            slot.owner = this;
+        }
+    }
+
+    // Lets the background thread finish the blocks already queued, then stops it.
+    ~ReadAheadState() {
+        {
+            const std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        queued.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    ReadAheadState(const ReadAheadState&) = delete;
+    ReadAheadState& operator=(const ReadAheadState&) = delete;
+
+    // A free slot for a reader's file, or nullptr when every slot is taken, in which case the reader reads on demand.
+    ReadAheadInput* attach(BufferedFile& file, std::size_t index) noexcept {
+        for (auto& slot : slots) {
+            if (!slot.file) {
+                slot.file = &file;
+                slot.index = index;
+                slot.pending = false;
+                slot.refilled = true;
+                slot.forecast = {};
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    // Waits for a block still being read for the input, which counts as read although nothing uses it, and frees the slot.
+    void detach(ReadAheadInput& input) noexcept {
+        if (input.pending) {
+            (void)wait(input.request);
+            input.pending = false;
+            auto& bytes_read = context.stats().bytes_read;
+            bytes_read += std::min<std::uint64_t>(input.request.result, std::numeric_limits<std::uint64_t>::max() - bytes_read);
+            free_spares.push_back(input.spare);
+            trim();
+        }
+        input.file = nullptr;
+        input.forecast = {};
+    }
+
+    // Takes the input's forecast at a record boundary after a new block arrived, then hands out the free spares.
+    void refresh(ReadAheadInput& input) noexcept {
+        input.forecast = last_whole_record(input.file->buffered());
+        input.refilled = false;
+        schedule();
+    }
+
+    void start() noexcept {
+        started = true;
+        schedule();
+    }
+
+    void finish_input() noexcept {
+        inputs_left -= inputs_left > 0 ? 1 : 0;
+        trim();
+    }
+
+    // Frees idle spares until the merge holds no more than reading each block on demand would for the inputs left.
+    // Reading on demand would hold the planned buffer for each of them, and a spare still being read is freed once its input takes it.
+    void trim() noexcept {
+        while (active_spares > 0 && !free_spares.empty() &&
+               active_spares * (buffer_bytes + allocation_header_bound) + bookkeeping.bytes() >
+                   inputs_left * (planned_buffer_bytes - buffer_bytes)) {
+            EncodedRow released{spares[free_spares.back()].get_allocator()};
+            spares[free_spares.back()].swap(released);
+            free_spares.pop_back();
+            active_spares--;
+        }
+    }
+
+    // Gives each free spare to the input that will empty its buffer first among those not already waiting for a block.
+    void schedule() noexcept {
+        if (!started || stopped) {
+            return;
+        }
+        while (!free_spares.empty()) {
+            ReadAheadInput* best = nullptr;
+            for (auto& slot : slots) {
+                if (slot.file && !slot.pending && !slot.refilled && slot.file->more_to_transfer() &&
+                    (!best || earlier(slot, *best))) {
+                    best = &slot;
+                }
+            }
+            if (!best) {
+                return;
+            }
+            const std::size_t spare = free_spares.back();
+            free_spares.pop_back();
+            best->file->prefetch(*best, spare, spares[spare]);
+            if (!submit(best->request)) {
+                best->pending = false;
+                free_spares.push_back(spare);
+                stopped = true;
+                return;
+            }
+        }
+    }
+
+    // An input whose next record already runs past its buffer empties first, and otherwise the smaller last key does.
+    bool earlier(const ReadAheadInput& left, const ReadAheadInput& right) noexcept {
+        if (left.forecast.empty() || right.forecast.empty()) {
+            return left.forecast.empty() != right.forecast.empty() ? left.forecast.empty() : left.index < right.index;
+        }
+        metrics.forecast_comparisons++;
+        const auto order = RowCodec::compare_keys(left.forecast, right.forecast, schema, key);
+        return order && *order != 0 ? *order < 0 : left.index < right.index;
+    }
+
+    // Starts the background thread on first use, and returns false when it cannot start.
+    bool submit(Prefetch& request) noexcept {
+        try {
+            if (!worker.joinable()) {
+                worker = std::thread([this] { run(); });
+            }
+        } catch (...) {
+            return false;
+        }
+        {
+            const std::lock_guard lock(mutex);
+            queue[(head + queued_count) % queue.size()] = &request;
+            queued_count++;
+        }
+        queued.notify_one();
+        return true;
+    }
+
+    // Returns whether the block was still being read.
+    bool wait(Prefetch& request) noexcept {
+        std::unique_lock lock(mutex);
+        if (request.finished) {
+            return false;
+        }
+        finished.wait(lock, [&] { return request.finished; });
+        return true;
+    }
+
+    // The background thread reads queued blocks in order until it is stopped with none left.
+    void run() noexcept {
+        std::unique_lock lock(mutex);
+        while (true) {
+            queued.wait(lock, [this] { return stopping || queued_count > 0; });
+            if (queued_count == 0) {
+                return;
+            }
+            Prefetch& request = *queue[head];
+            head = (head + 1) % queue.size();
+            queued_count--;
+            lock.unlock();
+            const auto start = std::chrono::steady_clock::now();
+            errno = 0;
+            const std::size_t result = std::fread(request.data, 1, request.count, request.stream);
+            const int error = errno;
+            const bool failed = std::ferror(request.stream) != 0;
+            if (auto* device = context.device()) {
+                try {
+                    device->finish(start, result);
+                } catch (...) {
+                }
+            }
+            lock.lock();
+            request.result = result;
+            request.error = error;
+            request.failed = failed;
+            request.finished = true;
+            finished.notify_all();
+        }
+    }
+
+    const Schema& schema;
+    const SortKey& key;
+    ExecutionContext& context;
+    std::size_t planned_buffer_bytes;
+    std::size_t buffer_bytes;
+    std::size_t inputs_left;
+    // Spares not yet freed, whether idle or receiving a block.
+    std::size_t active_spares;
+    MemoryReservation bookkeeping;
+    std::vector<EncodedRow> spares;
+    std::vector<std::size_t> free_spares;
+    std::vector<ReadAheadInput> slots;
+    ReadAheadMetrics metrics;
+    bool started = false;
+    // The background thread could not start, so every later block is read on demand.
+    bool stopped = false;
+    std::mutex mutex;
+    std::condition_variable queued;
+    std::condition_variable finished;
+    std::vector<Prefetch*> queue;
+    std::size_t head = 0;
+    std::size_t queued_count = 0;
+    bool stopping = false;
+    std::thread worker;
+};
+
+void BufferedFile::take_prefetched(ReadAheadInput& input) {
+    auto& owner = *input.owner;
+    const auto start = std::chrono::steady_clock::now();
+    if (owner.wait(input.request)) {
+        owner.metrics.prefetch_waits++;
+        owner.metrics.prefetch_wait_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+    input.pending = false;
+    input.refilled = true;
+    buffer_.swap(owner.spares[input.spare]);
+    owner.free_spares.push_back(input.spare);
+    owner.trim();
+    const Prefetch& request = input.request;
+    end_ = request.result;
+    begin_ = 0;
+    transferred_ = checked_add(transferred_, end_);
+    context_.stats().bytes_read = checked_add(context_.stats().bytes_read, end_);
+    if (request.failed) {
+        io_error("Cannot read run file", request.error);
+    }
+    if (end_ == 0) {
+        throw std::invalid_argument("Run file: unexpected physical EOF");
+    }
+    owner.metrics.prefetched_blocks++;
+}
+
+void BufferedFile::note_demand(ReadAheadInput& input) noexcept {
+    input.owner->metrics.demand_blocks++;
+    input.refilled = true;
+}
 
 // An estimate of what a reader or writer owns outside its data buffer while its file is open, each heap allocation padded for its header.
 std::size_t bookkeeping_bytes(std::size_t state_bytes, const Schema& schema, std::size_t path_length) noexcept {
@@ -289,12 +636,12 @@ void write_header(BufferedFile& file, const Schema& schema) {
     }
 }
 
-void read_header(BufferedFile& file, const Schema& schema) {
+void read_header(BufferedFile& file, const Schema& schema, ReadAheadInput* input) {
     std::array<std::byte, 4> actual{};
-    file.read(actual);
+    file.read(actual, input);
     std::array<std::byte, 1> actual_version{};
-    file.read(actual_version);
-    if (actual != magic || actual_version[0] != version || file.read_integer() != schema.column_count()) {
+    file.read(actual_version, input);
+    if (actual != magic || actual_version[0] != version || file.read_integer(input) != schema.column_count()) {
         throw std::invalid_argument("Run file: incompatible header/schema");
     }
     if (schema.column_count() > file.remaining() / 2) {
@@ -302,7 +649,7 @@ void read_header(BufferedFile& file, const Schema& schema) {
     }
     for (std::size_t i = 0; i < schema.column_count(); i++) {
         std::array<std::byte, 2> tags{};
-        file.read(tags);
+        file.read(tags, input);
         const auto& column = schema.column(i);
         if (tags[0] != static_cast<std::byte>(type_tag(column.type)) ||
             tags[1] != (column.nullable ? std::byte{1} : std::byte{0})) {
@@ -315,6 +662,10 @@ void read_header(BufferedFile& file, const Schema& schema) {
 }
 
 }
+
+struct ReadAhead::Impl : ReadAheadState {
+    using ReadAheadState::ReadAheadState;
+};
 
 struct RunWriter::Impl {
     Impl(const TempRunFile& run, const Schema& supplied_schema, ExecutionContext& ctx, std::size_t size)
@@ -390,14 +741,44 @@ RunFileInfo RunWriter::finish() {
 }
 
 struct RunReader::Impl {
-    Impl(const std::filesystem::path& path, const Schema& supplied_schema, ExecutionContext& ctx, std::size_t size)
-        : schema(checked_schema(supplied_schema)), context(ctx),
+    Impl(const std::filesystem::path& path, const Schema& supplied_schema, ExecutionContext& ctx, std::size_t size,
+         ReadAheadState* read_ahead = nullptr, std::size_t index = 0)
+        : schema(checked_schema(supplied_schema)),
           file(path, ctx, size, false, RunReader::metadata_bytes(supplied_schema, path.native().size())) {
-        read_header(file, schema);
+        if (read_ahead) {
+            input = read_ahead->attach(file, index);
+        }
+        try {
+            read_header(file, schema, input);
+        } catch (...) {
+            detach();
+            throw;
+        }
         info.file_bytes = file.size();
+        refresh();
     }
+    ~Impl() { detach(); }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    // Shows read-ahead the buffer once the record that brought in a new block is whole.
+    void refresh() noexcept {
+        if (input && input->refilled) {
+            input->owner->refresh(*input);
+        }
+    }
+
+    void detach() noexcept {
+        if (input) {
+            input->owner->detach(*input);
+            input = nullptr;
+        }
+    }
+
     Schema schema;
-    ExecutionContext& context;
+    // Read-ahead's slot for this reader, or nullptr.
+    // The context comes from the file, so the reader stays the size that merge planning charges for it.
+    ReadAheadInput* input = nullptr;
     BufferedFile file;
     RunFileInfo info;
     bool ended = false;
@@ -412,6 +793,11 @@ std::size_t RunReader::metadata_bytes(const Schema& schema, std::size_t path_len
 RunReader::RunReader(const std::filesystem::path& path, const Schema& schema,
                      ExecutionContext& context, std::size_t buffer_bytes)
     : impl_(std::make_unique<Impl>(path, schema, context, buffer_bytes)) {}
+
+RunReader::RunReader(const std::filesystem::path& path, const Schema& schema,
+                     ExecutionContext& context, ReadAhead& read_ahead, std::size_t index)
+    : impl_(std::make_unique<Impl>(path, schema, context, read_ahead.impl_->buffer_bytes,
+                                   read_ahead.impl_.get(), index)) {}
 
 RunReader::~RunReader() = default;
 
@@ -428,15 +814,16 @@ bool RunReader::next(Row& output, std::size_t& offset) {
         return false;
     }
     try {
-        const auto word = impl_->file.read_integer();
+        const auto word = impl_->file.read_integer(impl_->input);
         const auto length = word & length_mask;
         const auto offset_code = word >> offset_shift;
         if (word == 0) {
-            const auto rows = impl_->file.read_integer();
-            const auto bytes = impl_->file.read_integer();
+            const auto rows = impl_->file.read_integer(impl_->input);
+            const auto bytes = impl_->file.read_integer(impl_->input);
             if (rows != impl_->info.row_count || bytes != impl_->info.encoded_bytes) {
                 throw std::invalid_argument("Run file: footer totals mismatch");
             }
+            impl_->detach();
             impl_->file.verify_end();
             impl_->file.close();
             impl_->ended = true;
@@ -448,22 +835,24 @@ bool RunReader::next(Row& output, std::size_t& offset) {
             length > std::numeric_limits<std::size_t>::max()) {
             throw std::invalid_argument("Run file: invalid record length");
         }
-        EncodedRow encoded{BudgetAllocator<std::byte>{impl_->context.memory()}};
+        EncodedRow encoded{BudgetAllocator<std::byte>{impl_->file.context().memory()}};
         encoded.resize(static_cast<std::size_t>(length));
-        impl_->file.read(encoded);
-        if (impl_->file.read_integer() != record_checksum(encoded, offset_code)) {
+        impl_->file.read(encoded, impl_->input);
+        if (impl_->file.read_integer(impl_->input) != record_checksum(encoded, offset_code)) {
             throw std::invalid_argument("Run file: row checksum mismatch");
         }
-        auto candidate = RowCodec::decode(encoded, impl_->schema, impl_->context.memory());
+        auto candidate = RowCodec::decode(encoded, impl_->schema, impl_->file.context().memory());
         const auto rows = checked_add(impl_->info.row_count, 1);
         const auto bytes = checked_add(impl_->info.encoded_bytes, length);
         output = std::move(candidate);
         offset = offset_code == 0 ? unknown_offset : static_cast<std::size_t>(offset_code - 1);
         impl_->info.row_count = rows;
         impl_->info.encoded_bytes = bytes;
+        impl_->refresh();
         return true;
     } catch (...) {
         impl_->failed = true;
+        impl_->detach();
         impl_->file.abort();
         throw;
     }
@@ -472,6 +861,7 @@ bool RunReader::next(Row& output, std::size_t& offset) {
 void RunReader::close() {
     if (!impl_->closed) {
         impl_->closed = true;
+        impl_->detach();
         try {
             impl_->file.close();
         } catch (...) {
@@ -482,5 +872,42 @@ void RunReader::close() {
 }
 
 const RunFileInfo& RunReader::info() const noexcept { return impl_->info; }
+
+ReadAhead::ReadAhead(const Schema& schema, const SortKey& key, ExecutionContext& context,
+                     std::size_t inputs, std::size_t planned_buffer_bytes, std::size_t spare_buffers)
+    : impl_(std::make_unique<Impl>(schema, key, context, inputs, planned_buffer_bytes, spare_buffers)) {}
+
+ReadAhead::~ReadAhead() = default;
+
+std::size_t ReadAhead::bookkeeping_bytes(std::size_t inputs, std::size_t spare_buffers) noexcept {
+    // This object, its state, the state's four arrays and the thread's start record, each heap allocation padded for its header.
+    constexpr std::size_t allocation_slack = 32;
+    constexpr std::size_t thread_start_bytes = 64;
+    return sizeof(ReadAhead) + sizeof(Impl) + inputs * sizeof(ReadAheadInput) +
+           spare_buffers * (sizeof(EncodedRow) + sizeof(std::size_t) + sizeof(Prefetch*)) +
+           thread_start_bytes + 7 * allocation_slack;
+}
+
+// Reading on demand charges inputs buffers and their headers, and the split charges inputs plus spares smaller buffers, their headers and the bookkeeping.
+// Taking the spares' headers and the bookkeeping out first keeps the split within the plan.
+std::size_t ReadAhead::split_buffer_bytes(std::size_t inputs, std::size_t planned_buffer_bytes,
+                                          std::size_t spare_buffers) noexcept {
+    if (inputs == 0 || planned_buffer_bytes > std::numeric_limits<std::size_t>::max() / inputs) {
+        return 0;
+    }
+    const std::size_t planned = inputs * planned_buffer_bytes;
+    const std::size_t overhead = bookkeeping_bytes(inputs, spare_buffers) + spare_buffers * allocation_header_bound;
+    return planned > overhead ? (planned - overhead) / (inputs + spare_buffers) : 0;
+}
+
+void ReadAhead::start() { impl_->start(); }
+
+void ReadAhead::finish_input() noexcept { impl_->finish_input(); }
+
+std::size_t ReadAhead::buffer_bytes() const noexcept { return impl_->buffer_bytes; }
+
+std::size_t ReadAhead::spare_buffers() const noexcept { return impl_->spares.size(); }
+
+const ReadAheadMetrics& ReadAhead::metrics() const noexcept { return impl_->metrics; }
 
 }

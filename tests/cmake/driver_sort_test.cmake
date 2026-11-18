@@ -148,6 +148,48 @@ if(NOT last_output MATCHES "cache_size_runs=compared\n" OR NOT last_output MATCH
     message(FATAL_ERROR "sort-bench did not compare cache-sized runs with whole batches\n${last_output}")
 endif()
 
+# Read-ahead changes only the size of the merge buffers and how long inputs wait, so both ways report the same counts.
+# Its spares come out of the buffers' planned memory, so peak memory never rises.
+# Each run's first block is read on demand and most later blocks are read ahead, through intermediate merges and chains alike.
+foreach(case IN ITEMS "120000;4194304;random;single" "40000;262144;duplicates;compound" "60000;1048576;ascending;single")
+    list(GET case 0 rows)
+    list(GET case 1 budget)
+    list(GET case 2 distribution)
+    list(GET case 3 key)
+    set(label "sort ${rows} ${budget} ${distribution} ${key}")
+    run_sort(0 sort ${rows} ${budget} ${distribution} ${key})
+    set(ahead "${last_output}")
+    run_sort(0 sort ${rows} ${budget} ${distribution} ${key} synchronous)
+    set(demand "${last_output}")
+    if(NOT ahead MATCHES "read_ahead=on\n" OR NOT demand MATCHES "read_ahead=off\n" OR
+       NOT ahead MATCHES "PASS: sort\n$" OR NOT demand MATCHES "PASS: sort\n$")
+        message(FATAL_ERROR "${label}: sorts with and without read-ahead did not both verify\n${ahead}\n${demand}")
+    endif()
+    foreach(field IN ITEMS rows_output row_comparisons key_column_comparisons initial_runs intermediate_merges final_fan_in
+                           chained_runs bytes_read bytes_written peak_accounted_bytes read_ahead_buffers demand_blocks
+                           prefetched_blocks)
+        report_field("${ahead}" ${field} ahead_${field})
+        report_field("${demand}" ${field} demand_${field})
+    endforeach()
+    foreach(field IN ITEMS rows_output row_comparisons key_column_comparisons initial_runs intermediate_merges final_fan_in
+                           chained_runs bytes_read bytes_written)
+        if(NOT ahead_${field} EQUAL demand_${field})
+            message(FATAL_ERROR "${label}: read-ahead changed ${field} from ${demand_${field}} to ${ahead_${field}}\n${ahead}")
+        endif()
+    endforeach()
+    math(EXPR runs_read "${ahead_initial_runs} + ${ahead_intermediate_merges}")
+    if(ahead_peak_accounted_bytes GREATER demand_peak_accounted_bytes OR ahead_read_ahead_buffers EQUAL 0 OR
+       ahead_demand_blocks LESS runs_read OR NOT ahead_prefetched_blocks GREATER ahead_demand_blocks OR
+       NOT demand_read_ahead_buffers EQUAL 0 OR NOT demand_prefetched_blocks EQUAL 0 OR NOT demand_demand_blocks EQUAL 0)
+        message(FATAL_ERROR "${label}: read-ahead raised peak memory, read most blocks on demand, or ran when off\n${ahead}\n${demand}")
+    endif()
+endforeach()
+run_sort(0 read-ahead-bench 60000 1048576 random single ssd)
+if(NOT last_output MATCHES "read_ahead=compared\ndevice=ssd\n" OR NOT last_output MATCHES "\nprefetched_blocks=[1-9][0-9]*\n" OR
+   NOT last_output MATCHES "median_ms_read_ahead=" OR NOT last_output MATCHES "PASS: read-ahead-bench\n$")
+    message(FATAL_ERROR "read-ahead-bench did not compare read-ahead with reads on demand\n${last_output}")
+endif()
+
 foreach(rows IN ITEMS 0 1 2)
     run_sort(0 sort ${rows} 65536)
     if(NOT last_output MATCHES "rows_output=${rows}\n" OR NOT last_output MATCHES "initial_runs=0\n")
@@ -187,7 +229,11 @@ foreach(case IN ITEMS "sort needs ROWS and MEMORY_BYTES|sort|10"
                       "MAX_ROWS must be positive|sort-sweep|65536|0"
                       "unknown option 'bogus'|sort-sweep|65536|bogus"
                       "sort-bench needs ROWS and MEMORY_BYTES|sort-bench|10"
-                      "unknown option 'uncached'|sort-bench|20000|100000000|uncached")
+                      "unknown option 'uncached'|sort-bench|20000|100000000|uncached"
+                      "unknown option 'synchronous'|sort-bench|20000|100000000|synchronous"
+                      "unknown option 'ssd'|sort-bench|20000|100000000|ssd"
+                      "read-ahead-bench needs ROWS and MEMORY_BYTES|read-ahead-bench|10"
+                      "unknown option 'synchronous'|read-ahead-bench|20000|1048576|synchronous")
     string(REPLACE "|" ";" fields "${case}")
     list(POP_FRONT fields reason)
     run_sort(2 ${fields})

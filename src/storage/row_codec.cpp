@@ -3,9 +3,11 @@
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/value.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -157,6 +159,51 @@ void validate_record(std::span<const std::byte> bytes, const Schema& schema) {
     }
 }
 
+// The field of one column, reached by reading the fields before it.
+Field field_at(std::span<const std::byte> bytes, const Schema& schema, std::size_t index) {
+    Reader reader{bytes};
+    read_header(reader, schema);
+    for (std::size_t i = 0; i < index; i++) {
+        (void)read_field(reader, schema.column(i));
+    }
+    return read_field(reader, schema.column(index));
+}
+
+template <typename T>
+int compare_ordered(const T& left, const T& right) {
+    return left < right ? -1 : right < left ? 1 : 0;
+}
+
+// Orders two present payloads of one type as RowComparator orders their values, with NaN after every number and strings by unsigned bytes.
+int compare_payloads(DataType type, std::span<const std::byte> left, std::span<const std::byte> right) {
+    switch (type) {
+        case DataType::Int64:
+            return compare_ordered(std::bit_cast<std::int64_t>(integer_bits(left)),
+                                   std::bit_cast<std::int64_t>(integer_bits(right)));
+        case DataType::Double: {
+            const double lhs = std::bit_cast<double>(integer_bits(left));
+            const double rhs = std::bit_cast<double>(integer_bits(right));
+            if (std::isnan(lhs) || std::isnan(rhs)) {
+                return std::isnan(lhs) == std::isnan(rhs) ? 0 : std::isnan(lhs) ? 1 : -1;
+            }
+            return compare_ordered(lhs, rhs);
+        }
+        case DataType::Boolean:
+            return compare_ordered(std::to_integer<std::uint8_t>(left[0]), std::to_integer<std::uint8_t>(right[0]));
+        case DataType::String: {
+            const auto bytes = [](std::byte byte) { return std::to_integer<std::uint8_t>(byte); };
+            const std::size_t common = std::min(left.size(), right.size());
+            for (std::size_t i = 0; i < common; i++) {
+                if (const int order = compare_ordered(bytes(left[i]), bytes(right[i])); order != 0) {
+                    return order;
+                }
+            }
+            return compare_ordered(left.size(), right.size());
+        }
+    }
+    throw std::invalid_argument("RowCodec: unsupported data type");
+}
+
 void decode_values(std::span<const std::byte> bytes, const Schema& schema,
                    MemoryBudget& budget, RowStorage& values) {
     Reader reader{bytes};
@@ -258,6 +305,33 @@ Row RowCodec::decode(std::span<const std::byte> bytes, const Schema& schema, Mem
     values.reserve(schema.column_count());
     decode_values(bytes, schema, budget, values);
     return Row::from_storage(std::move(values));
+}
+
+std::optional<int> RowCodec::compare_keys(std::span<const std::byte> left, std::span<const std::byte> right,
+                                          const Schema& schema, const SortKey& key) noexcept {
+    try {
+        for (const auto& column : key) {
+            if (column.index >= schema.column_count()) {
+                return std::nullopt;
+            }
+            const auto lhs = field_at(left, schema, column.index);
+            const auto rhs = field_at(right, schema, column.index);
+            if (!lhs.present || !rhs.present) {
+                if (!lhs.present && !rhs.present) {
+                    continue;
+                }
+                const int result = lhs.present ? 1 : -1;
+                return column.null_order == NullOrder::First ? result : -result;
+            }
+            const int result = compare_payloads(schema.column(column.index).type, lhs.payload, rhs.payload);
+            if (result != 0) {
+                return column.direction == SortDirection::Ascending ? result : -result;
+            }
+        }
+        return 0;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 }

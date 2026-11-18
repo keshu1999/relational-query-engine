@@ -151,6 +151,28 @@ if(NOT cached_error MATCHES "\ncache_runs=[1-9][0-9]*\n" OR NOT last_error MATCH
     message(FATAL_ERROR "--no-cache-runs did not switch cache-sized runs off alone\n${cached_error}\n${last_error}")
 endif()
 
+# A sort that spills reads its runs ahead unless --no-read-ahead is given, and the rows and comparisons stay the same.
+set(spilling ${in_memory} --memory 262144)
+run_command(0 ${spilling})
+set(ahead_output "${last_output}")
+set(ahead_error "${last_error}")
+run_command(0 ${spilling} --no-read-ahead)
+foreach(field IN ITEMS row_comparisons bytes_written)
+    if(NOT ahead_error MATCHES "\n${field}=([0-9]+)\n")
+        message(FATAL_ERROR "--stats did not report ${field}\n${ahead_error}")
+    endif()
+    set(ahead_${field} "${CMAKE_MATCH_1}")
+    if(NOT last_error MATCHES "\n${field}=([0-9]+)\n")
+        message(FATAL_ERROR "--stats did not report ${field}\n${last_error}")
+    endif()
+    set(demand_${field} "${CMAKE_MATCH_1}")
+endforeach()
+if(NOT ahead_error MATCHES "\nprefetched_blocks=[1-9][0-9]*\n" OR NOT last_error MATCHES "\nread_ahead_buffers=0\n" OR
+   NOT last_error MATCHES "\nprefetched_blocks=0\n" OR NOT ahead_output STREQUAL last_output OR
+   NOT ahead_row_comparisons EQUAL demand_row_comparisons OR NOT ahead_bytes_written EQUAL demand_bytes_written)
+    message(FATAL_ERROR "--no-read-ahead did not switch read-ahead off alone\n${ahead_error}\n${last_error}")
+endif()
+
 expect_rejected(2 "unknown flag '--bogus'" ${people} --bogus)
 expect_rejected(2 "needs --input and --schema" --input "${work}/people.csv")
 expect_rejected(2 "at most one of" ${people} --sort id --group dept --agg "count(*)")
