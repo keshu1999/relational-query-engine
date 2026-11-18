@@ -3,7 +3,9 @@
 
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 
 namespace rqe {
 
@@ -86,6 +88,25 @@ public:
 
 private:
     std::size_t column_;
+};
+
+class Contains final : public Condition::Node {
+public:
+    Contains(std::size_t column, std::string text) : column_(column), text_(std::move(text)) {}
+
+    Truth evaluate(const Row& row) const override {
+        const Value& value = typed_value(row, column_, DataType::String);
+        if (value.is_null()) {
+            return Truth::Unknown;
+        }
+        const auto& stored = std::get<ValueString>(value.storage());
+        return std::string_view{stored.data(), stored.size()}.find(text_) != std::string_view::npos ? Truth::True
+                                                                                                    : Truth::False;
+    }
+
+private:
+    std::size_t column_;
+    std::string text_;
 };
 
 class And final : public Condition::Node {
@@ -181,6 +202,14 @@ Condition Condition::compare_columns(const Schema& schema, std::size_t left, Com
 Condition Condition::is_null(const Schema& schema, std::size_t column) {
     check_column(schema, column);
     return Condition{std::make_shared<const IsNull>(column)};
+}
+
+Condition Condition::contains(const Schema& schema, std::size_t column, std::string text) {
+    check_column(schema, column);
+    if (schema.column(column).type != DataType::String) {
+        throw std::invalid_argument("Condition contains needs a string column, not " + schema.column(column).name);
+    }
+    return Condition{std::make_shared<const Contains>(column, std::move(text))};
 }
 
 Truth Condition::evaluate(const Row& row) const {

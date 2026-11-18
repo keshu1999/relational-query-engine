@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 
 namespace rqe {
 
@@ -41,6 +42,9 @@ public:
 
     // True for a NULL value and False otherwise, never Unknown.
     [[nodiscard]] static Condition is_null(const Schema& schema, std::size_t column);
+
+    // Whether a string column holds the text anywhere in its value, which an empty text always matches, and Unknown for NULL.
+    [[nodiscard]] static Condition contains(const Schema& schema, std::size_t column, std::string text);
 
     [[nodiscard]] Truth evaluate(const Row& row) const;
 

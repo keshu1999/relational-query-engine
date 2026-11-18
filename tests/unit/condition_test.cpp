@@ -64,6 +64,23 @@ void test_column_comparisons_and_null_tests() {
     require((!missing).evaluate(row(1, std::nullopt, "x", 0.0)) == Truth::False, "IS NOT NULL is never unknown");
 }
 
+// Contains finds its text anywhere in a string, takes an empty text as always found, and is unknown for NULL.
+void test_contains() {
+    const auto holds_nn = Condition::contains(schema(), 2, "nn");
+    require(holds_nn.evaluate(row(1, 1, "Anna", 0.0)) == Truth::True, "Anna must contain nn");
+    require(holds_nn.evaluate(row(1, 1, "nn", 0.0)) == Truth::True, "a value equal to the text must contain it");
+    require(holds_nn.evaluate(row(1, 1, "Ann", 0.0)) == Truth::True, "Ann must contain nn");
+    require(holds_nn.evaluate(row(1, 1, "An", 0.0)) == Truth::False, "An must not contain nn");
+    require(holds_nn.evaluate(row(1, 1, nullptr, 0.0)) == Truth::Unknown, "a NULL value must give unknown");
+    require(Condition::contains(schema(), 2, "").evaluate(row(1, 1, "", 0.0)) == Truth::True,
+            "an empty text must be found in an empty string");
+    require(!holds_nn.predicate()(row(1, 1, nullptr, 0.0)), "a filter must drop a NULL value");
+    require_throws<std::invalid_argument>([] { (void)Condition::contains(schema(), 0, "1"); },
+                                          "contains on an integer column was accepted");
+    require_throws<std::invalid_argument>([] { (void)Condition::contains(schema(), 9, "x"); },
+                                          "contains on a missing column was accepted");
+}
+
 void test_three_valued_logic() {
     // On this row a = 1 is true, a = 2 is false, and b = 1 is unknown because b is NULL.
     const auto sample = row(1, std::nullopt, "x", 0.0);
@@ -147,6 +164,7 @@ int main() {
     return rqe::test::run_tests({
         {"comparisons against literals", test_comparisons_against_literals},
         {"column comparisons and NULL tests", test_column_comparisons_and_null_tests},
+        {"contains", test_contains},
         {"three-valued logic", test_three_valued_logic},
         {"predicate passes only true", test_predicate_passes_only_true},
         {"validation", test_validation},

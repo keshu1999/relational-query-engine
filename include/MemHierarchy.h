@@ -1,5 +1,4 @@
-#ifndef RQE_MEM_HIERARCHY_H
-#define RQE_MEM_HIERARCHY_H
+#pragma once
 
 /**
 Storage hierarchy:
@@ -31,5 +30,3 @@ Storage hierarchy:
 // Buffer sizes keep modeled latency overhead near 7.1% (SSD) and 10.7% (HDD).
 // Merge buffers, rows and metadata must fit within MEMORY_SIZE.
 // Automatic tier placement and capacity enforcement are planned.
-
-#endif
