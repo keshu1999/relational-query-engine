@@ -155,6 +155,10 @@ Every step runs between witnesses unless `--no-witness` is given. In CSV, an emp
 - `make help` lists all targets.
 - `BUILD_DIR`, `BUILD_TYPE`, and `JOBS` select the build directory, configuration, and parallelism, and `DRIVER_LINK` names the driver link.
 
+### Test Kit Adapter
+
+`adapter/` runs a test kit that builds every query from fixed plan classes (`ScanPlan`, `SortPlan`, `InStreamPlan`, `MergeJoinPlan`, `FilterPlan`, `WitnessPlan`, and `WritePlan`, each with `init ()` and a `next ()` that returns a `Record *`) against this engine. [adapter/README.md](adapter/README.md) maps each of those plans onto the engine's operators, gives the command that runs the kit, and lists the tests the engine passes.
+
 ## Example Queries
 
 The examples run over small sample relations, `students(id, name, year)`, `enrollment(id, no, grade)`, and `courses(no, title)`, which include duplicate and unmatched ids, NULL ids, years, and grades, and an enrollment in an unknown course. They also use `T(A INT64, B STRING)`, which includes NULL values of both columns and a group whose `A` values are all NULL. The driver checks every output row against the expected result. With `ROWS MEMORY_BYTES` the same plans run over generated relations of any size.
@@ -307,6 +311,10 @@ The spares come out of the memory the merge planned for its inputs' buffers. The
 The background thread reads queued blocks one at a time, and it touches a spare buffer and its input's file only while that block is in flight, which the merge waits out before using either. A merge that stops early waits for the blocks in flight, counts them as read although nothing uses them, and frees every buffer. A failed background read fails its input when the input takes the block, and if the thread cannot start the merge reads on demand. `--no-read-ahead` or the driver's `synchronous` option turns read-ahead off.
 
 `include/MemHierarchy.h` models an SSD with 100 µs latency and 200 MB/s and an HDD with 5 ms and 100 MB/s. The driver's `ssd` and `hdd` options make every run file transfer, reads and writes alike, take as long as that device would, one transfer at a time, so read-ahead can be measured against a device slower than the machine's own. On the real file system the operating system's cache serves freshly written runs at memory speed, so there is little to hide.
+
+### NULL Ordering
+
+Sort keys put NULLs after every value by default, in ascending and descending keys alike, and a key column given `nulls first` (or `NullOrder::First` in C++) puts them before every value. Sort, grouping, and merge join compare keys the same way, so InStream and MergeJoin need their input sorted with the key's directions and NULL order. NULL keys never match in a join, duplicate removal, grouping, and set operations treat NULLs as equal, and `COUNT(column)` skips NULL values, as in SQLite.
 
 ### Grouping and Duplicate Removal
 
@@ -667,6 +675,7 @@ tests/plans/            One test file per example query
 tests/integration/      The boundary-input matrix over every operator
 tests/cmake/            Driver command tests
 tests/common/           Test support, including seeded synthetic scans
+adapter/                The test kit adapter and the engine sources the kit compiles
 cmake/                  Build configuration
 Test.cpp                Command-line driver
 ```
