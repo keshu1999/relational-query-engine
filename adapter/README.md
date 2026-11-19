@@ -18,7 +18,7 @@ Add `TESTS="t05 t11"` to run only some tests. All 19 public tests pass.
 - The engine needs C++20 and `-pthread`, because merges read ahead on a background thread.
 - `adapter/` is the kit's `ADAPTER` folder. `EnginePlans.h` declares the kit's plan classes, `EnginePlans.cpp` maps them onto the engine, and `PlanTypes.h` is the kit's own file, unchanged.
 - `adapter/engine/` is the kit's `ENGINE` folder, with one file including each engine source, so the kit compiles the whole engine against whatever `include/MemHierarchy.h` holds.
-- `include/MemHierarchy.h` keeps the macro names and `#pragma once` the kit expects, and the engine takes `MEMORY_SIZE` and `CACHE_SIZE` from it, so a test rebuilt with other values runs with them.
+- `include/MemHierarchy.h` keeps the macro names and `#pragma once` the kit expects, and the engine takes `MEMORY_SIZE`, `CACHE_SIZE`, and `SSD_PAGE_SIZE` from it, so a test rebuilt with other values runs with them.
 
 ## How the Plans Map onto the Engine
 

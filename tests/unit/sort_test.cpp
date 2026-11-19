@@ -506,13 +506,15 @@ struct CodingRun {
 CodingRun run_with_coding(const std::vector<Row>& input, const Schema& schema, const SortKey& key, std::size_t budget,
                           const std::optional<Grouping>& grouping, bool coding,
                           const rqe::test::TemporaryDirectory& directory,
-                          std::size_t cache_bytes = config::default_cache_bytes, bool read_ahead = true) {
+                          std::size_t cache_bytes = config::default_cache_bytes, bool read_ahead = true,
+                          std::size_t page_bytes = config::default_page_bytes) {
     auto scan = std::make_unique<ScanPlan>(schema, input);
     const SortPlan plan = grouping ? SortPlan{std::move(scan), key, *grouping} : SortPlan{std::move(scan), key};
     ExecutionOptions options{budget, directory.path().string(), 42, false};
     options.offset_value_coding = coding;
     options.cache_bytes = cache_bytes;
     options.read_ahead = read_ahead;
+    options.page_bytes = page_bytes;
     ExecutionContext context{options};
     auto iterator = plan.make_iterator(context);
     iterator->open();
@@ -690,6 +692,28 @@ void test_read_ahead_changes_only_buffers_and_waits() {
         require(item.shape != 0 || on.intermediate_merge_count > 0, (label + ": the case merged no runs early").c_str());
         require(item.shape < 6 || on.chained_runs > 0, (label + ": the case chained no runs").c_str());
     }
+}
+
+// Run file buffers stop at one storage page, so a smaller page shrinks them and never changes the rows.
+// A page below the smallest buffer leaves the smallest buffer, so even a one-byte page sorts correctly.
+void test_page_size_caps_io_buffers() {
+    const Schema schema{{{"a", DataType::Int64}, {"b", DataType::String, true}, {"id", DataType::Int64}}};
+    const SortKey key{KeyColumn{0}, KeyColumn{1, SortDirection::Descending, NullOrder::First}};
+    const auto input = coding_input(0, 30000);
+    const std::size_t budget = 1024 * 1024;
+    const std::size_t small_page = 8 * 1024;
+    const rqe::test::TemporaryDirectory directory;
+    const auto full = run_with_coding(input, schema, key, budget, std::nullopt, true, directory);
+    const auto paged = run_with_coding(input, schema, key, budget, std::nullopt, true, directory,
+                                       config::default_cache_bytes, true, small_page);
+    const auto tiny = run_with_coding(input, schema, key, budget, std::nullopt, true, directory,
+                                      config::default_cache_bytes, true, 1);
+    require(full.rows == paged.rows && full.rows == tiny.rows, "the page size changed the sorted rows");
+    require(full.stats.bytes_written > 0, "the page size case did not spill");
+    const auto& wide = full.stats.sort_metrics.back();
+    const auto& narrow = paged.stats.sort_metrics.back();
+    require(wide.merge_buffer_bytes > small_page && narrow.merge_buffer_bytes > 0 && narrow.merge_buffer_bytes <= small_page,
+            "the page size did not cap the merge buffers");
 }
 
 void test_oversized_rows_fail_before_merging() {
@@ -1126,6 +1150,7 @@ int main() {
         {"offset-value coding changes column reads only", test_offset_value_coding_changes_column_reads_only},
         {"cache runs change only the in-memory sort", test_cache_runs_change_only_the_in_memory_sort},
         {"read-ahead changes only buffers and waits", test_read_ahead_changes_only_buffers_and_waits},
+        {"page size caps I/O buffers", test_page_size_caps_io_buffers},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},
         {"spilling grows with the excess", test_spilling_grows_with_the_excess},

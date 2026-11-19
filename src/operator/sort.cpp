@@ -355,8 +355,9 @@ public:
 
             const std::size_t limit = context_.memory().limit_bytes();
             const bool large_budget = limit >= 1024 * 1024;
-            // I/O buffers: a sixteenth of the budget, capped at the 256 KiB SSD page.
-            const std::size_t io_buffer_bytes = std::clamp<std::size_t>(limit / 16, minimum_buffer_bytes, 256 * 1024);
+            // I/O buffers: a sixteenth of the budget, capped at one storage page.
+            const std::size_t page_bytes = std::max(context_.options().page_bytes, minimum_buffer_bytes);
+            const std::size_t io_buffer_bytes = std::clamp<std::size_t>(limit / 16, minimum_buffer_bytes, page_bytes);
             io_buffer_bytes_ = io_buffer_bytes;
             const std::size_t headroom_bytes = large_budget ? 16384 : std::max<std::size_t>(limit / 8, 1);
             // Estimated until the first run file exists, with room for its name and resolved symlinks.

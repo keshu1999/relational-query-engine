@@ -28,6 +28,9 @@ struct ExecutionOptions {
     // Both at 0, the default, leave transfers at the speed of the real file system, and any other values must suit ModeledDevice.
     double device_latency_seconds = 0;
     double device_bandwidth_bytes_per_second = 0;
+    // Largest I/O buffer of a sort's run files and a merge join's spilled key groups, one storage page.
+    // A page below an operator's smallest buffer leaves that smallest buffer.
+    std::size_t page_bytes = config::default_page_bytes;
 };
 
 class ExecutionContext {

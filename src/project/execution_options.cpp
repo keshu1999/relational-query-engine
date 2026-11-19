@@ -14,6 +14,7 @@ ExecutionOptions make_execution_options(std::size_t memory_budget_bytes) {
     ExecutionOptions options;
     options.memory_budget_bytes = memory_budget_bytes;
     options.cache_bytes = CACHE_SIZE;
+    options.page_bytes = SSD_PAGE_SIZE;
     return options;
 }
 

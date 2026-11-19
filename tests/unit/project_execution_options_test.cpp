@@ -18,6 +18,12 @@ void test_default_budget() {
             "project default must use MEMORY_SIZE");
 }
 
+void test_hierarchy_sizes() {
+    const auto options = make_execution_options();
+    require(options.cache_bytes == CACHE_SIZE && options.page_bytes == SSD_PAGE_SIZE,
+            "project options must take the cache and page sizes from MemHierarchy.h");
+}
+
 void test_smaller_budgets() {
     const std::size_t budgets[]{1, 1024, MEMORY_SIZE - 1};
     for (const auto budget : budgets) {
@@ -75,6 +81,7 @@ void test_generic_context_remains_configurable() {
 int main() {
     return rqe::test::run_tests({
         {"default project budget", test_default_budget},
+        {"hierarchy sizes", test_hierarchy_sizes},
         {"smaller project budgets", test_smaller_budgets},
         {"exact project limit", test_exact_limit},
         {"zero project budget rejected", test_zero_budget_rejected},

@@ -57,7 +57,7 @@ All implemented:
 - **Loser-tree merges:** One comparison per tree level for each row, stable through run-order tie-breaking.
 - **Fan-in from the largest row:** Merges fit the memory planned for them even when row sizes vary.
 - **Size-aware and early merges:** Windows of runs that rewrite the fewest bytes merge first, and early during run formation, so comparisons stay near log2(N!) far beyond memory.
-- **Adaptive I/O buffers:** A sixteenth of the budget, capped at the 256 KiB SSD transfer size, shrinking toward 16 KiB when that saves a merge pass.
+- **Adaptive I/O buffers:** A sixteenth of the budget, capped at one SSD page (`SSD_PAGE_SIZE`, 256 KiB), shrinking toward 16 KiB when that saves a merge pass.
 - **In-sort aggregation:** Tied keys collapse before any spill and in every merge, so a grouping whose result fits never writes a run.
 - **Cooperative memory:** A finished sort spills the rows it holds when a sibling needs memory, and a merge join keeps half the budget for its right input.
 - **Spilling join groups:** A key group that outgrows memory replays from a run file.
@@ -291,7 +291,7 @@ An operator holding rows between calls, such as a finished sort feeding a join, 
 
 Sort admits rows while the budget covers the row, scratch, a run writer, and the next row. When memory fills, it stably spills a sorted prefix of the batch that frees at least twice what merging that run will cost, each spill as large as all earlier ones, so runs quickly reach batch size. A run's position is its tie order, which keeps the sort stable. At the end of input the rows still in memory join the final merge directly, after spilling as many as the earlier runs hold and the merge's readers need, so bytes written grow with the excess over memory.
 
-Fan-in comes from the largest row seen and is capped at a quarter of the open-file limit after a reserve of sixteen. When runs outnumber the final fan-in, contiguous windows, which keep stability, merge first, sized so every later merge uses the full fan-in and chosen to rewrite the fewest bytes. Once run descriptors would take an eighth of the budget, Sort also merges during run formation, each time taking the window that rewrites the fewest bytes per run removed. Descriptors are charged for their paths, so a long temporary directory leaves room for fewer runs at budgets of a few tens of KiB. `Test.exe sort 100000 65536`, over 700 runs where descriptors allow a few dozen, takes 1.07 to 1.13 times log2(N!) comparisons and writes 40 to 47 MB across 19 path lengths of 6 to 150 characters, and 48 to 56 MB at 185 to 320, where always merging a fixed width took 1.59 to 2.15 times and 61 to 92 MB. I/O buffers start at a sixteenth of the budget, capped at 256 KiB, and shrink toward 16 KiB when that saves a pass. The final merge streams from a loser tree to the consumer.
+Fan-in comes from the largest row seen and is capped at a quarter of the open-file limit after a reserve of sixteen. When runs outnumber the final fan-in, contiguous windows, which keep stability, merge first, sized so every later merge uses the full fan-in and chosen to rewrite the fewest bytes. Once run descriptors would take an eighth of the budget, Sort also merges during run formation, each time taking the window that rewrites the fewest bytes per run removed. Descriptors are charged for their paths, so a long temporary directory leaves room for fewer runs at budgets of a few tens of KiB. `Test.exe sort 100000 65536`, over 700 runs where descriptors allow a few dozen, takes 1.07 to 1.13 times log2(N!) comparisons and writes 40 to 47 MB across 19 path lengths of 6 to 150 characters, and 48 to 56 MB at 185 to 320, where always merging a fixed width took 1.59 to 2.15 times and 61 to 92 MB. I/O buffers start at a sixteenth of the budget, capped at one SSD page, and shrink toward 16 KiB when that saves a pass. The final merge streams from a loser tree to the consumer.
 
 ### NULL Ordering
 
@@ -507,8 +507,8 @@ Over three repeats the gains stayed at 20% to 28% in the first row and 13% to 14
 
 ## Configuration
 
-- `include/MemHierarchy.h` models a 1 MB cache (`CACHE_SIZE`), 100 MB of memory (`MEMORY_SIZE`), and an SSD and HDD with 256 KiB and 4 MiB transfers, sized to keep latency near 7% and 11% of each. It sets cache-sized runs and the `ssd` and `hdd` timings, but no storage tiers yet.
-- `include/rqe/config/execution_defaults.hpp` sets the 64 MiB default for contexts made in C++, and each `ExecutionContext` can set its own budget.
+- `include/MemHierarchy.h` models a 1 MB cache (`CACHE_SIZE`), 100 MB of memory (`MEMORY_SIZE`), and an SSD and HDD with 256 KiB and 4 MiB transfers, sized to keep latency near 7% and 11% of each. It sets cache-sized runs, the SSD page that caps I/O buffers, and the `ssd` and `hdd` timings, but no storage tiers yet.
+- `include/rqe/config/execution_defaults.hpp` sets defaults of 64 MiB of memory, a 1 MiB cache, and a 256 KiB page for contexts made in C++, and each `ExecutionContext` can set its own.
 
 ## Project Layout
 

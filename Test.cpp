@@ -975,7 +975,7 @@ int run_command(int argc, char* argv[]) {
         options.witnessed = arguments.witnessed;
         options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
                                                               std::size_t{1} << 15);
-        buffer_bytes = std::clamp<std::size_t>(arguments.memory_bytes / 16, 64, SSD_PAGE_SIZE);
+        buffer_bytes = std::clamp<std::size_t>(arguments.memory_bytes / 16, 64, std::max<std::size_t>(SSD_PAGE_SIZE, 64));
         plan = rqe::queries::make_pipeline(arguments.spec, options, buffer_bytes);
     } catch (const std::invalid_argument& error) {
         std::cerr << paint("Invalid run arguments: ", "\x1b[1;31m", use_color(2)) << error.what()

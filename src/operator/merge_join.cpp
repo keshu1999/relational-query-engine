@@ -37,7 +37,8 @@ bool keeps_unmatched_right(MergeJoinMode mode) noexcept {
 }
 
 std::size_t io_buffer_bytes(const ExecutionContext& context) {
-    return std::clamp<std::size_t>(context.memory().limit_bytes() / 16, allocation_slack_bytes, 256 * 1024);
+    const std::size_t page_bytes = std::max(context.options().page_bytes, allocation_slack_bytes);
+    return std::clamp<std::size_t>(context.memory().limit_bytes() / 16, allocation_slack_bytes, page_bytes);
 }
 
 // Every key column appears once, at the same position on both sides, so tied keys mean identical rows.
