@@ -1,9 +1,14 @@
 #ifndef RQE_STORAGE_TEMP_RUN_FILE_HPP
 #define RQE_STORAGE_TEMP_RUN_FILE_HPP
 
+#include <cstddef>
 #include <filesystem>
 
 namespace rqe {
+
+// Run files one operator may hold open at once: a quarter of the process's open-file limit after a reserve, so operators running side by side still fit.
+// It reads the limit on each call, since a program may change it between executions.
+[[nodiscard]] std::size_t open_run_file_limit();
 
 // Owns one disposable file, never a user-selected result path or its directory.
 // Close all readers/writers before removing or destroying the owner.

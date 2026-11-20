@@ -69,41 +69,17 @@ Schema make_schema(const Plan* left, const Plan* right, const SortKey& left_key,
     ExecutionStats unused;
     const KeyComparator validate{left_schema, left_key, right_schema, right_key, unused};
 
-    std::vector<Column> columns;
-    switch (mode) {
-        case MergeJoinMode::LeftSemi:
-        case MergeJoinMode::LeftAnti:
-            return left_schema;
-        case MergeJoinMode::RightSemi:
-        case MergeJoinMode::RightAnti:
-            return right_schema;
-        case MergeJoinMode::Intersect:
-        case MergeJoinMode::Union:
-        case MergeJoinMode::Except:
-            check_set_operation(left_schema, right_schema, left_key, right_key);
-            for (std::size_t i = 0; i < left_schema.column_count(); i++) {
-                auto column = left_schema.column(i);
-                column.nullable = column.nullable || right_schema.column(i).nullable;
-                columns.push_back(std::move(column));
-            }
-            return Schema{std::move(columns)};
-        case MergeJoinMode::Inner:
-        case MergeJoinMode::LeftOuter:
-        case MergeJoinMode::RightOuter:
-        case MergeJoinMode::FullOuter:
-            for (std::size_t i = 0; i < left_schema.column_count(); i++) {
-                auto column = left_schema.column(i);
-                column.nullable = column.nullable || keeps_unmatched_right(mode);
-                columns.push_back(std::move(column));
-            }
-            for (std::size_t i = 0; i < right_schema.column_count(); i++) {
-                auto column = right_schema.column(i);
-                column.nullable = column.nullable || keeps_unmatched_left(mode);
-                columns.push_back(std::move(column));
-            }
-            return Schema{std::move(columns)};
+    if (!is_set_operation(mode)) {
+        return join_schema(left_schema, right_schema, mode);
     }
-    throw std::invalid_argument("Unsupported merge join mode");
+    check_set_operation(left_schema, right_schema, left_key, right_key);
+    std::vector<Column> columns;
+    for (std::size_t i = 0; i < left_schema.column_count(); i++) {
+        auto column = left_schema.column(i);
+        column.nullable = column.nullable || right_schema.column(i).nullable;
+        columns.push_back(std::move(column));
+    }
+    return Schema{std::move(columns)};
 }
 
 // One right-side group of tied keys, replayed for each matching left row, that moves to a run file when memory runs short.
@@ -330,7 +306,7 @@ private:
         while (true) {
             if (producing_) {
                 if (const Row* right = group_.next()) {
-                    output = pair(*left_.current, *right);
+                    output = joined_row(*left_.current, *right, context_.memory());
                     return true;
                 }
                 // This left row has met the whole group, and the next left row replays it if its key ties.
@@ -355,7 +331,7 @@ private:
             if (order < 0) {
                 Row row = take(left_);
                 if (keeps_unmatched_left(mode_)) {
-                    output = pad_right(std::move(row));
+                    output = pad_right(std::move(row), right_schema_);
                     return true;
                 }
                 if (mode_ == MergeJoinMode::LeftAnti) {
@@ -367,7 +343,7 @@ private:
             if (order > 0) {
                 Row row = take(right_);
                 if (keeps_unmatched_right(mode_)) {
-                    output = pad_left(std::move(row));
+                    output = pad_left(left_schema_, std::move(row), context_.memory());
                     return true;
                 }
                 if (mode_ == MergeJoinMode::RightAnti) {
@@ -440,41 +416,6 @@ private:
         group_.rewind();
     }
 
-    Row pair(const Row& left, const Row& right) {
-        auto& memory = context_.memory();
-        RowStorage values{BudgetAllocator<Value>{memory}};
-        values.reserve(left.column_count() + right.column_count());
-        for (std::size_t i = 0; i < left.column_count(); i++) {
-            values.push_back(left.value(i).clone(memory));
-        }
-        for (std::size_t i = 0; i < right.column_count(); i++) {
-            values.push_back(right.value(i).clone(memory));
-        }
-        return Row::from_storage(std::move(values));
-    }
-
-    Row pad_right(Row left) {
-        auto values = left.take_values();
-        values.reserve(left_schema_.column_count() + right_schema_.column_count());
-        for (std::size_t i = 0; i < right_schema_.column_count(); i++) {
-            values.push_back(Value::null(right_schema_.column(i).type));
-        }
-        return Row::from_storage(std::move(values));
-    }
-
-    Row pad_left(Row right) {
-        RowStorage values{BudgetAllocator<Value>{context_.memory()}};
-        values.reserve(left_schema_.column_count() + right_schema_.column_count());
-        for (std::size_t i = 0; i < left_schema_.column_count(); i++) {
-            values.push_back(Value::null(left_schema_.column(i).type));
-        }
-        auto right_values = right.take_values();
-        for (auto& value : right_values) {
-            values.push_back(std::move(value));
-        }
-        return Row::from_storage(std::move(values));
-    }
-
     // Closes both children even when one fails, then reports the first failure.
     void release() {
         producing_ = false;
@@ -511,6 +452,73 @@ private:
     bool is_open_ = false;
 };
 
+}
+
+Schema join_schema(const Schema& left, const Schema& right, MergeJoinMode mode) {
+    switch (mode) {
+        case MergeJoinMode::LeftSemi:
+        case MergeJoinMode::LeftAnti:
+            return left;
+        case MergeJoinMode::RightSemi:
+        case MergeJoinMode::RightAnti:
+            return right;
+        case MergeJoinMode::Inner:
+        case MergeJoinMode::LeftOuter:
+        case MergeJoinMode::RightOuter:
+        case MergeJoinMode::FullOuter: {
+            std::vector<Column> columns;
+            for (std::size_t i = 0; i < left.column_count(); i++) {
+                auto column = left.column(i);
+                column.nullable = column.nullable || keeps_unmatched_right(mode);
+                columns.push_back(std::move(column));
+            }
+            for (std::size_t i = 0; i < right.column_count(); i++) {
+                auto column = right.column(i);
+                column.nullable = column.nullable || keeps_unmatched_left(mode);
+                columns.push_back(std::move(column));
+            }
+            return Schema{std::move(columns)};
+        }
+        case MergeJoinMode::Intersect:
+        case MergeJoinMode::Union:
+        case MergeJoinMode::Except:
+            break;
+    }
+    throw std::invalid_argument("A set operation's schema depends on its keys, so join_schema takes only join modes");
+}
+
+Row joined_row(const Row& left, const Row& right, MemoryBudget& memory) {
+    RowStorage values{BudgetAllocator<Value>{memory}};
+    values.reserve(left.column_count() + right.column_count());
+    for (std::size_t i = 0; i < left.column_count(); i++) {
+        values.push_back(left.value(i).clone(memory));
+    }
+    for (std::size_t i = 0; i < right.column_count(); i++) {
+        values.push_back(right.value(i).clone(memory));
+    }
+    return Row::from_storage(std::move(values));
+}
+
+Row pad_right(Row left, const Schema& right) {
+    auto values = left.take_values();
+    values.reserve(values.size() + right.column_count());
+    for (std::size_t i = 0; i < right.column_count(); i++) {
+        values.push_back(Value::null(right.column(i).type));
+    }
+    return Row::from_storage(std::move(values));
+}
+
+Row pad_left(const Schema& left, Row right, MemoryBudget& memory) {
+    auto right_values = right.take_values();
+    RowStorage values{BudgetAllocator<Value>{memory}};
+    values.reserve(left.column_count() + right_values.size());
+    for (std::size_t i = 0; i < left.column_count(); i++) {
+        values.push_back(Value::null(left.column(i).type));
+    }
+    for (auto& value : right_values) {
+        values.push_back(std::move(value));
+    }
+    return Row::from_storage(std::move(values));
 }
 
 MergeJoinPlan::MergeJoinPlan(std::unique_ptr<Plan> left, std::unique_ptr<Plan> right, SortKey left_key,

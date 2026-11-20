@@ -13,6 +13,7 @@
 #include "rqe/expression/condition.hpp"
 #include "rqe/grouping/grouping.hpp"
 #include "rqe/operator/filter.hpp"
+#include "rqe/operator/hash_join.hpp"
 #include "rqe/operator/in_stream.hpp"
 #include "rqe/operator/merge_join.hpp"
 #include "rqe/operator/sort.hpp"
@@ -576,10 +577,23 @@ std::unique_ptr<rqe::Plan> WritePlan::build() const {
     return std::make_unique<TableWritePlan>(input_->build(), path_);
 }
 
-HashJoinPlan::HashJoinPlan(::Plan* left, ::Plan* right, std::vector<int> const&, std::vector<int> const&, JoinType) {
-    delete left;
-    delete right;
-    throw Unsupported("this engine has no HashJoinPlan");
+HashJoinPlan::HashJoinPlan(::Plan* left, ::Plan* right, std::vector<int> const& leftKeys,
+                           std::vector<int> const& rightKeys, JoinType type)
+    : left_(left), right_(right), left_keys_(leftKeys), right_keys_(rightKeys), join_(type) {}
+
+std::unique_ptr<rqe::Plan> HashJoinPlan::build() const { return make(false); }
+
+std::unique_ptr<rqe::Plan> HashJoinPlan::build_witnessed() const { return make(true); }
+
+std::unique_ptr<rqe::Plan> HashJoinPlan::make(bool witnessed) const {
+    auto left = left_->build();
+    auto right = right_->build();
+    const rqe::SortKey left_key = sort_key(left_keys_, left->schema());
+    const rqe::SortKey right_key = sort_key(right_keys_, right->schema());
+    rqe::queries::QueryOptions options = witnessed_options();
+    options.witnessed = witnessed;
+    return rqe::queries::witnessed_hash_join(std::move(left), std::move(right), left_key, right_key, join_mode(join_),
+                                             options);
 }
 
 }

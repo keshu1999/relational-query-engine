@@ -3,6 +3,9 @@
 // Each plan owns its inputs, as the kit expects, and every row comes from the engine's operators.
 #pragma once
 
+// The kit's optional plan, which this engine has, so its tests run rather than report it unsupported.
+#define CS764_HAS_HASH_JOIN 1
+
 #include "PlanTypes.h"
 #include "rqe/execution/plan.hpp"
 
@@ -159,13 +162,23 @@ private:
     std::string path_;
 };
 
-// The engine has no hash join, so building one throws the kit's Unsupported and reports the test as unsupported.
+// A join on paired keys of two inputs in any order, with MergeJoinPlan's arguments and rows, in no particular order.
 class HashJoinPlan : public ::Plan {
 public:
     HashJoinPlan(::Plan* left, ::Plan* right, std::vector<int> const& leftKeys, std::vector<int> const& rightKeys,
                  JoinType type = INNER);
 
-    [[nodiscard]] std::unique_ptr<rqe::Plan> build() const override { return nullptr; }
+    [[nodiscard]] std::unique_ptr<rqe::Plan> build() const override;
+    [[nodiscard]] std::unique_ptr<rqe::Plan> build_witnessed() const override;
+
+private:
+    [[nodiscard]] std::unique_ptr<rqe::Plan> make(bool witnessed) const;
+
+    std::unique_ptr<::Plan> left_;
+    std::unique_ptr<::Plan> right_;
+    std::vector<int> left_keys_;
+    std::vector<int> right_keys_;
+    JoinType join_;
 };
 
 }

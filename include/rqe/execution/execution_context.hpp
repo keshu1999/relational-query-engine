@@ -37,6 +37,10 @@ class ExecutionContext {
 public:
     explicit ExecutionContext(ExecutionOptions options = {});
 
+    // Charges memory to shared, such as another context's budget, while keeping its own statistics and device.
+    // The options' memory budget is replaced by the shared budget's limit.
+    ExecutionContext(ExecutionOptions options, MemoryBudget& shared);
+
     ExecutionContext(const ExecutionContext&) = delete;
     ExecutionContext& operator = (const ExecutionContext&) = delete;
     ExecutionContext(ExecutionContext&&) = delete;

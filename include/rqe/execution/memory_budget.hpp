@@ -45,6 +45,9 @@ class MemoryBudget {
 public:
     explicit MemoryBudget(std::size_t limit_bytes);
 
+    // A second view of the same accounting, so reservations through either count against one limit.
+    [[nodiscard]] static MemoryBudget sharing(MemoryBudget& budget) noexcept;
+
     MemoryBudget(const MemoryBudget&) = delete;
     MemoryBudget& operator=(const MemoryBudget&) = delete;
     MemoryBudget(MemoryBudget&&) = delete;
@@ -62,6 +65,8 @@ public:
 private:
     template <typename T>
     friend class BudgetAllocator;
+
+    explicit MemoryBudget(std::shared_ptr<MemoryBudgetState> state) noexcept;
 
     static MemoryReservation reserve(
         const std::shared_ptr<MemoryBudgetState>& state,

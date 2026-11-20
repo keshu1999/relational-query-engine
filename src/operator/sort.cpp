@@ -22,11 +22,6 @@
 #include <utility>
 #include <variant>
 
-#if defined(_WIN32)
-#include <stdio.h>
-#else
-#include <sys/resource.h>
-#endif
 #include <vector>
 
 namespace rqe {
@@ -42,20 +37,9 @@ constexpr std::size_t read_ahead_spares = 4;
 // Below this, smaller buffers would spend more on per-transfer latency than reading ahead saves.
 constexpr std::size_t read_ahead_floor_bytes = 4096;
 
-// Readers one merge may hold open: a quarter of the process's open-file limit after a reserve, so sorts running side by side and their writers still fit.
-// Each sort reads the limit when it opens, since a program may change it between executions.
+// Readers one merge may hold open, read when each sort opens, so sorts running side by side and their writers still fit.
 std::size_t descriptor_fan_in_limit() {
-    std::size_t descriptors = 1024;
-#if defined(_WIN32)
-    descriptors = static_cast<std::size_t>(std::max(0, _getmaxstdio()));
-#else
-    rlimit limits{};
-    if (getrlimit(RLIMIT_NOFILE, &limits) == 0 && limits.rlim_cur != RLIM_INFINITY) {
-        descriptors = static_cast<std::size_t>(limits.rlim_cur);
-    }
-#endif
-    constexpr std::size_t reserved = 16;
-    return std::max<std::size_t>(2, (descriptors > reserved ? descriptors - reserved : 0) / 4);
+    return open_run_file_limit();
 }
 
 // Opens a merge input's reader, sharing the merge's read-ahead when it has one.

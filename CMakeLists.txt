@@ -36,6 +36,7 @@ add_library(rqe
     src/operator/filter.cpp
     src/operator/in_stream.cpp
     src/operator/merge_join.cpp
+    src/operator/hash_join.cpp
     src/operator/witness.cpp
     src/operator/project.cpp
     src/expression/condition.cpp
@@ -208,6 +209,29 @@ foreach(mode IN ITEMS inner left right full left-semi right-semi left-anti right
 endforeach()
 add_custom_target(run-demo-joins
     ${join_commands}
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+# The same eight modes as hash joins of the unsorted inputs, which give the merge joins' rows in another order.
+set(hash_join_commands)
+foreach(mode IN ITEMS inner left right full left-semi right-semi left-anti right-anti)
+    list(APPEND hash_join_commands
+         COMMAND ${CMAKE_COMMAND} -E echo "== ${mode} hash join"
+         COMMAND $<TARGET_FILE:rqe_driver> run --input "${PROJECT_SOURCE_DIR}/examples/data/employees.csv"
+                 --schema "id:int64,name:string,dept:string?,salary:double?"
+                 --join "${PROJECT_SOURCE_DIR}/examples/data/departments.csv" --join-schema "dept:string,floor:int64"
+                 --on "dept = dept" --mode ${mode} --hash)
+endforeach()
+add_custom_target(run-demo-hash-joins
+    ${hash_join_commands}
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+# A hash join and a sort-merge join of 100,000 by 100,000 generated rows in 4 MB, where the hash join partitions to run files.
+add_custom_target(run-join-bench
+    COMMAND $<TARGET_FILE:rqe_driver> join-bench 100000 4000000
     DEPENDS rqe_driver
     USES_TERMINAL
     VERBATIM

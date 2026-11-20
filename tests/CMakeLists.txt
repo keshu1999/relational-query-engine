@@ -137,9 +137,17 @@ add_executable(rqe_merge_join_test unit/merge_join_test.cpp)
 target_link_libraries(rqe_merge_join_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME merge_join_operator COMMAND rqe_merge_join_test)
 
+add_executable(rqe_hash_join_test unit/hash_join_test.cpp)
+target_link_libraries(rqe_hash_join_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME hash_join_operator COMMAND rqe_hash_join_test)
+
 add_executable(rqe_witness_join_test unit/witness_join_test.cpp)
 target_link_libraries(rqe_witness_join_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME witness_join COMMAND rqe_witness_join_test)
+
+add_executable(rqe_witness_hash_join_test unit/witness_hash_join_test.cpp)
+target_link_libraries(rqe_witness_hash_join_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME witness_hash_join COMMAND rqe_witness_hash_join_test)
 
 add_executable(rqe_witness_grouping_test unit/witness_grouping_test.cpp)
 target_link_libraries(rqe_witness_grouping_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
@@ -274,7 +282,7 @@ set_tests_properties(
     condition parse project_operator
     execution_helpers execution_context execution_context_explicit_options
     project_execution_options memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
-    group_reducer in_stream_operator sort_grouping witness_grouping merge_join_operator witness_join
+    group_reducer in_stream_operator sort_grouping witness_grouping merge_join_operator hash_join_operator witness_join witness_hash_join
     PROPERTIES LABELS "unit"
 )
 set_tests_properties(row_comparator merge_sort loser_tree sort_metrics sort_operator PROPERTIES LABELS "unit;sort")
@@ -282,8 +290,8 @@ set_tests_properties(group_reducer in_stream_operator PROPERTIES LABELS "unit;gr
 set_tests_properties(witness_operator project_operator PROPERTIES LABELS "unit;witness")
 set_tests_properties(witness_grouping PROPERTIES LABELS "unit;grouping;witness")
 set_tests_properties(sort_grouping PROPERTIES LABELS "unit;sort;grouping")
-set_tests_properties(merge_join_operator PROPERTIES LABELS "unit;join")
-set_tests_properties(witness_join PROPERTIES LABELS "unit;join;witness")
+set_tests_properties(merge_join_operator hash_join_operator PROPERTIES LABELS "unit;join")
+set_tests_properties(witness_join witness_hash_join PROPERTIES LABELS "unit;join;witness")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
 set_tests_properties(read_ahead PROPERTIES LABELS "unit;storage;sort")
 

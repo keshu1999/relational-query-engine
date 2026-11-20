@@ -5,7 +5,7 @@ A C++20 query execution engine for memory-constrained relational processing. Pla
 - **Bounded memory:** Rows, buffers, run files, join groups, and witness state are charged to one budget before they are allocated.
 - **External merge sort without cliffs:** Stable, degrades gracefully as input outgrows memory, adapts to presorted input, and reports comparisons against log2(N!).
 - **Aggregation in Sort or InStream:** Duplicate removal and `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`.
-- **Merge-join family:** Inner, outer, semi, and anti joins, and intersection, union, and difference, with SQL NULL semantics.
+- **Merge and hash joins:** Inner, outer, semi, and anti joins of sorted inputs by merging or of unsorted inputs by hashing, and intersection, union, and difference, with SQL NULL semantics.
 - **Runtime verification:** Input/output witnesses check each operator's result and fail the query on a mismatch.
 - **Your own data:** CSV input and output, typed conditions, projection, and a `run` command that chains them.
 
@@ -45,8 +45,9 @@ ctest --test-dir build --output-on-failure
 | `Witness` | Complete | Input/output checks for every operator, see [Runtime Verification](#runtime-verification) |
 | Queries 1 to 6 | Complete | Each with its own test file and make target, see [Example Queries](#example-queries) |
 | CSV input and output, `run` command | Complete | One operation per invocation |
-| Adaptive sort, offset-value coding, cache-size runs, read-ahead | Complete | See [Extra Credit](#extra-credit) |
-| Hash join, merge sort across storage tiers | Not implemented | |
+| `HashJoin`: every join mode on unsorted inputs | Complete | Rows in no particular order. Set operations use MergeJoin |
+| Adaptive sort, offset-value coding, cache-size runs, read-ahead, hash join | Complete | See [Extra Credit](#extra-credit) |
+| Merge sort across storage tiers | Not implemented | |
 
 ### Optimizations
 
@@ -59,7 +60,7 @@ All implemented:
 - **Size-aware and early merges:** Windows of runs that rewrite the fewest bytes merge first, and early during run formation, so comparisons stay near log2(N!) far beyond memory.
 - **Adaptive I/O buffers:** A sixteenth of the budget, capped at one SSD page (`SSD_PAGE_SIZE`, 256 KiB), shrinking toward 16 KiB when that saves a merge pass.
 - **In-sort aggregation:** Tied keys collapse before any spill and in every merge, so a grouping whose result fits never writes a run.
-- **Cooperative memory:** A finished sort spills the rows it holds when a sibling needs memory, and a merge join keeps half the budget for its right input.
+- **Cooperative memory:** A finished sort spills the rows it holds when a sibling needs memory, a merge join keeps half the budget for its right input, and a probing hash join moves partitions to run files.
 - **Spilling join groups:** A key group that outgrows memory replays from a run file.
 - **Filters before sorts:** Query 2 filters each input before sorting it.
 - **Bounded verification:** The join witness settles each key group once its outcome is certain, and grouping witnesses reconcile hidden counts in fixed memory.
@@ -75,11 +76,14 @@ All implemented:
 - Cache-sized runs gain only 4 to 10% at the batch sizes the budget allows, and partly ordered keys take up to about a quarter more comparisons.
 - Read-ahead does not hide spill writes, gains nothing on the real file system, whose cache already serves the runs, and under the modeled HDD the smaller buffers' extra transfers cancel its gain. Each merge has one thread reading one block at a time, and every run's first block, and the last blocks of inputs that end one after another, are read on demand.
 - An input that ends while every spare is receiving a block frees those spares only as their inputs take the blocks, so for that short while a merge can hold up to its spares' worth more than reading on demand would.
+- The hash join loses to the merge join when many rows share each key: 100,000 rows a side on 1,000 keys, 10 million rows out, take 42% to 51% longer, because one key's rows lie scattered through the table while a merge join replays a contiguous group.
+- A sort above a witnessed hash join runs out of memory below 64 KiB, as a sort above a merge join does, and memory the hash join gives an operator above returns to it only while an eighth of the budget stays free.
+- The hash join checks only build-side partition files for a single key, which is enough to end its recursion, so when only the probe side shares one key, later passes keep partitioning until the build side fits or shares that key too.
 - Conditions have no arithmetic or functions, and `run` applies one operation per invocation.
 
 ### Not Yet Implemented
 
-- Hash join and merge sorting across memory, SSD, and HDD tiers
+- Merge sorting across memory, SSD, and HDD tiers
 - Arithmetic expressions in conditions and projections
 - A catalog with durable tables and `INSERT`, `UPDATE`, and `DELETE`
 - A SQL parser, planner, and optimizer producing these physical plans
@@ -94,6 +98,7 @@ All implemented:
 | `Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [synchronous] [ssd\|hdd] [MAX_ROWS]` | Find the largest in-memory and single-merge inputs and tabulate sorts around both |
 | `Test.exe sort-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded]` | Time a sort with and without cache-sized runs, after a witnessed sort of each |
 | `Test.exe read-ahead-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [ssd\|hdd]` | Time a sort with and without merge read-ahead, after witnessed sorts that must compare, read, and write alike |
+| `Test.exe join-bench ROWS MEMORY_BYTES [KEYS] [MODE]` | Time a hash join and a sort-merge join of two generated tables of `ROWS` rows on `KEYS` distinct keys (default `ROWS`), after witnessed runs of both that must give the same rows |
 | `Test.exe run --input FILE --schema SPEC [options]` | Filter, sort, group, join, or project CSV or run files |
 | `Test.exe query-1` ... `query-4 [ROWS MEMORY_BYTES]` | Run a join example on sample data, or on generated data under a budget |
 | `Test.exe query-5\|query-6 [in-stream\|in-sort] [ROWS MEMORY_BYTES]` | Run a grouping example with the aggregation in InStream or inside the sort |
@@ -130,6 +135,7 @@ PASS: sort
 - `key_column_comparisons` counts the key columns that comparisons read, and `offset_decided_comparisons` the comparisons offset-value codes settled alone. `in_memory_rows` were never written. `chained_runs` counts runs read straight after another run of their chain, which `final_fan_in` counts as one input.
 - `cache_runs` counts cache-sized runs. `read_ahead_buffers`, `prefetched_blocks`, and `demand_blocks` count a merge's spares and blocks read ahead or on demand, and `forecast_comparisons`, kept out of `row_comparisons`, count the comparisons that chose them. `merge_buffer_bytes` is each merge input's buffer, smaller with read-ahead.
 - Queries report their last sort in detail and every sort's runs in `all_sorts_initial_runs`.
+- `run --hash --stats` also reports the hash join's `hash_join_*` counts: partitions, spilled partitions and rows, later passes, the deepest of them, passes that built on the left input, and single-key partitions.
 
 ### Running on Your Own Data
 
@@ -154,6 +160,7 @@ PASS: sort
 | `--distinct [KEYS]` | Keep the first row of each key, or of each distinct row |
 | `--group KEYS --agg AGGREGATES` | Group with `count(*)`, `count`, `sum`, `min`, `max`, and `avg`, each optionally `as name` |
 | `--join FILE --join-schema SPEC --on PAIRS --mode MODE` | Merge join on `left = right` pairs, `MODE` being `inner` (default), `left`, `right`, `full`, `left-semi`, `right-semi`, `left-anti`, or `right-anti` |
+| `--hash` | Join the unsorted inputs with a hash join instead of sorting both for a merge join |
 | `--join FILE --join-schema SPEC --mode intersect\|union\|except` | Set operation over every column of two inputs with the same column types |
 | `--in-stream` | Remove duplicates or group in InStream after a sort, instead of inside the sort |
 | `--select COLUMNS` | Keep and reorder columns, with `left.name` and `right.name` after a join |
@@ -173,7 +180,7 @@ In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument er
 | `make test-unit` | Component tests |
 | `make test-sort` | Comparator, merge sort, loser tree, Sort, and the sort commands |
 | `make test-grouping` | Duplicate removal and grouping in Sort and InStream |
-| `make test-join` | MergeJoin joins and set operations |
+| `make test-join` | MergeJoin and HashJoin joins, set operations, and their witnesses |
 | `make test-witness` | Witnesses, including rejection of tampered results |
 | `make test-boundaries` | Every operator over the boundary-input matrix |
 | `make test-queries`, `make test-query-1` ... `test-query-6` | The example queries' tests, together or one at a time |
@@ -190,6 +197,8 @@ In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument er
 | `make query-1` ... `make query-6`, `make queries-spill` | Each example query on its sample data. Every query on generated data under budgets where every sort spills |
 | `make demo-run` | Group the example employees CSV by department |
 | `make demo-joins` | Run all eight join modes over the example employees and departments |
+| `make demo-hash-joins` | Run the eight join modes again as hash joins, whose rows match the merge joins' in another order |
+| `make join-bench` | Time a hash join and a sort-merge join of 100,000 by 100,000 rows in 4 MB, in Release |
 | `make demo-set-ops` | Run intersect, union, and except over `examples/data/offices_2025.csv` and `offices_2026.csv` |
 | `make demo-scan`, `demo-sort`, `demo-witness`, `demo-file-sort` | The twenty-row and file demonstrations |
 
@@ -197,7 +206,7 @@ In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument er
 
 ### Test Kit Adapter
 
-`adapter/` runs a test kit that builds queries from fixed plan classes (`ScanPlan`, `SortPlan`, `InStreamPlan`, `MergeJoinPlan`, `FilterPlan`, `WitnessPlan`, `WritePlan`) against this engine. [adapter/README.md](adapter/README.md) maps each plan onto the engine and gives the command and the tests.
+`adapter/` runs a test kit that builds queries from fixed plan classes (`ScanPlan`, `SortPlan`, `InStreamPlan`, `MergeJoinPlan`, `HashJoinPlan`, `FilterPlan`, `WitnessPlan`, `WritePlan`) against this engine. [adapter/README.md](adapter/README.md) maps each plan onto the engine and gives the command and the tests.
 
 ## Example Queries
 
@@ -261,7 +270,7 @@ int main() {
 }
 ```
 
-After `make`, `c++ -std=c++20 -Iinclude join.cpp build/librqe.a -o join && ./join` prints `Al bought pen`, `Al bought ink`, and the peak memory charged to the 1 MiB budget. `examples/query_plans/witnessing.hpp` wraps operators in witnesses with `witnessed_sort`, `witnessed_in_sort`, `witnessed_in_stream`, and `witnessed_join`, and `examples/query_plans/` holds complete plans with filters, grouping, and two-level joins.
+After `make`, `c++ -std=c++20 -Iinclude join.cpp build/librqe.a -o join && ./join` prints `Al bought pen`, `Al bought ink`, and the peak memory charged to the 1 MiB budget. `examples/query_plans/witnessing.hpp` wraps operators in witnesses with `witnessed_sort`, `witnessed_in_sort`, `witnessed_in_stream`, `witnessed_join`, and `witnessed_hash_join`, and `examples/query_plans/` holds complete plans with filters, grouping, and two-level joins.
 
 ## Design
 
@@ -303,6 +312,8 @@ Grouping moves rows through three formats: input rows, intermediate rows holding
 
 `MergeJoin` buffers the right side's key group and replays it for each matching left row, moving a group that outgrows memory to a run file. Outer joins pad the missing side with NULLs and make its columns nullable. Set operations use DISTINCT semantics and keys covering every column. InStream and MergeJoin need input sorted with the key's directions and NULL order.
 
+`HashJoin` takes MergeJoin's arguments, reads its inputs in any order, and gives the same rows in no particular order, partitioning to run files when the right input outgrows memory. [Hash Join for Unsorted Inputs](#hash-join-for-unsorted-inputs) describes it.
+
 ### Runtime Verification
 
 A witness pair shares state across one operator: the input witness summarizes what goes in, and the output witness checks what comes out and fails the plan at end of input on any mismatch. Fingerprints are 64-bit FNV-1a hashes, so a mismatch proves an error and a matching sum is strong evidence. Bit-vector filters, which only check that kept values occur in the input, are weaker evidence that thins as they fill.
@@ -315,8 +326,11 @@ A witness pair shares state across one operator: the input witness summarizes wh
 | Filter | Output equal to the input rows that satisfy the predicate |
 | Project | Output equal to the input rows' chosen columns |
 | MergeJoin | Joined pairs, including which rows pair, unmatched, semi, anti, and set rows, predicted from both inputs' key groups |
+| HashJoin | The same facts, from a summary of each input row spooled to a run file and sorted by key once the output ends |
 
 Witnessed distinct and grouping compute hidden counts, a row count per distinct row and `COUNT(*)` and `COUNT(column)` per group, which a witnessed projection removes afterwards. `with_witness_counts` in `include/rqe/operator/witness.hpp` adds them, and `witnessed_in_sort` and `witnessed_in_stream` build the whole arrangement. The reconciled sums are linear checks that catch any error within one group and independent errors with high probability, but correlated errors across groups can cancel, so a match is evidence, not proof. InStream emits each group right after reading it, so its witness recomputes every aggregate in the same order, holding at most one finished group.
+
+A hash join's inputs and output come in any order, so its witness cannot pair key groups as they stream. Each input witness writes a summary of each row with a non-NULL key, two key hashes, the row's side, and its fingerprint, to one run file, and settles rows with a NULL key at once as unmatched. When the output ends, the output witness sorts the summaries with the engine's own sort and checks every key group as the merge join's witness does, while the output's pairs, unmatched rows, and semi and anti rows are summed as they stream. Keys group by a 64-bit FNV-1a hash and a 61-bit polynomial hash together, so two keys share a group only if both collide. The spool and its sort run in a context that shares the budget but keeps its own statistics, so the join's statistics count none of the witness's I/O or comparisons, and the witness holds back memory for that sort as it spools, up to a sixteenth of the budget and at least 8 KiB or a quarter of a smaller budget, so it can sort whatever the operators above hold when the join ends.
 
 ### Conditions, CSV, and Run Files
 
@@ -359,7 +373,7 @@ With `-fsanitize=thread` instead, ThreadSanitizer checks the read-ahead thread. 
 
 ## Extra Credit
 
-Four of the six extensions are implemented. Each is on by default, can be switched off to compare, and has its limits under [Partial](#partial).
+Five of the six extensions are implemented. The first four are on by default and can be switched off to compare, the hash join runs in place of sorting both inputs for a merge join, and each has its limits under [Partial](#partial).
 
 | Extension | Status |
 |---|---|
@@ -367,7 +381,7 @@ Four of the six extensions are implemented. Each is on by default, can be switch
 | [Offset-value coding](#offset-value-coding-for-key-comparisons) | Implemented |
 | [Cache-size runs in memory](#cache-size-runs-in-memory) | Implemented |
 | [Asynchronous read-ahead and forecasting](#asynchronous-read-ahead-and-forecasting) | Implemented |
-| Hash join | Not implemented |
+| [Hash join for unsorted inputs](#hash-join-for-unsorted-inputs) | Implemented |
 | Merge sort across memory, SSD, and HDD tiers | Not implemented |
 
 ### Adaptive Sort for Pre-Sorted Input
@@ -484,6 +498,48 @@ Over three repeats the gains stayed at 20% to 28% in the first row and 13% to 14
 - In-place forecasts order 300 rows with NULLs, NaN, signed zeros, infinities, extreme integers, and high-byte strings exactly as the comparator does, under five mixed keys.
 - Merges of 1 to 17 runs with one to four spares, and sorts with intermediate merges, chains, and distinct, match reading on demand in rows, comparisons, runs, and bytes, and a merge followed row by row never exceeds the on-demand peak.
 - Early close with blocks in flight on a slow device, a file that shrinks under its reader, and extra readers end cleanly with every buffer freed, and the driver compares sorts with and without `synchronous` and witnesses both in `read-ahead-bench`.
+
+### Hash Join for Unsorted Inputs
+
+`HashJoinPlan` takes MergeJoinPlan's arguments and gives its rows in every join mode, in no particular order, from inputs in any order, so neither input needs a sort.
+
+- **Build and probe:** The right input fills a hash table and each left row probes it. A bucket's chain holds each distinct key once, with a list of the rows that repeat it, so a probe compares its key once and stops at the first match. Keys hash as comparisons see them, so -0.0 joins 0.0 and NaN joins NaN, as in the merge join, and a match is confirmed by comparing the keys.
+- **Partitions beyond memory:** Rows go to partitions by key hash. When the table outgrows memory, the largest partition in memory moves to a run file, and later rows of that partition on either side follow it. Each spilled pair of partition files is joined by a later pass under a fresh hash seed, which builds on the smaller side, so roles reverse whenever the left side is smaller, and partitions again if it still does not fit.
+- **Keys hashing cannot split:** A spilled partition whose rows on one side all share one key joins chunk by chunk. Rows of the other side that match the key gather in memory and pair with the shared key's file, read once per chunk, and the rest come out as unmatched. Recursion stops with an error after 64 passes, which needs keys that keep colliding under 64 seeds.
+- **Every join mode:** Outer, semi, and anti joins flag the build rows that matched and output them, or the rest, after the probe. A NULL key never matches: a probe row with one leaves at once as unmatched, and a build row with one, kept only when the mode outputs it, waits in a partition of its own. Set operations stay with MergeJoin.
+- **Shared memory:** Every pass plans from an allowance of seven eighths of what is free when the join opens, leaving an eighth to the operators around it, and while partitions wait for later passes it holds the part it does not use between calls, so an operator above never finds its planned memory taken. While probing, `release_memory` moves partitions still in memory to run files, and each partition file carries a flag per row, so an outer join still knows which build rows matched before their partition moved. Memory given away returns to later passes once it is free again, as long as an eighth of the budget stays free.
+
+```sh
+make BUILD_DIR=out/release BUILD_TYPE=Release join-bench   # join-bench 100000 4000000
+./out/release/Test.exe join-bench 200000 100000000         # both joins in memory
+make demo-hash-joins                                       # the eight modes over the example employees and departments
+./build/Test.exe run --input examples/data/employees.csv \
+  --schema "id:int64,name:string,dept:string?,salary:double?" \
+  --join examples/data/departments.csv --join-schema "dept:string,floor:int64" \
+  --on "dept = dept" --mode full --hash --stats
+```
+
+Measured with `join-bench` in Release on macOS, as the median of five runs each way after witnessed runs of both joins gave the same rows, on keys spread over as many values as rows unless stated. Over two repeats the times stayed in the ranges given:
+
+| Input, rows a side | Spilled partitions | Median time | Row comparisons | Bytes written |
+|---|---|---|---|---|
+| 200,000 in 100 MB, in memory | none | 237 ms instead of 563 ms (57 to 58% faster) | 199,625 instead of 7,760,631 | none instead of 12.2 MB |
+| 200,000 in 8 MB | 14, one pass deep | 451 ms instead of 591 ms (24% faster) | 199,467 instead of 7,612,143 | 34.4 MB instead of 35.6 MB |
+| 100,000 in 4 MB, `make join-bench` | 14, one pass deep | 218 ms instead of 295 ms (22 to 26% faster) | 99,684 instead of 3,640,146 | 17.2 MB instead of 17.8 MB |
+| 200,000 in 1 MB | 196, two passes deep, 93 built on the left | 864 ms instead of 856 ms (within 1%) | 198,575 instead of 7,874,962 | 71.1 MB instead of 73.5 MB |
+| 100,000 on 1,000 keys in 100 MB, 10 million rows out | none | 3,637 ms instead of 2,569 ms (42 to 51% slower) | 199,000 instead of 3,491,630 | none, as for the merge join |
+
+In memory the hash join skips both sorts and their comparisons, and peaks at 59.5 MB where the two sorts reach 94.6 MB. Once it partitions it writes about as much as the sorts' runs, so its gain shrinks as passes deepen. With many rows per key the output dominates, and a key's rows scattered through the table cost more than the merge join's replayed group.
+
+Tests, under `make test-join` and `make test-driver`:
+
+- Every mode against a map-based oracle in memory, spilling at 64 and 32 KiB, partitioning again at least two passes deep with reversed roles, through single-key partitions with several chunks, with spilled NULL keys, on empty inputs, and under three seeds, with peak memory within the budget and no run files left.
+- Doubles with signed zeros and NaNs and a two-column key of strings and doubles give the merge join's rows in every mode, in memory and at 16 KiB.
+- Releasing memory every 200 rows moves partitions mid-probe and leaves every mode's rows unchanged, with left keys unique so that only the flags in partition files remember earlier matches, and the reported bytes match what the budget freed.
+- The witness accepts every mode in memory and spilled, keeps its spool and sort out of the join's statistics, and rejects dropped, duplicated, forged, and re-paired rows, keys that differ or are NULL, lost or forged unmatched rows, and wrong semi and anti rows, while reordered rows pass. It still verifies under a sort holding memory at 64 KiB and 1 MiB.
+- `run --hash` gives the merge join's rows in every mode with and without witnesses and partitions a 3,000-row self-join at 64 KiB, and `make_targets` requires `demo-hash-joins` to give the merge joins' rows and `join-bench` to spill.
+- Five injected faults that change results, joining only one row per key, never emitting unmatched build rows, ignoring which side built, inverting a single-key partition's match, and dropping NULL-keyed build rows, each fail 3 to 9 of these tests, and witnessed runs of each in every mode over spilling data fail in 2 to 14 of 16 runs. Two injected witness faults fail the witness's tests.
+- In the test kit, 13 more tests checked against SQLite run every mode over the unsorted 100,000-row tables, a two-column key, NULL keys, a count over a hash join, two hash joins in one query, and an empty input. See [adapter/README.md](adapter/README.md).
 
 ## Troubleshooting
 

@@ -4,6 +4,7 @@
 #include "query_plans.hpp"
 
 #include "rqe/operator/filter.hpp"
+#include "rqe/operator/hash_join.hpp"
 #include "rqe/operator/in_stream.hpp"
 #include "rqe/operator/merge_join.hpp"
 #include "rqe/operator/project.hpp"
@@ -118,6 +119,21 @@ inline std::unique_ptr<Plan> witnessed_join(std::unique_ptr<Plan> left, std::uni
     auto join = std::make_unique<MergeJoinPlan>(std::move(left_input), std::move(right_input), left_key, right_key,
                                                 mode);
     return std::make_unique<WitnessPlan>(std::move(join), state, WitnessCheck::join(mode, left_key, right_key));
+}
+
+// Places a HashJoin between left and right input witnesses and an unordered join output witness that share fresh state.
+inline std::unique_ptr<Plan> witnessed_hash_join(std::unique_ptr<Plan> left, std::unique_ptr<Plan> right,
+                                                 const SortKey& left_key, const SortKey& right_key, MergeJoinMode mode,
+                                                 const QueryOptions& options) {
+    if (!options.witnessed) {
+        return std::make_unique<HashJoinPlan>(std::move(left), std::move(right), left_key, right_key, mode);
+    }
+    auto state = std::make_shared<WitnessState>();
+    auto left_input = std::make_unique<WitnessPlan>(std::move(left), state, WitnessRole::Input);
+    auto right_input = std::make_unique<WitnessPlan>(std::move(right), state, WitnessRole::RightInput);
+    auto join = std::make_unique<HashJoinPlan>(std::move(left_input), std::move(right_input), left_key, right_key,
+                                               mode);
+    return std::make_unique<WitnessPlan>(std::move(join), state, WitnessCheck::unordered_join(mode, left_key, right_key));
 }
 
 }

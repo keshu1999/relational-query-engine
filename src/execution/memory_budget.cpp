@@ -71,6 +71,12 @@ MemoryBudget::MemoryBudget(std::size_t limit_bytes) {
     state_ = std::make_shared<MemoryBudgetState>(MemoryBudgetState{limit_bytes});
 }
 
+MemoryBudget::MemoryBudget(std::shared_ptr<MemoryBudgetState> state) noexcept : state_(std::move(state)) {}
+
+MemoryBudget MemoryBudget::sharing(MemoryBudget& budget) noexcept {
+    return MemoryBudget{budget.state_};
+}
+
 MemoryReservation MemoryBudget::reserve(std::size_t bytes) {
     return reserve(state_, bytes);
 }

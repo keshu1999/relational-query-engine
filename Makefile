@@ -8,7 +8,7 @@ JOBS ?= 2
 # The link to the built driver that make leaves in this directory.
 DRIVER_LINK ?= Test.exe
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache sort-read-ahead queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-hash-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache sort-read-ahead join-bench queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -72,6 +72,9 @@ demo-run: configure
 demo-joins: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-demo-joins --parallel "$(JOBS)"
 
+demo-hash-joins: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-demo-hash-joins --parallel "$(JOBS)"
+
 demo-set-ops: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-demo-set-ops --parallel "$(JOBS)"
 
@@ -89,6 +92,9 @@ sort-cache: configure
 
 sort-read-ahead: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-read-ahead --parallel "$(JOBS)"
+
+join-bench: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-join-bench --parallel "$(JOBS)"
 
 sort-sweep-full: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-sweep-full --parallel "$(JOBS)"
@@ -143,12 +149,14 @@ help:
 	  'make demo-file-sort Write a witnessed file-sort demo (destination must be new)' \
 	  'make demo-run     Group the example employees CSV by department with the run command' \
 	  'make demo-joins   Run all eight join modes over the example employees and departments' \
+	  'make demo-hash-joins Run the eight join modes again as hash joins of the unsorted inputs' \
 	  'make demo-set-ops Run intersect, union and except over two years of office cities' \
 	  'make sort-in-memory Sort 1,000 rows at the full budget, entirely in memory' \
 	  'make sort-distributions Sort 50,000 rows in 1 MiB for each key distribution with a compound key' \
 	  'make sort-coding  Sort 50,000 duplicate-heavy rows in 1 MiB with and without offset-value coding' \
 	  'make sort-cache   Time 200,000 rows sorted in memory with and without cache-sized runs (use BUILD_TYPE=Release)' \
 	  'make sort-read-ahead Time a spilling sort with and without merge read-ahead on the modeled SSD (use BUILD_TYPE=Release)' \
+	  'make join-bench   Time a hash join and a sort-merge join of 100,000 by 100,000 rows in 4 MB (use BUILD_TYPE=Release)' \
 	  'make sort-spill   Sort 20,000 generated rows under 64 KiB, spilling and merging runs' \
 	  'make sort-sweep   Tabulate sorts around the in-memory and single-merge boundaries at 1 MiB' \
 	  'make sort-sweep-full Sweep at the full 100 MB budget up to 700,000 rows (use BUILD_TYPE=Release)' \
@@ -164,7 +172,7 @@ help:
 	  'make test-unit    Run unit tests' \
 	  'make test-sort    Run comparator, merge-sort, loser-tree, Sort, and sort driver tests' \
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
-	  'make test-join    Run MergeJoin, set operation, and join witness tests' \
+	  'make test-join    Run MergeJoin, HashJoin, set operation, and join witness tests' \
 	  'make test-witness Run the input/output witness tests' \
 	  'make test-boundaries Run every operator through its witnesses over the boundary-input matrix' \
 	  'make test-queries Run the six query plan tests and the query driver checks' \
@@ -172,4 +180,4 @@ help:
 	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
 	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2 DRIVER_LINK=Test.exe' \
-	  'SQL parsing, hash join, and storage tiers are not available yet.'
+	  'SQL parsing and storage tiers are not available yet.'

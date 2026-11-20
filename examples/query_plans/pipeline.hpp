@@ -46,6 +46,8 @@ struct PipelineSpec {
     // Set operations always compare every column.
     std::string on;
     MergeJoinMode mode = MergeJoinMode::Inner;
+    // Joins the unsorted inputs with a hash join instead of sorting both for a merge join, which set operations still need.
+    bool hash = false;
     // After a join, names may be qualified as left.name or right.name, and plain names must be unambiguous.
     std::string select;
 };

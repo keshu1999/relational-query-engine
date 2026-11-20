@@ -1,6 +1,6 @@
 # Test Kit Adapter
 
-This folder runs the public test kit, and any test built the same way, against the engine. The kit builds each query from fixed plan classes (`ScanPlan`, `SortPlan`, `InStreamPlan`, `MergeJoinPlan`, `FilterPlan`, `WitnessPlan`, `WritePlan`) whose `Plan::init ()` returns an iterator with `Record * next ()`. The adapter's classes record their arguments, and `init ()` turns the test's tree into the engine's own plan, with the engine's witnesses where the test placed `WitnessPlan`, and runs it. Every row comes from the engine's operators, and the adapter only reads the kit's tables and writes its result files.
+This folder runs the public test kit, and any test built the same way, against the engine. The kit builds each query from fixed plan classes (`ScanPlan`, `SortPlan`, `InStreamPlan`, `MergeJoinPlan`, `FilterPlan`, `WitnessPlan`, `WritePlan`, and the optional `HashJoinPlan`) whose `Plan::init ()` returns an iterator with `Record * next ()`. The adapter's classes record their arguments, and `init ()` turns the test's tree into the engine's own plan, with the engine's witnesses where the test placed `WitnessPlan`, and runs it. Every row comes from the engine's operators, and the adapter only reads the kit's tables and writes its result files.
 
 ## Running the Kit
 
@@ -16,7 +16,7 @@ make test ENGINE=../relational-query-engine/adapter/engine ADAPTER=../relational
 Add `TESTS="t05 t11"` to run only some tests. All 19 public tests pass.
 
 - The engine needs C++20 and `-pthread`, because merges read ahead on a background thread.
-- `adapter/` is the kit's `ADAPTER` folder. `EnginePlans.h` declares the kit's plan classes, `EnginePlans.cpp` maps them onto the engine, and `PlanTypes.h` is the kit's own file, unchanged.
+- `adapter/` is the kit's `ADAPTER` folder. `EnginePlans.h` declares the kit's plan classes and sets `CS764_HAS_HASH_JOIN` to 1, `EnginePlans.cpp` maps them onto the engine, and `PlanTypes.h` is the kit's own file, unchanged.
 - `adapter/engine/` is the kit's `ENGINE` folder, with one file including each engine source, so the kit compiles the whole engine against whatever `include/MemHierarchy.h` holds.
 - `include/MemHierarchy.h` keeps the macro names and `#pragma once` the kit expects, and the engine takes `MEMORY_SIZE`, `CACHE_SIZE`, and `SSD_PAGE_SIZE` from it, so a test rebuilt with other values runs with them.
 
@@ -36,7 +36,7 @@ Add `TESTS="t05 t11"` to run only some tests. All 19 public tests pass.
 | `FilterPlan (input, column, op, value)` | `rqe::FilterPlan` with an `rqe::Condition`: `compare` for `EQ` to `GE`, `contains` for `CONTAINS`, and `is_null` or its negation for `IS_NULL` and `NOT_NULL` |
 | `WitnessPlan (input)` | The engine's input and output witnesses around the operator directly inside it |
 | `WritePlan (input, path)` | Passes the rows through and writes them in the kit's result format, creating the file even for no rows |
-| `HashJoinPlan` | Not implemented, so the test reports it as unsupported |
+| `HashJoinPlan (left, right, leftKeys, rightKeys, type)` | `rqe::HashJoinPlan` in the matching join mode on the unsorted inputs, with an unordered join witness |
 
 - Keys are column positions, and every sort, grouping, and join orders its keys ascending with NULLs last, so inputs and outputs always agree. As in SQLite, NULL keys never match in a join and are equal in duplicate removal, grouping, and set operations, and `COUNT (column)` skips NULLs, so an all-NULL group counts zero.
 - Table values are strings, so numbers sort and compare as strings, which the kit accepts. Counts are integers.
@@ -61,7 +61,7 @@ FAIL t09_inner_join                     inner merge join
 
 ## Further Tests
 
-`extended_tests.py` adds 42 tests to a copy of the kit, with expected results from SQLite, whose NULL and duplicate semantics the engine follows. Its tables hold up to 100,000 rows of values up to 300 characters, with NULLs, duplicates, spaces, quotes, and backslashes:
+`extended_tests.py` adds 55 tests to a copy of the kit, with expected results from SQLite, whose NULL and duplicate semantics the engine follows. Its tables hold up to 100,000 rows of values up to 300 characters, with NULLs, duplicates, spaces, quotes, and backslashes:
 
 ```sh
 cp -R public_tests_released kit_extended
@@ -71,10 +71,11 @@ cd kit_extended && make test ENGINE=... ADAPTER=... ENGINE_FLAGS="..." ENGINE_LI
 
 - Sorts of 100,000 rows on a long string and on a three-column key, and distinct and counts in Sort and InStream over many duplicates, including `COUNT (column)` with NULLs and `COUNT_DISTINCT`.
 - Every join type over 100,000 by 100,000 rows, including right semi and right anti, and union, intersect, and difference over 50,000 rows a side.
+- Every join type again as a `HashJoinPlan` over the same tables unsorted, an inner hash join on two columns with duplicates and NULLs, a full outer hash join on mostly NULL keys, a count over a hash join, the two-join query as two hash joins, and a hash join with an empty input.
 - Every filter operator, `NE`, `LT`, `LE`, `GT`, `GE`, `CONTAINS`, and `NOT_NULL`, on 100,000 rows.
 - Example queries 2, 4, and 6 of the main README built from the kit's plans, query 4 also over the 100,000-row tables.
 - A filter and a count over a join's output, empty tables on either side of a join or set operation, and mostly NULL keys in a full outer join, distinct, count, and intersect.
 
-All 61 tests pass with the repository's `MemHierarchy.h`, and rebuilt with `MEMORY_SIZE` of 10 MB, 1 MB, 256 KiB, and 64 KiB and with a `CACHE_SIZE` of 4 KB. At 64 KiB the slowest, query 4 over 100,000 rows, takes 18 of the kit's 120 seconds. Below that, plans holding several sorts at once run out of memory with `std::bad_alloc`: at 32 KiB query 4 over 100,000 rows, and at 16 KiB also the inner and outer joins of 100,000 by 100,000 rows, the plans built on them, and `COUNT_DISTINCT` in InStream. Each run file is charged for its path, so a long temporary directory lowers these limits: with a 175-character `TMPDIR` query 4 over 100,000 rows fails at 64 KiB, while all 61 pass at 256 KiB, and a short `TMPDIR`, such as the default `/tmp` on Linux, avoids this. Sorting 100,000 rows of the generating `ScanPlan` gives exactly their sorted order.
+All 74 tests pass with the repository's `MemHierarchy.h`, and rebuilt with `MEMORY_SIZE` of 10 MB, 1 MB, 256 KiB, and 64 KiB, with a `CACHE_SIZE` of 4 KB, and with an `SSD_PAGE_SIZE` of 4 KiB. At 64 KiB the slowest, a count over the hash join of the 100,000-row tables, takes 23 of the kit's 120 seconds, and query 4 over them takes 19. Below 64 KiB, plans holding several sorts at once run out of memory with `std::bad_alloc`: at 32 KiB query 4 over 100,000 rows, and at 16 KiB also the merge joins of 100,000 by 100,000 rows, the plans built on them, and `COUNT_DISTINCT` in InStream. Each run file is charged for its path, so a long temporary directory lowers these limits: with a 175-character `TMPDIR` query 4 over 100,000 rows fails at 64 KiB but passes at 256 KiB, and a short `TMPDIR`, such as the default `/tmp` on Linux, avoids this. Sorting 100,000 rows of the generating `ScanPlan` gives exactly their sorted order.
 
 The public and added tests pass on macOS with Apple Clang 21 and on Linux with GCC 14 and GCC 11.

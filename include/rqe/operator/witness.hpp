@@ -22,6 +22,7 @@ enum class WitnessRole { Input, RightInput, Output };
 // Distinct and Grouping require strictly increasing keys and reconcile row counts, read from Distinct's trailing row count column or Grouping's COUNT(*), exactly and as sums weighted by the key hash and its square, which catch any error confined to one group and independent errors with high probability, while errors correlated across several groups can still cancel, so a match is evidence rather than proof.
 // Grouping also reconciles COUNT and Int64 SUM, rejects counts outside their group's range, and requires NULL results exactly where the paired COUNT(column) is zero, and bit-vector filters, which weaken as they fill, check that kept rows and MIN and MAX values occur in the input.
 // Join pairs per-key group facts from both sorted inputs to predict every result row, and Project requires exactly the input rows' chosen columns.
+// An unordered Join, for inputs in any order such as a hash join's, spools a summary of each input row to a run file and sorts it by key hash once the output ends, then checks the same facts.
 struct WitnessCheck {
     enum class Kind {
         Multiset,
@@ -46,6 +47,8 @@ struct WitnessCheck {
     RowPredicate predicate;
     MergeJoinMode join_mode = MergeJoinMode::Inner;
     SortKey right_key;
+    // For a Join whose inputs and output come in any order, which rules out set operations.
+    bool unordered = false;
     // For Project, the input columns each output row holds, in order.
     std::vector<std::size_t> columns;
 
@@ -54,6 +57,7 @@ struct WitnessCheck {
     [[nodiscard]] static WitnessCheck grouping(SortKey input_key, std::vector<Aggregate> aggregates);
     [[nodiscard]] static WitnessCheck filter(RowPredicate predicate);
     [[nodiscard]] static WitnessCheck join(MergeJoinMode mode, SortKey left_key, SortKey right_key);
+    [[nodiscard]] static WitnessCheck unordered_join(MergeJoinMode mode, SortKey left_key, SortKey right_key);
     [[nodiscard]] static WitnessCheck projection(std::vector<std::size_t> columns);
 };
 

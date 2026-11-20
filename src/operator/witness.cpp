@@ -2,8 +2,12 @@
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/operator/file_scan.hpp"
+#include "rqe/operator/sort.hpp"
 #include "rqe/sort/key_comparator.hpp"
 #include "rqe/sort/row_comparator.hpp"
+#include "rqe/storage/run_file.hpp"
+#include "rqe/storage/temp_run_file.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -23,7 +27,51 @@ namespace rqe {
 
 namespace {
 
-// FNV-1a over a fixed encoding: little-endian 64-bit lengths and scalar payloads, plus type and NULL tags.
+// Feeds a value to a hash as a fixed encoding: type and NULL tags, then little-endian 64-bit lengths and scalar payloads.
+// Exact encoding preserves floating-point bits, including NaNs and signed zero.
+// Normalized encoding follows the comparator instead, so -0.0 matches 0.0 and every NaN matches every other.
+template <typename Hash>
+void encode_value(Hash& hash, const Value& value, bool normalized) {
+    const auto integer = [&hash](std::uint64_t number) {
+        for (int i = 0; i < 8; i++) {
+            hash.byte(static_cast<std::uint8_t>(number & 0xff));
+            number >>= 8;
+        }
+    };
+    hash.byte(static_cast<std::uint8_t>(value.type()));
+    hash.byte(value.is_null() ? 0 : 1);
+    if (value.is_null()) {
+        return;
+    }
+    switch (value.type()) {
+        case DataType::Int64:
+            integer(std::bit_cast<std::uint64_t>(std::get<std::int64_t>(value.storage())));
+            break;
+        case DataType::Double: {
+            double number = std::get<double>(value.storage());
+            if (normalized && std::isnan(number)) {
+                number = std::numeric_limits<double>::quiet_NaN();
+            } else if (normalized && number == 0.0) {
+                number = 0.0;
+            }
+            integer(std::bit_cast<std::uint64_t>(number));
+            break;
+        }
+        case DataType::Boolean:
+            hash.byte(std::get<bool>(value.storage()) ? 1 : 0);
+            break;
+        case DataType::String: {
+            const auto& text = std::get<ValueString>(value.storage());
+            integer(text.size());
+            for (unsigned char character : text) {
+                hash.byte(character);
+            }
+            break;
+        }
+    }
+}
+
+// FNV-1a over the fixed encoding.
 class Fnv {
 public:
     void byte(std::uint8_t value) noexcept {
@@ -37,40 +85,8 @@ public:
         }
     }
 
-    // Exact hashing preserves floating-point bits, including NaNs and signed zero.
-    // Normalized hashing follows the comparator instead, so -0.0 matches 0.0 and every NaN matches every other.
     void value(const Value& value, bool normalized) {
-        byte(static_cast<std::uint8_t>(value.type()));
-        byte(value.is_null() ? 0 : 1);
-        if (value.is_null()) {
-            return;
-        }
-        switch (value.type()) {
-            case DataType::Int64:
-                integer(std::bit_cast<std::uint64_t>(std::get<std::int64_t>(value.storage())));
-                break;
-            case DataType::Double: {
-                double number = std::get<double>(value.storage());
-                if (normalized && std::isnan(number)) {
-                    number = std::numeric_limits<double>::quiet_NaN();
-                } else if (normalized && number == 0.0) {
-                    number = 0.0;
-                }
-                integer(std::bit_cast<std::uint64_t>(number));
-                break;
-            }
-            case DataType::Boolean:
-                byte(std::get<bool>(value.storage()) ? 1 : 0);
-                break;
-            case DataType::String: {
-                const auto& text = std::get<ValueString>(value.storage());
-                integer(text.size());
-                for (unsigned char character : text) {
-                    byte(character);
-                }
-                break;
-            }
-        }
+        encode_value(*this, value, normalized);
     }
 
     [[nodiscard]] std::uint64_t hash() const noexcept {
@@ -170,6 +186,22 @@ std::uint64_t field_multiply(std::uint64_t a, std::uint64_t b) noexcept {
     return field_reduce(field_reduce(low) + 8 * high);
 }
 
+// A polynomial hash modulo the field prime over the same encoding, unrelated to FNV, so two keys share an unordered join's summary only when both hashes collide.
+class FieldHash {
+public:
+    void byte(std::uint8_t value) noexcept {
+        hash_ = field_reduce(field_multiply(hash_, base) + value + 1);
+    }
+
+    [[nodiscard]] std::uint64_t hash() const noexcept {
+        return hash_;
+    }
+
+private:
+    static constexpr std::uint64_t base = 0x2545f4914f6cdd1dULL % field_prime;
+    std::uint64_t hash_ = 0;
+};
+
 // An exact signed 128-bit total, so sums of counts and integers compare without wrapping.
 struct ExactTotal {
     std::uint64_t low = 0;
@@ -216,6 +248,30 @@ std::uint64_t normalized_key_hash(const Row& row, const SortKey& key, std::size_
         fnv.value(row.value(column.index + offset), true);
     }
     return mix(fnv.hash());
+}
+
+// A second normalized key hash, which an unordered join's summaries carry beside the first.
+std::uint64_t key_check_hash(const Row& row, const SortKey& key) {
+    FieldHash hash;
+    for (const auto& column : key) {
+        encode_value(hash, row.value(column.index), true);
+    }
+    return hash.hash();
+}
+
+// Each summary of an unordered join input row: both key hashes, the row's side, and its fingerprint.
+const Schema& summary_schema() {
+    static const Schema schema{{{"key_hash", DataType::Int64}, {"key_check", DataType::Int64},
+                                {"side", DataType::Int64}, {"row_fingerprint", DataType::Int64}}};
+    return schema;
+}
+
+std::int64_t as_column(std::uint64_t value) noexcept {
+    return std::bit_cast<std::int64_t>(value);
+}
+
+std::uint64_t column_bits(const Row& row, std::size_t column) {
+    return std::bit_cast<std::uint64_t>(std::get<std::int64_t>(row.value(column).storage()));
 }
 
 class ChildCallGuard {
@@ -493,7 +549,33 @@ struct WitnessState::JoinFacts {
         return summary;
     }
 
-    explicit JoinFacts(std::shared_ptr<const WitnessCheck> join_check) : check(std::move(join_check)) {}
+    // An unordered check spools through a context that shares the execution budget, so its run files and sort stay out of the operator's statistics.
+    // It also holds back memory for the sort at the end, whatever the operators above hold then: 8 KiB or a quarter of a smaller budget, growing with each spooled row up to a sixteenth of the budget.
+    JoinFacts(std::shared_ptr<const WitnessCheck> join_check, ExecutionContext& context) : check(std::move(join_check)) {
+        if (!check->unordered) {
+            return;
+        }
+        ExecutionOptions options = context.options();
+        options.device_latency_seconds = 0;
+        options.device_bandwidth_bytes_per_second = 0;
+        io = std::make_unique<ExecutionContext>(std::move(options), context.memory());
+        const std::size_t limit = context.memory().limit_bytes();
+        reserve_floor = std::min<std::size_t>(limit / 4, 8192);
+        reserve_cap = std::max(limit / 16, reserve_floor);
+        grow_reserve();
+    }
+
+    // Each spooled row adds what sorting its summary in memory would take, a row slot and four values with their allocation headers.
+    void grow_reserve() {
+        constexpr std::size_t summary_footprint = sizeof(Row) + 4 * sizeof(Value) + 2 * 64;
+        const std::size_t target = std::min<std::uint64_t>(reserve_cap, reserve_floor + spooled * summary_footprint);
+        if (target <= reserve.bytes()) {
+            return;
+        }
+        const std::size_t held = reserve.bytes();
+        reserve.reset();
+        reserve = io->memory().reserve(std::min(target, held + io->memory().remaining_bytes()));
+    }
 
     static void add(Summary& summary, std::uint64_t hash) noexcept {
         summary.count++;
@@ -532,7 +614,91 @@ struct WitnessState::JoinFacts {
         }
     }
 
+    // An unordered input row with a NULL key matches nothing, so it is settled at once, and any other row is spooled.
+    void add_unordered(int side, const Row& row) {
+        const auto row_fingerprint = fingerprint(row);
+        if (key_has_null(row, key(side), 0)) {
+            add(unmatched[side], row_fingerprint);
+            if (columns_all_null(row, 0, row.column_count())) {
+                unmatched_all_null[side]++;
+                all_null_fingerprint[side] = row_fingerprint;
+            }
+            return;
+        }
+        auto& memory = io->memory();
+        if (!spool) {
+            const std::size_t page = std::max<std::size_t>(io->options().page_bytes, 64);
+            spool.emplace(TempRunFile::create(io->options().temporary_directory));
+            spool_writer = std::make_unique<RunWriter>(*spool, summary_schema(), *io,
+                                                       std::clamp<std::size_t>(memory.limit_bytes() / 64, 64, page));
+        }
+        RowStorage values{BudgetAllocator<Value>{memory}};
+        values.reserve(4);
+        values.emplace_back(as_column(normalized_key_hash(row, key(side), 0)));
+        values.emplace_back(as_column(key_check_hash(row, key(side))));
+        values.emplace_back(std::int64_t{side});
+        values.emplace_back(as_column(row_fingerprint));
+        spool_writer->append(Row::from_storage(std::move(values)));
+        spooled++;
+        grow_reserve();
+    }
+
+    // Sorts the spooled summaries by both key hashes and settles each key's rows on the two sides as one matched or unmatched pair of groups.
+    void settle_unordered() {
+        if (!spool) {
+            return;
+        }
+        (void)spool_writer->finish();
+        spool_writer.reset();
+        reserve.reset();
+        const std::size_t page = std::max<std::size_t>(io->options().page_bytes, 64);
+        const SortPlan sorted{std::make_unique<FileScanPlan>(summary_schema(), spool->path(),
+                                                              std::clamp<std::size_t>(io->memory().limit_bytes() / 64, 64, page)),
+                              SortKey{KeyColumn{0}, KeyColumn{1}}};
+        auto rows = sorted.make_iterator(*io);
+        rows->open();
+        Group groups[2];
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> current;
+        const auto settle = [&] {
+            if (groups[0].rows.count > 0 && groups[1].rows.count > 0) {
+                match(groups[0], groups[1]);
+            } else {
+                for (int side = 0; side < 2; side++) {
+                    if (groups[side].rows.count > 0) {
+                        leave_unmatched(side, groups[side]);
+                    }
+                }
+            }
+            groups[0] = Group{};
+            groups[1] = Group{};
+        };
+        Row summary;
+        while (rows->next(summary)) {
+            const std::pair<std::uint64_t, std::uint64_t> hashes{column_bits(summary, 0), column_bits(summary, 1)};
+            if (current && *current != hashes) {
+                settle();
+            }
+            current = hashes;
+            const auto side = std::get<std::int64_t>(summary.value(2).storage()) == 0 ? 0 : 1;
+            const auto row_fingerprint = column_bits(summary, 3);
+            auto& group = groups[side];
+            group.key_hash = hashes.first;
+            add(group.rows, row_fingerprint);
+            group.factor_sum += pair_factor(side, row_fingerprint);
+        }
+        if (current) {
+            settle();
+        }
+        rows->close();
+        summary = Row{};
+        spool.reset();
+    }
+
     void end_input(int side) {
+        if (check->unordered) {
+            ended[side] = true;
+            return;
+        }
         if (open[side]) {
             completed[side].push_back(std::move(*open[side]));
             open[side].reset();
@@ -592,6 +758,17 @@ struct WitnessState::JoinFacts {
         const Group right = std::move(completed[1].front());
         completed[0].pop_front();
         completed[1].pop_front();
+        match(left, right);
+    }
+
+    void resolve_unmatched(int side) {
+        const Group group = std::move(completed[side].front());
+        completed[side].pop_front();
+        leave_unmatched(side, group);
+    }
+
+    // Two groups with one key predict every pairing of their rows.
+    void match(const Group& left, const Group& right) {
         const auto left_rows = left.rows.count;
         const auto right_rows = right.rows.count;
         expected_pairs.count += left_rows * right_rows;
@@ -606,9 +783,7 @@ struct WitnessState::JoinFacts {
         }
     }
 
-    void resolve_unmatched(int side) {
-        const Group group = std::move(completed[side].front());
-        completed[side].pop_front();
+    void leave_unmatched(int side, const Group& group) {
         add(unmatched[side], group.rows);
         unmatched_all_null[side] += group.all_null_rows;
         const auto mode = check->join_mode;
@@ -671,7 +846,10 @@ struct WitnessState::JoinFacts {
         }
     }
 
-    void verify() const {
+    void verify() {
+        if (check->unordered) {
+            settle_unordered();
+        }
         const auto mode = check->join_mode;
         if (is_set_operation(mode)) {
             if (!(output_rows == distinct)) {
@@ -729,6 +907,14 @@ struct WitnessState::JoinFacts {
     std::uint64_t all_null_fingerprint[2]{};
     std::uint64_t unmatched_all_null[2]{};
     std::uint64_t output_all_null = 0;
+    // An unordered check's own context, its spool of input summaries, and the memory it holds back for sorting them.
+    std::unique_ptr<ExecutionContext> io;
+    std::optional<TempRunFile> spool;
+    std::unique_ptr<RunWriter> spool_writer;
+    MemoryReservation reserve;
+    std::size_t reserve_floor = 0;
+    std::size_t reserve_cap = 0;
+    std::uint64_t spooled = 0;
 };
 
 namespace {
@@ -825,6 +1011,12 @@ WitnessCheck WitnessCheck::join(MergeJoinMode mode, SortKey left_key, SortKey ri
     return check;
 }
 
+WitnessCheck WitnessCheck::unordered_join(MergeJoinMode mode, SortKey left_key, SortKey right_key) {
+    WitnessCheck check = join(mode, std::move(left_key), std::move(right_key));
+    check.unordered = true;
+    return check;
+}
+
 class WitnessIterator final : public Iterator {
 public:
     WitnessIterator(std::unique_ptr<Iterator> child, std::shared_ptr<WitnessState> state,
@@ -869,7 +1061,7 @@ public:
                 output_facts = std::make_unique<WitnessState::Facts>(*check_, context_.memory());
             }
             if (kind == WitnessCheck::Kind::Join) {
-                join_facts = std::make_unique<WitnessState::JoinFacts>(check_);
+                join_facts = std::make_unique<WitnessState::JoinFacts>(check_, context_);
             }
             state_->streamed_groups_ = check_ && check_->streamed ? std::make_unique<WitnessState::StreamedGroups>(check_)
                                                                   : nullptr;
@@ -1126,6 +1318,10 @@ private:
 
     void record_input_row(const Row& row) {
         const auto& check = *state_->check_;
+        if (check.kind == WitnessCheck::Kind::Join && check.unordered) {
+            state_->join_facts_->add_unordered(side(), row);
+            return;
+        }
         if (check.kind == WitnessCheck::Kind::Join) {
             if (!group_order_) {
                 group_order_.emplace(schema_, state_->join_facts_->key(side()), witness_stats_);
@@ -1313,6 +1509,9 @@ std::optional<SortKey> result_order(const WitnessCheck& check) {
             return order;
         }
         case WitnessCheck::Kind::Join:
+            if (check.unordered) {
+                return std::nullopt;
+            }
             switch (check.join_mode) {
                 case MergeJoinMode::RightSemi:
                 case MergeJoinMode::RightAnti:
@@ -1383,6 +1582,9 @@ WitnessPlan::WitnessPlan(std::unique_ptr<Plan> child, std::shared_ptr<WitnessSta
     }
     if (check.kind == WitnessCheck::Kind::Join && check.input_key.size() != check.right_key.size()) {
         throw std::invalid_argument("Join witness keys must have the same number of columns");
+    }
+    if (check.unordered && (check.kind != WitnessCheck::Kind::Join || is_set_operation(check.join_mode))) {
+        throw std::invalid_argument("Only joins can be witnessed unordered, since set operations need sorted inputs");
     }
     order_key_ = result_order(check);
     if (order_key_) {

@@ -113,6 +113,12 @@ std::unique_ptr<Plan> join(std::unique_ptr<Plan> left, const PipelineSpec& spec,
             right_key.emplace_back(parse_columns(sides[1], right->schema()).front());
         }
     }
+    if (spec.hash) {
+        if (is_set_operation(spec.mode)) {
+            throw std::invalid_argument("a hash join runs joins, so set operations use the merge join");
+        }
+        return witnessed_hash_join(std::move(left), std::move(right), left_key, right_key, spec.mode, options);
+    }
     return witnessed_join(witnessed_sort(std::move(left), options, left_key),
                           witnessed_sort(std::move(right), options, right_key), left_key, right_key, spec.mode,
                           options);

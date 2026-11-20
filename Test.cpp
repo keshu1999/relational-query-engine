@@ -1,6 +1,8 @@
 #include "MemHierarchy.h"
+#include "generated_relation.hpp"
 #include "pipeline.hpp"
 #include "query_plans.hpp"
+#include "witnessing.hpp"
 #include "rqe/data/column.hpp"
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/row.hpp"
@@ -125,8 +127,9 @@ void print_usage(std::ostream& output) {
            << "                    [--no-header] [--no-witness] [--no-offset-coding] [--no-cache-runs]\n"
            << "                    [--no-read-ahead]\n"
            << "           OPERATION is --sort KEYS, --distinct [KEYS], --group KEYS --agg AGGREGATES,\n"
-           << "           or --join FILE --join-schema SPEC [--on PAIRS] [--mode MODE], and --in-stream\n"
+           << "           or --join FILE --join-schema SPEC [--on PAIRS] [--mode MODE] [--hash], and --in-stream\n"
            << "           moves distinct or grouping out of the sort.\n"
+           << "       Test.exe join-bench ROWS MEMORY_BYTES [KEYS] [MODE]\n"
            << "       Test.exe file-demo OUTPUT\n"
            << "       Test.exe file-sort INPUT OUTPUT\n"
            << "       Test.exe query-1|query-2|query-3|query-4 [ROWS MEMORY_BYTES]\n"
@@ -153,6 +156,9 @@ void print_usage(std::ostream& output) {
            << "where ? marks a nullable column, and writes CSV to standard output unless\n"
            << "--output names a .csv, .tsv or run file. MODE is inner (default), left, right,\n"
            << "full, left-semi, right-semi, left-anti, right-anti, intersect, union or except.\n"
+           << "--hash joins the inputs unsorted with a hash join instead of sorting both for a\n"
+           << "merge join. join-bench joins two generated ROWS-row tables on KEYS distinct keys\n"
+           << "(default ROWS) both ways under MEMORY_BYTES and times each.\n"
            << "Reports are colored on a terminal unless NO_COLOR is set.\n";
 }
 
@@ -274,6 +280,22 @@ void print_sort_metrics(std::ostream& output, const rqe::ExecutionStats& stats) 
            << "demand_blocks=" << metrics.demand_blocks << '\n'
            << "prefetched_blocks=" << metrics.prefetched_blocks << '\n'
            << "forecast_comparisons=" << metrics.forecast_comparisons << '\n';
+}
+
+void print_hash_join_metrics(std::ostream& output, const rqe::ExecutionStats& stats) {
+    if (stats.hash_join_metrics.empty()) {
+        return;
+    }
+    const auto& metrics = stats.hash_join_metrics.back();
+    output << "hash_join_probe_rows=" << metrics.probe_rows << '\n'
+           << "hash_join_build_rows=" << metrics.build_rows << '\n'
+           << "hash_join_partitions=" << metrics.partitions << '\n'
+           << "hash_join_spilled_partitions=" << metrics.spilled_partitions << '\n'
+           << "hash_join_spilled_rows=" << metrics.spilled_rows << '\n'
+           << "hash_join_partition_passes=" << metrics.partition_passes << '\n'
+           << "hash_join_deepest_pass=" << metrics.deepest_pass << '\n'
+           << "hash_join_reversed_passes=" << metrics.reversed_passes << '\n'
+           << "hash_join_single_key_partitions=" << metrics.single_key_partitions << '\n';
 }
 
 void print_file_summary(std::string_view mode, const std::filesystem::path& output,
@@ -873,6 +895,8 @@ RunArguments parse_run_arguments(int argc, char* argv[]) {
             spec.on = value();
         } else if (flag == "--mode") {
             mode = value();
+        } else if (flag == "--hash") {
+            spec.hash = true;
         } else if (flag == "--select") {
             spec.select = value();
         } else if (flag == "--memory") {
@@ -907,8 +931,8 @@ RunArguments parse_run_arguments(int argc, char* argv[]) {
     if (!spec.aggregates.empty() && spec.operation != queries::Operation::Group) {
         throw std::invalid_argument("--agg needs --group");
     }
-    if (!joining && (join_schema || !spec.on.empty() || mode)) {
-        throw std::invalid_argument("--join-schema, --on and --mode need --join");
+    if (!joining && (join_schema || !spec.on.empty() || mode || spec.hash)) {
+        throw std::invalid_argument("--join-schema, --on, --mode and --hash need --join");
     }
     if (in_stream && spec.operation != queries::Operation::Distinct && spec.operation != queries::Operation::Group) {
         throw std::invalid_argument("--in-stream needs --distinct or --group");
@@ -957,6 +981,7 @@ void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::Exe
                << "offset_decided_comparisons=" << stats.offset_decided_comparisons << '\n'
                << "sort_passes=" << stats.sort_metrics.size() << '\n';
         print_sort_metrics(report, stats);
+        print_hash_join_metrics(report, stats);
         report << "peak_accounted_bytes=" << context.memory().peak_bytes() << '\n'
                << "bytes_read=" << stats.bytes_read << '\n'
                << "bytes_written=" << stats.bytes_written << '\n';
@@ -1151,6 +1176,184 @@ void run_query(const QueryArguments& arguments) {
     emit(std::cout, report.str(), use_color(1));
 }
 
+struct JoinBenchArguments {
+    std::uint64_t rows = 0;
+    std::size_t memory_bytes = MEMORY_SIZE;
+    std::uint64_t keys = 0;
+    rqe::MergeJoinMode mode = rqe::MergeJoinMode::Inner;
+};
+
+// ROWS and MEMORY_BYTES come first, then optionally KEYS and a join MODE in either order.
+JoinBenchArguments parse_join_bench_arguments(int argc, char* argv[]) {
+    const std::vector<std::string_view> rest(argv + 2, argv + argc);
+    if (rest.size() < 2 || rest.size() > 4) {
+        throw std::invalid_argument("join-bench needs ROWS and MEMORY_BYTES, then optionally KEYS and MODE");
+    }
+    JoinBenchArguments arguments;
+    arguments.rows = parse_rows(rest[0]);
+    arguments.memory_bytes = parse_memory(rest[1], "MEMORY_BYTES");
+    arguments.keys = arguments.rows;
+    for (std::size_t i = 2; i < rest.size(); i++) {
+        if (const auto keys = parse_number(rest[i])) {
+            if (*keys == 0) {
+                throw std::invalid_argument("KEYS must be at least 1");
+            }
+            arguments.keys = *keys;
+        } else {
+            arguments.mode = parse_mode(rest[i]);
+            if (arguments.mode == rqe::MergeJoinMode::Intersect || arguments.mode == rqe::MergeJoinMode::Union ||
+                arguments.mode == rqe::MergeJoinMode::Except) {
+                throw std::invalid_argument("join-bench times joins, not set operations");
+            }
+        }
+    }
+    return arguments;
+}
+
+// splitmix64 finalizer, which turns row numbers into well-spread keys and checksums.
+std::uint64_t spread(std::uint64_t value) {
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
+}
+
+// Row i of one side: a key drawn from the side's own sequence and a 40-character payload naming the row.
+std::unique_ptr<rqe::Plan> join_bench_input(const JoinBenchArguments& arguments, std::uint64_t side) {
+    rqe::Schema schema{{{"key", rqe::DataType::Int64}, {side == 0 ? "left_payload" : "right_payload", rqe::DataType::String}}};
+    const std::uint64_t keys = arguments.keys;
+    return std::make_unique<rqe::queries::GeneratedRelationPlan>(std::move(schema), arguments.rows,
+        [keys, side](std::uint64_t i, rqe::MemoryBudget& memory) {
+            const auto key = static_cast<std::int64_t>(spread(2 * i + side) % keys);
+            std::string payload = (side == 0 ? "left-" : "right-") + std::to_string(i);
+            payload.resize(40, '.');
+            rqe::RowStorage values{rqe::BudgetAllocator<rqe::Value>{memory}};
+            values.emplace_back(key);
+            values.emplace_back(std::string_view{payload}, memory);
+            return rqe::Row::from_storage(std::move(values));
+        });
+}
+
+struct JoinOutcome {
+    std::uint64_t rows = 0;
+    std::uint64_t checksum = 0;
+    std::uint64_t comparisons = 0;
+    std::uint64_t bytes_read = 0;
+    std::uint64_t bytes_written = 0;
+    std::size_t peak_bytes = 0;
+    std::size_t sorts = 0;
+    std::optional<rqe::HashJoinMetrics> hash;
+};
+
+// A sum of per-row hashes, so two joins that emit the same rows in different orders agree.
+std::uint64_t row_checksum(const rqe::Row& row) {
+    std::uint64_t hash = 0;
+    for (std::size_t i = 0; i < row.column_count(); i++) {
+        const auto& storage = row.value(i).storage();
+        std::uint64_t part = row.value(i).is_null() ? 0x5bd1e995ULL : 0;
+        if (const auto* integer = std::get_if<std::int64_t>(&storage)) {
+            part = static_cast<std::uint64_t>(*integer);
+        } else if (const auto* text = std::get_if<rqe::ValueString>(&storage)) {
+            for (const char character : *text) {
+                part = part * 131 + static_cast<unsigned char>(character);
+            }
+        }
+        hash = spread(hash ^ spread(part + i));
+    }
+    return hash;
+}
+
+// Runs the join once, as a hash join of the generated tables or as a merge join of both sorted, and sums its rows' checksums.
+JoinOutcome join_once(const JoinBenchArguments& arguments, bool hash, bool witnessed) {
+    rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
+    rqe::queries::QueryOptions options;
+    options.witnessed = witnessed;
+    options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
+                                                          std::size_t{1} << 15);
+    const rqe::SortKey key{rqe::KeyColumn{0}};
+    auto left = join_bench_input(arguments, 0);
+    auto right = join_bench_input(arguments, 1);
+    const auto plan = hash ? rqe::queries::witnessed_hash_join(std::move(left), std::move(right), key, key,
+                                                               arguments.mode, options)
+                           : rqe::queries::witnessed_join(rqe::queries::witnessed_sort(std::move(left), options, key),
+                                                          rqe::queries::witnessed_sort(std::move(right), options, key),
+                                                          key, key, arguments.mode, options);
+    auto iterator = plan->make_iterator(context);
+    JoinOutcome outcome;
+    try {
+        iterator->open();
+        rqe::Row row;
+        while (iterator->next(row)) {
+            outcome.rows++;
+            outcome.checksum += row_checksum(row);
+        }
+    } catch (...) {
+        try {
+            iterator->close();
+        } catch (...) {}
+        throw;
+    }
+    iterator->close();
+    const auto& stats = context.stats();
+    outcome.comparisons = stats.row_comparisons;
+    outcome.bytes_read = stats.bytes_read;
+    outcome.bytes_written = stats.bytes_written;
+    outcome.peak_bytes = context.memory().peak_bytes();
+    outcome.sorts = stats.sort_metrics.size();
+    if (!stats.hash_join_metrics.empty()) {
+        outcome.hash = stats.hash_join_metrics.back();
+    }
+    return outcome;
+}
+
+// A witnessed run of each join checks that both give the same rows, then each is timed five times, alternating, without witnesses.
+// Medians vary between machines and builds, so they are reported but never asserted.
+void run_join_bench(const JoinBenchArguments& arguments) {
+    const auto hash = join_once(arguments, true, true);
+    const auto merge = join_once(arguments, false, true);
+    if (hash.rows != merge.rows || hash.checksum != merge.checksum) {
+        throw std::runtime_error("The hash join and the merge join gave different rows");
+    }
+    std::vector<double> hash_ms;
+    std::vector<double> merge_ms;
+    for (int round = 0; round < 5; round++) {
+        for (const bool use_hash : {true, false}) {
+            const auto start = std::chrono::steady_clock::now();
+            (void)join_once(arguments, use_hash, false);
+            (use_hash ? hash_ms : merge_ms)
+                .push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+    }
+    std::sort(hash_ms.begin(), hash_ms.end());
+    std::sort(merge_ms.begin(), merge_ms.end());
+    const auto unwitnessed_hash = join_once(arguments, true, false);
+    const auto unwitnessed_merge = join_once(arguments, false, false);
+    rqe::ExecutionStats stats;
+    stats.hash_join_metrics.push_back(*unwitnessed_hash.hash);
+    std::ostringstream report;
+    report << std::fixed << std::setprecision(1) << "mode=join-bench\n"
+           << "rows_per_side=" << arguments.rows << '\n'
+           << "distinct_keys=" << arguments.keys << '\n'
+           << "memory_bytes=" << arguments.memory_bytes << '\n'
+           << "rows_output=" << hash.rows << '\n';
+    print_hash_join_metrics(report, stats);
+    report << "hash_bytes_written=" << unwitnessed_hash.bytes_written << '\n'
+           << "hash_bytes_read=" << unwitnessed_hash.bytes_read << '\n'
+           << "hash_row_comparisons=" << unwitnessed_hash.comparisons << '\n'
+           << "hash_peak_accounted_bytes=" << unwitnessed_hash.peak_bytes << '\n'
+           << "merge_sorts=" << unwitnessed_merge.sorts << '\n'
+           << "merge_bytes_written=" << unwitnessed_merge.bytes_written << '\n'
+           << "merge_bytes_read=" << unwitnessed_merge.bytes_read << '\n'
+           << "merge_row_comparisons=" << unwitnessed_merge.comparisons << '\n'
+           << "merge_peak_accounted_bytes=" << unwitnessed_merge.peak_bytes << '\n'
+           << "median_ms_hash=" << hash_ms[2] << '\n'
+           << "median_ms_sort_merge=" << merge_ms[2] << '\n'
+           << "faster_percent=" << 100 * (merge_ms[2] - hash_ms[2]) / merge_ms[2] << '\n'
+           << "PASS: join-bench\n";
+    emit(std::cout, report.str(), use_color(1));
+}
+
 int argument_error(const std::string& reason) {
     std::cerr << paint("Invalid arguments: ", "\x1b[1;31m", use_color(2)) << reason
               << "\nRun Test.exe --help for usage.\n";
@@ -1168,12 +1371,16 @@ int main(int argc, char* argv[]) {
     const bool sweep = mode == "sort-sweep";
     const bool bench = mode == "sort-bench";
     const bool read_bench = mode == "read-ahead-bench";
+    const bool join_bench = mode == "join-bench";
     // sort without arguments stays the twenty-row demo.
     const bool generated_sort = sweep || bench || read_bench || (mode == "sort" && argc > 2);
     std::optional<QueryArguments> query_arguments;
     std::optional<SortArguments> sort_arguments;
+    std::optional<JoinBenchArguments> join_arguments;
     try {
-        if (query) {
+        if (join_bench) {
+            join_arguments = parse_join_bench_arguments(argc, argv);
+        } else if (query) {
             query_arguments = parse_query_arguments(mode, argc, argv);
         } else if (generated_sort) {
             sort_arguments = parse_sort_arguments(mode, argc, argv);
@@ -1188,7 +1395,7 @@ int main(int argc, char* argv[]) {
             }
         } else {
             throw std::invalid_argument("unknown command '" + std::string{mode} +
-                                        "' (commands: scan, sort, sort-sweep, sort-bench, read-ahead-bench, witness, run, "
+                                        "' (commands: scan, sort, sort-sweep, sort-bench, read-ahead-bench, join-bench, witness, run, "
                                         "file-demo, file-sort, query-1 to query-6)");
         }
     } catch (const std::invalid_argument& error) {
@@ -1205,6 +1412,8 @@ int main(int argc, char* argv[]) {
             run_sort_bench(*sort_arguments);
         } else if (read_bench) {
             run_read_ahead_bench(*sort_arguments);
+        } else if (join_bench) {
+            run_join_bench(*join_arguments);
         } else if (generated_sort) {
             run_sort(*sort_arguments);
         } else if (mode == "file-demo") {

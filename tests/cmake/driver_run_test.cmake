@@ -38,6 +38,13 @@ function(expect_output expected)
     endif()
 endfunction()
 
+# The output's lines in sorted order, for results whose row order is unspecified.
+function(sorted_lines text result)
+    string(REPLACE "\n" ";" lines "${text}")
+    list(SORT lines)
+    set(${result} "${lines}" PARENT_SCOPE)
+endfunction()
+
 function(expect_rejected expected reason)
     run_command(${expected} ${ARGN})
     string(FIND "${last_error}" "${reason}" position)
@@ -80,6 +87,19 @@ foreach(case IN ITEMS "union|dept\neng\nhr\nops\n" "intersect|dept\nops\n" "exce
 endforeach()
 expect_output("ops\nhr\n" --input "${work}/headerless.csv" --schema "dept:string" --no-header)
 
+# A hash join gives the merge join's rows in another order, with or without witnesses.
+foreach(mode IN ITEMS inner left right full left-semi right-semi left-anti right-anti)
+    run_command(0 ${people} ${depts} --on "dept = dept" --mode ${mode})
+    sorted_lines("${last_output}" merged)
+    foreach(extra IN ITEMS "" "--no-witness")
+        run_command(0 ${people} ${depts} --on "dept = dept" --mode ${mode} --hash ${extra})
+        sorted_lines("${last_output}" hashed)
+        if(NOT hashed STREQUAL merged)
+            message(FATAL_ERROR "--hash ${extra} --mode ${mode} gave other rows\n${last_output}")
+        endif()
+    endforeach()
+endforeach()
+
 # Results written to CSV or run files read back unchanged.
 foreach(extension IN ITEMS csv run)
     run_command(0 ${people} --sort id --output "${work}/sorted.${extension}")
@@ -104,6 +124,18 @@ list(LENGTH newlines line_count)
 if(NOT line_count EQUAL 3001 OR NOT last_output MATCHES "^k,v\n0,row-0-" OR
    NOT last_error MATCHES "initial_runs=([2-9]|[1-9][0-9]+)\n" OR NOT last_error MATCHES "rows_output=3000\n")
     message(FATAL_ERROR "a large sort did not spill or lost rows\n${last_error}")
+endif()
+
+# A hash join far larger than its budget partitions to run files and gives the merge join's rows.
+set(large_join --input "${work}/large.csv" --schema "k:int64,v:string" --join "${work}/large.csv"
+    --join-schema "k:int64,v:string" --on "k = k" --mode full --memory 65536 --stats)
+run_command(0 ${large_join})
+sorted_lines("${last_output}" merged)
+run_command(0 ${large_join} --hash)
+sorted_lines("${last_output}" hashed)
+if(NOT hashed STREQUAL merged OR NOT last_error MATCHES "hash_join_spilled_partitions=[1-9][0-9]*\n" OR
+   NOT last_error MATCHES "hash_join_build_rows=3000\n")
+    message(FATAL_ERROR "a large hash join did not partition or gave other rows\n${last_error}")
 endif()
 
 # --no-offset-coding changes only how many key columns the sort reads, so the rows and comparisons stay the same.
@@ -179,6 +211,9 @@ expect_rejected(2 "at most one of" ${people} --sort id --group dept --agg "count
 expect_rejected(2 "--agg needs --group" ${people} --agg "count(*)")
 expect_rejected(2 "--in-stream needs" ${people} --sort id --in-stream)
 expect_rejected(2 "unknown join mode 'sideways'" ${people} ${depts} --on "dept = dept" --mode sideways)
+expect_rejected(2 "--hash need --join" ${people} --sort id --hash)
+expect_rejected(2 "set operations use the merge join" --input "${work}/teams.csv" --schema "dept:string"
+    --join "${work}/units.csv" --join-schema "dept:string" --mode union --hash)
 expect_rejected(2 "on both sides of the join" ${people} ${depts} --on "dept = dept" --select dept)
 expect_rejected(2 "not a valid literal for column salary" ${people} --where "salary = 'x'")
 expect_rejected(2 "unknown type 'number'" --input "${work}/people.csv" --schema "id:number")

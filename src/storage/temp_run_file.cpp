@@ -1,5 +1,6 @@
 #include "rqe/storage/temp_run_file.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdint>
@@ -8,6 +9,12 @@
 #include <string>
 #include <system_error>
 #include <utility>
+
+#if defined(_WIN32)
+#include <stdio.h>
+#else
+#include <sys/resource.h>
+#endif
 
 namespace rqe {
 
@@ -33,6 +40,20 @@ std::error_code file_error(int error) {
                       : std::make_error_code(std::errc::io_error);
 }
 
+}
+
+std::size_t open_run_file_limit() {
+    std::size_t descriptors = 1024;
+#if defined(_WIN32)
+    descriptors = static_cast<std::size_t>(std::max(0, _getmaxstdio()));
+#else
+    rlimit limits{};
+    if (getrlimit(RLIMIT_NOFILE, &limits) == 0 && limits.rlim_cur != RLIM_INFINITY) {
+        descriptors = static_cast<std::size_t>(limits.rlim_cur);
+    }
+#endif
+    constexpr std::size_t reserved = 16;
+    return std::max<std::size_t>(2, (descriptors > reserved ? descriptors - reserved : 0) / 4);
 }
 
 TempRunFile TempRunFile::create(const std::filesystem::path& directory) {

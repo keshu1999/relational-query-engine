@@ -1,4 +1,4 @@
-"""Adds 42 tests to a copy of the public test kit, with expected results computed by SQLite.
+"""Adds 55 tests to a copy of the public test kit, with expected results computed by SQLite.
 
 Usage: python3 extended_tests.py KIT_FOLDER
 
@@ -104,6 +104,10 @@ def join(left, right, lk, rk, kind):
     return f"new WitnessPlan (new MergeJoinPlan ({left}, {right}, {{{lk}}}, {{{rk}}}, {kind}))"
 
 
+def hashjoin(left, right, lk, rk, kind):
+    return f"new WitnessPlan (new HashJoinPlan ({left}, {right}, {{{lk}}}, {{{rk}}}, {kind}))"
+
+
 def setop(left, right, kind):
     return f"new WitnessPlan (new MergeJoinPlan ({left}, {right}, {kind}))"
 
@@ -172,6 +176,23 @@ SPECS += [
     ("x41_null_keys_count", "count (v) group by k with a NULL group", instream(sort(scan("data/null_keys.tsv"), "0"), "0", "COUNT", "1"), "0", "SELECT c0, count(c1) FROM null_keys GROUP BY c0"),
     ("x42_null_keys_intersect", "intersect treats NULLs as equal", setop(sort(scan("data/null_keys.tsv"), "0, 1"), sort(scan("data/null_keys.tsv"), "0, 1"), "INTERSECT"), "",
      "SELECT * FROM null_keys INTERSECT SELECT * FROM null_keys"),
+]
+
+# The hash join reads its inputs as the tables hold them, unsorted.
+for number, (kind, query) in enumerate(JOINS.items(), start=43):
+    SPECS.append((f"x{number}_big_{kind.lower()}_hash_join", f"{kind} hash join of 100,000 by 100,000 unsorted rows", hashjoin(scan(S), scan(E), "0", "0", kind), "", query))
+SPECS += [
+    ("x51_compound_key_hash_join", "inner hash join on two columns with duplicates and NULLs", hashjoin(scan(L), scan(R), "0, 1", "0, 1", "INNER"), "",
+     "SELECT l.*, r.* FROM big_left_set l JOIN big_right_set r ON l.c0 = r.c0 AND l.c1 = r.c1"),
+    ("x52_null_keys_full_hash_join", "full outer hash join on keys mostly NULL, which never match", hashjoin(scan("data/null_keys.tsv"), scan("data/null_keys.tsv"), "0", "0", "FULL_OUTER"), "",
+     "SELECT a.*, b.* FROM null_keys a FULL JOIN null_keys b ON a.c0 = b.c0"),
+    ("x53_count_after_hash_join", "count (*) per year of an inner hash join", sort(hashjoin(scan(S), scan(E), "0", "0", "INNER"), "2", "COUNT"), "0",
+     "SELECT s.c2, count(*) FROM big_students s JOIN big_enrollment e ON s.c0 = e.c0 GROUP BY s.c2"),
+    ("x54_big_q4_hash_joins", "the two-join query over 100,000-row tables as two hash joins",
+     hashjoin(hashjoin(scan(S), scan(E), "0", "0", "INNER"), scan("data/courses.tsv"), "4", "0", "INNER"), "",
+     "SELECT s.*, e.*, c.* FROM big_students s JOIN big_enrollment e ON s.c0 = e.c0 JOIN courses c ON e.c1 = c.c0"),
+    ("x55_empty_hash_join", "left outer hash join with an empty right input", hashjoin(scan("data/left_set.tsv"), scan("data/empty.tsv"), "0", "0", "LEFT_OUTER"), "",
+     "SELECT l.*, e.* FROM left_set l LEFT JOIN empty e ON l.c0 = e.c0"),
 ]
 
 
