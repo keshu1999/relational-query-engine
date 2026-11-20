@@ -3,6 +3,7 @@
 #include "rqe/operator/sort.hpp"
 #include "rqe/operator/witness.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "common/file_helpers.hpp"
 #include "common/tamper_plan.hpp"
 #include "common/test_helpers.hpp"
 
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -113,10 +115,12 @@ std::vector<Row> many_keys(int count) {
 
 void test_correct_results_pass() {
     // A 16 KiB budget makes the in-sort grouping spill and merge, and the smaller witness filters are charged to the same budget.
-    ExecutionContext spilling{ExecutionOptions{16384, ".", 42, false}};
+    rqe::test::TemporaryDirectory directory;
+    ExecutionContext spilling{ExecutionOptions{16384, directory.path(), 42, false}};
     const auto groups = drain(*witnessed_sort_grouping(2000, std::nullopt, 0, 0, std::nullopt, 1024), spilling);
     require(groups == 41 && spilling.stats().bytes_written > 0,
             "spilled grouping produced the wrong number of groups or did not spill");
+    require(std::filesystem::is_empty(directory.path()), "spilled grouping left run files behind");
     ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
     require(drain(*witnessed_stream_distinct(), context) > 40, "in-stream distinct removed too much");
 
@@ -232,10 +236,15 @@ std::unique_ptr<Plan> rewritten_grouping(const std::vector<Aggregate>& requested
 }
 
 void test_high_bit_errors_are_detected() {
-    // Modulo 2^64 an error of 2^63 in two groups cancels for about half of all key pairs, so these all passed before sums were also kept exactly and modulo a prime.
+    // Modulo 2^64 an error of 2^63 in two groups cancels for about half of all key pairs.
+    // These all passed before sums were also kept exactly and modulo a prime.
     ExecutionContext context{ExecutionOptions{1 << 20, ".", 42, false}};
     const std::int64_t sign = std::numeric_limits<std::int64_t>::min();
-    for (const auto& aggregate : {Aggregate::sum(1, "s"), Aggregate::count_rows("n"), Aggregate::count(1, "c")}) {
+    // A count with its sign bit flipped is negative, which the range check catches before the sums are compared.
+    const std::vector<std::pair<Aggregate, const char*>> cases{{Aggregate::sum(1, "s"), "aggregate values"},
+                                                               {Aggregate::count_rows("n"), "COUNT is outside"},
+                                                               {Aggregate::count(1, "c"), "COUNT is outside"}};
+    for (const auto& [aggregate, reason] : cases) {
         require(drain(*rewritten_grouping({aggregate}, [](std::size_t, Row&) {}), context) == 20,
                 "a correct grouping was rejected");
         for (std::size_t a = 0; a < 20; a++) {
@@ -245,8 +254,7 @@ void test_high_bit_errors_are_detected() {
                         row.set_value(1, Value{std::get<std::int64_t>(row.value(1).storage()) ^ sign});
                     }
                 };
-                require_throws<std::runtime_error>([&] { (void)drain(*rewritten_grouping({aggregate}, flip), context); },
-                                                   "sign bits flipped in two groups were accepted");
+                require_detected(*rewritten_grouping({aggregate}, flip), context, reason);
             }
         }
     }
@@ -267,7 +275,8 @@ void test_high_bit_errors_are_detected() {
             auto plan = std::make_unique<RewritePlan>(std::make_unique<InStreamPlan>(std::move(input), key, grouping),
                                                       replace_all(sum ? sign : sign + 1));
             WitnessPlan output{std::move(plan), state, WitnessCheck::grouping(key, grouping.aggregates)};
-            require_throws<std::runtime_error>([&] { (void)drain(output, context); }, "a high-bit forgery was accepted");
+            // A forged count also leaves the range its group allows, which the witness checks first.
+            require_detected(output, context, sum ? "aggregate values" : "COUNT is outside");
         }
     }
     require(context.memory().used_bytes() == 0, "rejected groupings leaked witness memory");
@@ -340,8 +349,8 @@ void test_streamed_groups_are_checked_exactly() {
         }
     };
     require_detected(*streamed_plan(Grouping::distinct(), true, second_row), context, "first row");
-    require_throws<std::runtime_error>([&] { (void)drain(*streamed_plan(aggregates, false, [](std::size_t, Row&) {}), context); },
-                                       "a streamed witness accepted a sort that emits after reading all its input");
+    // A sort reads all its input before emitting, so a streamed witness above it sees groups held after their input ended.
+    require_detected(*streamed_plan(aggregates, false, [](std::size_t, Row&) {}), context, "held a finished group");
     require(context.memory().used_bytes() == 0, "streamed witness state leaked memory");
 }
 

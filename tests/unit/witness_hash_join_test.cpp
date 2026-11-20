@@ -4,10 +4,12 @@
 #include "rqe/operator/witness.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "common/execution_helpers.hpp"
+#include "common/join_tuples.hpp"
 #include "common/file_helpers.hpp"
 #include "common/tamper_plan.hpp"
 #include "common/test_helpers.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -30,10 +32,7 @@ using rqe::test::require;
 using rqe::test::require_detected;
 using rqe::test::require_throws;
 
-struct Tuple {
-    std::optional<std::int64_t> key;
-    std::string text;
-};
+using rqe::test::Tuple;
 
 std::unique_ptr<Plan> scan(const std::vector<Tuple>& tuples, const char* text_name) {
     std::vector<Row> rows;
@@ -122,8 +121,12 @@ void test_correct_joins_pass() {
             rqe::test::TemporaryDirectory directory;
             ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
             ExecutionContext plain{ExecutionOptions{budget, directory.path(), 42, false}};
-            require(drain(*witnessed(fixture, mode), context) == drain(*join(fixture, mode, nullptr), plain),
-                    "the witness changed the join result");
+            // The witness's spool shares the budget, so the join may partition differently and emit rows in another order.
+            auto witnessed_rows = rqe::test::rendered(*witnessed(fixture, mode), context);
+            auto plain_rows = rqe::test::rendered(*join(fixture, mode, nullptr), plain);
+            std::sort(witnessed_rows.begin(), witnessed_rows.end());
+            std::sort(plain_rows.begin(), plain_rows.end());
+            require(witnessed_rows == plain_rows, "the witness changed the join result");
             require(context.memory().used_bytes() == 0, "unordered join witness leaked memory");
             require(context.memory().peak_bytes() <= budget, "witnessed hash join exceeded its budget");
             require(std::filesystem::is_empty(directory.path()), "unordered join witness left its spool behind");
@@ -173,7 +176,7 @@ void test_spilled_corruptions_are_detected() {
     using Action = TamperPlan::Action;
     for (const auto& [mode, corruption] : std::vector<std::pair<MergeJoinMode, Corruption>>{
              {MergeJoinMode::Inner, {Action::Drop, 5000, 0, std::nullopt, "joined pairs"}},
-             {MergeJoinMode::FullOuter, {Action::Replace, 7000, 1, Value{"forged"}, ""}},
+             {MergeJoinMode::FullOuter, {Action::Replace, 7000, 1, Value{"forged"}, "do not match the inputs"}},
              {MergeJoinMode::RightAnti, {Action::Duplicate, 10, 0, std::nullopt, "semi or anti"}}}) {
         rqe::test::TemporaryDirectory directory;
         ExecutionContext context{ExecutionOptions{32768, directory.path(), 42, false}};
@@ -227,6 +230,37 @@ void test_full_outer_all_null_rows() {
     }), context, "unmatched rows");
 }
 
+// All-NULL padded rows are reconciled only by count, so dropping or duplicating one must still fail.
+void test_all_null_rows_are_counted() {
+    Schema pair{{{"k", DataType::Int64, true}, {"v", DataType::String, true}}};
+    const Row all_null{{Value::null(DataType::Int64), Value::null(DataType::String)}};
+    const std::vector<Row> left{Row{{Value{1}, Value{"a"}}}, all_null};
+    const std::vector<Row> right{Row{{Value{1}, Value{"x"}}}, all_null};
+    ExecutionContext plain{ExecutionOptions{65536, ".", 42, false}};
+    const HashJoinPlan unwitnessed{std::make_unique<ScanPlan>(pair, left), std::make_unique<ScanPlan>(pair, right), key, key,
+                                   MergeJoinMode::FullOuter};
+    const auto rows = rqe::test::execute(unwitnessed, plain);
+    std::size_t index = rows.size();
+    for (std::size_t i = 0; i < rows.size() && index == rows.size(); i++) {
+        if (rows[i].value(0).is_null() && rows[i].value(1).is_null() && rows[i].value(2).is_null() &&
+            rows[i].value(3).is_null()) {
+            index = i;
+        }
+    }
+    require(index < rows.size(), "the fixture has no all-NULL output row");
+    for (const auto action : {TamperPlan::Action::Drop, TamperPlan::Action::Duplicate}) {
+        auto state = std::make_shared<WitnessState>();
+        std::unique_ptr<Plan> plan = std::make_unique<HashJoinPlan>(
+            std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(pair, left), state, WitnessRole::Input),
+            std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(pair, right), state, WitnessRole::RightInput), key,
+            key, MergeJoinMode::FullOuter);
+        plan = std::make_unique<TamperPlan>(std::move(plan), action, index);
+        const WitnessPlan witnessed{std::move(plan), state, WitnessCheck::unordered_join(MergeJoinMode::FullOuter, key, key)};
+        ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+        require_detected(witnessed, context, "unmatched rows");
+    }
+}
+
 // A sort above the witnessed join holds nearly all memory when the join ends, so the witness sorts its spool in the share it held back.
 // Below 64 KiB a sort above any join runs out of memory, as it does above a merge join of sorted inputs.
 void test_verifies_under_a_sort_holding_memory() {
@@ -273,6 +307,7 @@ int main() {
         {"spilled corruptions are detected", test_spilled_corruptions_are_detected},
         {"re-pairing within a group is detected", test_repairing_within_a_group_is_detected},
         {"full outer all-NULL rows", test_full_outer_all_null_rows},
+        {"all-NULL rows are counted", test_all_null_rows_are_counted},
         {"verifies under a sort holding memory", test_verifies_under_a_sort_holding_memory},
         {"missing right witness is reported", test_missing_right_witness_is_reported},
         {"validation", test_validation},

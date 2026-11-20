@@ -66,8 +66,9 @@ struct ReadAheadMetrics {
 class ReadAhead {
 public:
     // Splits the memory planned for inputs buffers of planned_buffer_bytes into one smaller buffer per input and spare_buffers spares.
-    // The buffers, their allocation headers and this object's bookkeeping stay within that plan, and the spares and bookkeeping are charged to the context budget.
-    // Throws invalid_argument when the split leaves no buffer, and the schema and key must outlive this object, whose readers must all close before it is destroyed.
+    // The buffers, their headers, and this object's bookkeeping stay within that plan, and the spares and bookkeeping are charged to the budget.
+    // Throws invalid_argument when the split leaves no buffer.
+    // The schema and key must outlive this object, whose readers must all close before it is destroyed.
     ReadAhead(const Schema& schema, const SortKey& key, ExecutionContext& context,
               std::size_t inputs, std::size_t planned_buffer_bytes, std::size_t spare_buffers);
     ~ReadAhead();

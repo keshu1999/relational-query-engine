@@ -5,6 +5,7 @@
 #include "common/tamper_plan.hpp"
 #include "common/test_helpers.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -60,6 +61,23 @@ void test_reorders_and_repeats_columns() {
     require(context.memory().used_bytes() == 0, "projection leaked memory");
 }
 
+// An empty input projects to no rows, and a single row keeps every chosen value.
+void test_empty_and_single_row_inputs() {
+    ExecutionContext context{ExecutionOptions{1 << 20, ".", 42, false}};
+    const ProjectPlan empty{std::make_unique<ScanPlan>(schema(), std::vector<Row>{}), {1}};
+    require(rqe::test::drain(empty, context) == 0, "an empty input produced rows");
+    const ProjectPlan single{std::make_unique<ScanPlan>(schema(), std::vector<Row>{rows()[1]}), {2, 0}};
+    auto iterator = single.make_iterator(context);
+    iterator->open();
+    Row output;
+    require(iterator->next(output) && output.value(0).is_null() && std::get<std::int64_t>(output.value(1).storage()) == 2,
+            "a single row lost its projected values");
+    require(!iterator->next(output), "a single row was projected twice");
+    iterator->close();
+    output = Row{};
+    require(context.memory().used_bytes() == 0, "projection leaked memory");
+}
+
 void test_validation_and_lifecycle() {
     require_throws<std::invalid_argument>([] { ProjectPlan plan{scan(), {}}; }, "an empty projection was accepted");
     require_throws<std::invalid_argument>([] { ProjectPlan plan{scan(), {3}}; }, "an out-of-range column was accepted");
@@ -92,6 +110,12 @@ void test_witness_checks_projected_rows() {
         rqe::test::require_detected(*witnessed({1, 0}, action), context, "chosen columns");
     }
     rqe::test::require_detected(*witnessed({1, 0}, Action::Replace, Value{"forged"}), context, "chosen columns");
+    // Columns of one type emitted in the wrong order keep every value but still differ from the chosen columns.
+    auto state = std::make_shared<WitnessState>();
+    auto input = std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema(), rows()), state, WitnessRole::Input);
+    const WitnessPlan reordered{std::make_unique<ProjectPlan>(std::move(input), std::vector<std::size_t>{2, 0}), state,
+                                WitnessCheck::projection({0, 2})};
+    rqe::test::require_detected(reordered, context, "chosen columns");
     require_throws<std::invalid_argument>([] {
         auto state = std::make_shared<WitnessState>();
         WitnessPlan plan{std::make_unique<ProjectPlan>(scan(), std::vector<std::size_t>{0}), state,
@@ -105,6 +129,7 @@ void test_witness_checks_projected_rows() {
 int main() {
     return rqe::test::run_tests({
         {"reorders and repeats columns", test_reorders_and_repeats_columns},
+        {"empty and single-row inputs", test_empty_and_single_row_inputs},
         {"validation and lifecycle", test_validation_and_lifecycle},
         {"witness checks projected rows", test_witness_checks_projected_rows},
     });

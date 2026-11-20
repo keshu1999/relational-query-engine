@@ -3,6 +3,7 @@
 #include "rqe/storage/result_writer.hpp"
 #include "rqe/storage/temp_run_file.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -85,18 +86,56 @@ void append_header(Text& out, const Schema& schema, const CsvOptions& options) {
         error ? std::error_code{error, std::generic_category()} : std::make_error_code(std::errc::io_error));
 }
 
-// Formats the plan's rows into a budgeted buffer and hands each full buffer to the sink.
+using Sink = std::function<void(std::string_view)>;
+
+// A budgeted buffer that hands its bytes to the sink each time it fills, so a record longer than the buffer never makes it grow.
+class SinkBuffer {
+public:
+    SinkBuffer(std::size_t capacity, MemoryBudget& memory, const Sink& sink)
+        : bytes_(BudgetAllocator<char>{memory}), capacity_(capacity), sink_(sink) {
+        bytes_.reserve(capacity_);
+    }
+
+    void push_back(char c) {
+        if (bytes_.size() == capacity_) {
+            flush();
+        }
+        bytes_.push_back(c);
+    }
+
+    void append(const char* data, std::size_t size) {
+        while (size > 0) {
+            if (bytes_.size() == capacity_) {
+                flush();
+            }
+            const std::size_t part = std::min(size, capacity_ - bytes_.size());
+            bytes_.append(data, part);
+            data += part;
+            size -= part;
+        }
+    }
+
+    void flush() {
+        if (!bytes_.empty()) {
+            sink_({bytes_.data(), bytes_.size()});
+            bytes_.clear();
+        }
+    }
+
+private:
+    ValueString bytes_;
+    std::size_t capacity_;
+    const Sink& sink_;
+};
+
+// Formats the plan's rows into a budgeted buffer of buffer_bytes and hands each full buffer to the sink.
+// A failure still hands over the rows formatted before it, so a stream shows every row up to the failure.
 std::uint64_t stream_csv(const Plan& plan, ExecutionContext& context, const CsvOptions& options,
-                         std::size_t buffer_bytes, const std::function<void(std::string_view)>& sink) {
+                         std::size_t buffer_bytes, const Sink& sink) {
     if (buffer_bytes == 0) {
         throw std::invalid_argument("CSV writer requires a positive buffer size");
     }
-    ValueString buffer{BudgetAllocator<char>{context.memory()}};
-    buffer.reserve(buffer_bytes);
-    const auto flush = [&] {
-        sink({buffer.data(), buffer.size()});
-        buffer.clear();
-    };
+    SinkBuffer buffer{buffer_bytes, context.memory(), sink};
     if (options.header) {
         append_header(buffer, plan.schema(), options);
         buffer.push_back('\n');
@@ -113,9 +152,6 @@ std::uint64_t stream_csv(const Plan& plan, ExecutionContext& context, const CsvO
             append_record(buffer, row, options);
             buffer.push_back('\n');
             rows++;
-            if (buffer.size() >= buffer_bytes) {
-                flush();
-            }
         }
         iterator->close();
     } catch (...) {
@@ -124,9 +160,14 @@ std::uint64_t stream_csv(const Plan& plan, ExecutionContext& context, const CsvO
         } catch (...) {
             // Preserve the original execution failure.
         }
+        try {
+            buffer.flush();
+        } catch (...) {
+            // The sink failing again must not replace the original failure.
+        }
         throw;
     }
-    flush();
+    buffer.flush();
     return rows;
 }
 

@@ -4,6 +4,7 @@
 #include "rqe/execution/execution_context.hpp"
 #include "common/execution_helpers.hpp"
 #include "common/file_helpers.hpp"
+#include "common/join_tuples.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
@@ -21,52 +22,20 @@ namespace {
 
 using namespace rqe;
 using rqe::test::execute;
+using rqe::test::describe;
 using rqe::test::require;
+using rqe::test::require_closed_after_failure;
+using rqe::test::to_row;
+using rqe::test::Tuple;
+using rqe::test::tuple_schema;
 using rqe::test::require_throws;
-
-struct Tuple {
-    std::optional<std::int64_t> key;
-    std::string text;
-};
-
-Schema schema(const char* text_name) {
-    return Schema{{{"k", DataType::Int64, true}, {text_name, DataType::String}}};
-}
-
-Row to_row(const Tuple& tuple) {
-    return Row{{tuple.key ? Value{*tuple.key} : Value::null(DataType::Int64), Value{tuple.text}}};
-}
 
 std::unique_ptr<Plan> sorted(const std::vector<Tuple>& tuples, const char* text_name, const SortKey& key) {
     std::vector<Row> rows;
     for (const auto& tuple : tuples) {
         rows.push_back(to_row(tuple));
     }
-    return std::make_unique<SortPlan>(std::make_unique<ScanPlan>(schema(text_name), std::move(rows)), key);
-}
-
-// A canonical rendering, so results compare as multisets regardless of emission order.
-std::string describe(const Row& row) {
-    std::string text;
-    for (std::size_t i = 0; i < row.column_count(); i++) {
-        const auto& value = row.value(i);
-        if (value.is_null()) {
-            text += "NULL|";
-        } else if (const auto* integer = std::get_if<std::int64_t>(&value.storage())) {
-            text += std::to_string(*integer) + "|";
-        } else {
-            const auto& string = std::get<ValueString>(value.storage());
-            text += std::string{string.data(), string.size()} + "|";
-        }
-    }
-    return text;
-}
-
-std::string describe(const std::optional<Tuple>& tuple) {
-    if (!tuple) {
-        return "NULL|NULL|";
-    }
-    return (tuple->key ? std::to_string(*tuple->key) : std::string{"NULL"}) + "|" + tuple->text + "|";
+    return std::make_unique<SortPlan>(std::make_unique<ScanPlan>(tuple_schema(text_name), std::move(rows)), key);
 }
 
 bool sql_equal(const Tuple& left, const Tuple& right) {
@@ -140,11 +109,16 @@ std::vector<std::string> set_oracle(const std::vector<Tuple>& left, const std::v
     return result;
 }
 
+// Streams the join, so a result larger than the budget never sits in it, and returns its rows in a canonical order.
 std::vector<std::string> run(const MergeJoinPlan& plan, ExecutionContext& context) {
     std::vector<std::string> rows;
-    for (const auto& row : execute(plan, context)) {
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row row;
+    while (iterator->next(row)) {
         rows.push_back(describe(row));
     }
+    iterator->close();
     std::sort(rows.begin(), rows.end());
     return rows;
 }
@@ -282,30 +256,74 @@ void test_many_to_many_group_spills_within_budget() {
     require(std::filesystem::is_empty(directory.path()), "spilled merge join left run files behind");
 }
 
+// One row facing a group of many on the other side, in either direction, pairs with each of them once, in memory and spilled.
+void test_one_row_against_many() {
+    std::vector<Tuple> many;
+    for (int i = 0; i < 400; i++) {
+        many.push_back({i < 300 ? 5 : 6 + i % 3, std::string(100, 'm') + std::to_string(i)});
+    }
+    const SortKey key{KeyColumn{0}};
+    for (const Tuple& one : {Tuple{5, "one"}, Tuple{4, "none"}, Tuple{std::nullopt, "null"}}) {
+        for (const std::size_t budget : {std::size_t{1 << 20}, std::size_t{32768}}) {
+            for (const auto mode : join_modes) {
+                rqe::test::TemporaryDirectory directory;
+                ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
+                MergeJoinPlan one_by_many{sorted({one}, "lv", key), sorted(many, "rv", key), key, key, mode};
+                require(run(one_by_many, context) == join_oracle({one}, many, mode), "one row against many joined wrongly");
+                MergeJoinPlan many_by_one{sorted(many, "lv", key), sorted({one}, "rv", key), key, key, mode};
+                require(run(many_by_one, context) == join_oracle(many, {one}, mode), "many rows against one joined wrongly");
+                require(context.memory().used_bytes() == 0 && std::filesystem::is_empty(directory.path()),
+                        "a one-to-many join leaked memory or run files");
+            }
+        }
+    }
+}
+
+// With an eighth of the budget and a little more free, as when sorts and an output buffer hold the rest, small key groups stay in memory.
+// Reserving full-size spill buffers ahead used to send each of these two-row groups to its own run file.
+void test_small_groups_stay_in_memory_when_memory_is_short() {
+    rqe::test::TemporaryDirectory directory;
+    std::vector<Tuple> left;
+    std::vector<Tuple> right;
+    for (int i = 0; i < 200; i++) {
+        left.push_back({i % 100, "l" + std::to_string(i)});
+        right.push_back({i % 100, "r" + std::to_string(i)});
+    }
+    const SortKey key{KeyColumn{0}};
+    MergeJoinPlan plan{sorted(left, "lv", key), sorted(right, "rv", key), key, key, MergeJoinMode::Inner};
+    ExecutionContext context{ExecutionOptions{1024 * 1024, directory.path(), 42, false}};
+    const std::size_t limit = context.memory().limit_bytes();
+    auto held_elsewhere = context.memory().reserve(limit - limit / 8 - 100 * 1024);
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row row;
+    std::size_t rows = 0;
+    while (iterator->next(row)) {
+        rows++;
+    }
+    iterator->close();
+    row = Row{};
+    require(rows == 400, "the join lost or duplicated pairs");
+    require(context.stats().bytes_written == 0, "small key groups were written to run files while they fit in memory");
+    held_elsewhere.reset();
+    require(context.memory().used_bytes() == 0 && std::filesystem::is_empty(directory.path()),
+            "the join leaked memory or run files");
+}
+
 void test_unsorted_input_is_rejected() {
     ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
     const SortKey key{KeyColumn{0}};
-    auto unsorted = std::make_unique<ScanPlan>(schema("lv"), std::vector<Row>{to_row({3, "a"}), to_row({1, "b"})});
+    auto unsorted = std::make_unique<ScanPlan>(tuple_schema("lv"), std::vector<Row>{to_row({3, "a"}), to_row({1, "b"})});
     MergeJoinPlan plan{std::move(unsorted), sorted({{1, "x"}, {3, "y"}}, "rv", key), key, key, MergeJoinMode::Inner};
     require_throws<std::logic_error>([&] { (void)execute(plan, context); }, "unsorted left input was accepted");
     require(context.memory().used_bytes() == 0, "rejected join leaked memory");
 }
 
 // After a failure the iterator must refuse to continue until it is closed, rather than emit rows from partial state.
-void require_closed_after_failure(Iterator& iterator, const char* message) {
-    Row row;
-    try {
-        (void)iterator.next(row);
-        throw std::runtime_error("a further next() succeeded after a failure");
-    } catch (const std::logic_error& error) {
-        require(std::string{error.what()}.find("must be closed") != std::string::npos, message);
-    }
-}
-
 void test_failure_requires_close() {
     ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
     const SortKey key{KeyColumn{0}};
-    auto unsorted = std::make_unique<ScanPlan>(schema("lv"), std::vector<Row>{to_row({2, "a"}), to_row({1, "b"}),
+    auto unsorted = std::make_unique<ScanPlan>(tuple_schema("lv"), std::vector<Row>{to_row({2, "a"}), to_row({1, "b"}),
                                                                              to_row({3, "c"})});
     MergeJoinPlan plan{std::move(unsorted), sorted({{3, "x"}}, "rv", key), key, key, MergeJoinMode::FullOuter};
     auto iterator = plan.make_iterator(context);
@@ -339,6 +357,17 @@ void test_validation() {
     require_throws<std::invalid_argument>([&] {
         MergeJoinPlan plan{sorted({}, "lv", key), sorted({}, "rv", key), key, key, MergeJoinMode::Union};
     }, "set operation keyed on part of the row accepted");
+    // Inputs of different widths are reported as such, not as keys of different lengths.
+    try {
+        const Schema narrow{{{"k", DataType::Int64, true}}};
+        MergeJoinPlan plan{sorted({}, "lv", SortKey{KeyColumn{0}, KeyColumn{1}}),
+                           std::make_unique<ScanPlan>(narrow, std::vector<Row>{}), SortKey{KeyColumn{0}, KeyColumn{1}}, key,
+                           MergeJoinMode::Union};
+        throw std::runtime_error("a union of inputs with different widths was accepted");
+    } catch (const std::invalid_argument& error) {
+        require(std::string{error.what()}.find("same number of columns") != std::string::npos,
+                "a union of inputs with different widths was rejected for the wrong reason");
+    }
 }
 
 void test_lifecycle() {
@@ -378,6 +407,8 @@ int main() {
         {"set operations match the oracle", test_set_operations_match_the_oracle},
         {"output follows key order", test_output_follows_key_order},
         {"many-to-many group spills within budget", test_many_to_many_group_spills_within_budget},
+        {"one row against many", test_one_row_against_many},
+        {"small groups stay in memory when memory is short", test_small_groups_stay_in_memory_when_memory_is_short},
         {"unsorted input is rejected", test_unsorted_input_is_rejected},
         {"failure requires close", test_failure_requires_close},
         {"validation", test_validation},

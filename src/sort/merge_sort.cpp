@@ -317,7 +317,8 @@ std::size_t stable_merge_sort_impl(RowVector& rows, std::size_t count, const Row
     OffsetVector offset_scratch(codes ? count : 0, codes ? codes->get_allocator() : typename OffsetVector::allocator_type{});
     Offsets<OffsetVector> offsets{codes, codes ? &offset_scratch : nullptr};
 
-    // The scan stops once stretches outnumber one per 64 rows (between 2 and 64), about two comparisons per stretch on random keys, and the ordinary merge sort runs.
+    // The scan stops once stretches outnumber one per 64 rows, and never more than 64, at about two comparisons per stretch on random keys.
+    // The ordinary merge sort then runs.
     RunEnds ends{};
     const std::size_t limit = std::clamp<std::size_t>(count / 64, 2, max_natural_runs);
     if (const std::size_t runs = find_natural_runs(rows, count, comparator, ends, limit, offsets); runs > 0) {

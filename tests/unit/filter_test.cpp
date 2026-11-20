@@ -2,7 +2,10 @@
 #include "rqe/operator/scan.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/expression/condition.hpp"
 #include "common/test_helpers.hpp"
+
+#include <limits>
 
 #include <cstdint>
 #include <memory>
@@ -88,6 +91,18 @@ void test_filtering_and_sql_null_semantics() {
     require(context.memory().used_bytes() == 0, "filter leaked after close");
 }
 
+// Column equality agrees with conditions on the values that compare equal without being identical.
+void test_equality_matches_conditions() {
+    const Schema reals{{{"x", DataType::Double}}};
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const auto& [literal, value] : std::vector<std::pair<double, double>>{{nan, -nan}, {0.0, -0.0}, {1.5, 2.5}}) {
+        const Row row{{Value{value}}};
+        const bool expected = Condition::compare(reals, 0, Comparison::Equal, Value{literal}).predicate()(row);
+        require(column_equals(0, Value{literal}, reals)(row) == expected, "column equality disagreed with a condition");
+    }
+    require(column_equals(0, Value{nan}, reals)(Row{{Value{nan}}}), "NaN did not equal NaN as conditions and sorts have it");
+}
+
 void test_lifecycle_and_plan_lifetime() {
     ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
     auto iterator = [&] {
@@ -134,6 +149,7 @@ int main() {
     return rqe::test::run_tests({
         {"validation", test_validation},
         {"filtering and SQL NULL semantics", test_filtering_and_sql_null_semantics},
+        {"equality matches conditions", test_equality_matches_conditions},
         {"lifecycle and plan lifetime", test_lifecycle_and_plan_lifetime},
         {"predicate failure propagates", test_predicate_failure_propagates},
     });

@@ -1,4 +1,5 @@
 #include "rqe/storage/temp_run_file.hpp"
+#include "rqe/execution/memory_budget.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -40,6 +41,16 @@ std::error_code file_error(int error) {
                       : std::make_error_code(std::errc::io_error);
 }
 
+}
+
+std::size_t path_charge_bytes(std::size_t path_length) noexcept {
+    return path_length + 1 + allocation_slack_bytes;
+}
+
+std::size_t resolved_directory_length(const std::filesystem::path& directory) {
+    std::error_code error;
+    const auto resolved = std::filesystem::weakly_canonical(directory, error);
+    return (error ? std::filesystem::absolute(directory) : resolved).native().size();
 }
 
 std::size_t open_run_file_limit() {

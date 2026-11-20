@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <cstdint>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/resource.h>
 #endif
 #include <filesystem>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <new>
@@ -533,7 +535,8 @@ CodingRun run_with_coding(const std::vector<Row>& input, const Schema& schema, c
 }
 
 // One of the coding test's input shapes.
-// Shapes 0 to 3 mix ties and order, 4 and 5 rise or fall strictly and then repeat the same keys shuffled, 6 and 7 rise or fall with each key seven times, and 8 rises with each key three times.
+// Shapes 0 to 3 mix ties and order, and 4 and 5 rise or fall strictly and then repeat the same keys shuffled.
+// Shapes 6 and 7 rise or fall with each key seven times, and 8 rises with each key three times.
 std::vector<Row> coding_input(int shape, std::int64_t rows) {
     const char* texts[] = {"x", "xy", "y"};
     // Under b descending with NULLs first, each a's four rows rise as NULL, y, xy, x.
@@ -1004,8 +1007,22 @@ void test_release_under_symlinked_directory() {
 }
 
 #if !defined(_WIN32)
+// Descriptors this process already holds beyond standard input, output, and error, which a lowered limit must leave room for.
+std::size_t inherited_descriptors() {
+    std::size_t open = 0;
+    for (int descriptor = 3; descriptor < 1024; descriptor++) {
+        open += fcntl(descriptor, F_GETFD) != -1 ? 1 : 0;
+    }
+    return open;
+}
+
 // Lowers the open-file limit after a sort has already run, so the cap must be read again, and resident rows must not count as a file.
+// A process that inherited more descriptors than the sort's reserve of 16 leaves would run out of files, so it skips the check.
 void test_descriptor_limit_is_read_per_sort() {
+    if (const std::size_t inherited = inherited_descriptors(); inherited > 8) {
+        std::cerr << "skipped: " << inherited << " inherited descriptors leave too few under a limit of 32\n";
+        return;
+    }
     rqe::test::TemporaryDirectory directory;
     const std::size_t budget = 262144;
     const std::int64_t fit = largest_in_memory(budget, directory.path());

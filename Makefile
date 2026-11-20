@@ -168,7 +168,8 @@ help:
 	  'make query-5      Run count(A) group by B, in-stream and in-sort' \
 	  'make query-6      Run count(distinct A) group by B, in-stream and in-sort' \
 	  'make test         Run all tests' \
-	  'make clean        Remove every build directory and the driver link, then configure BUILD_DIR again so compile_commands.json stays current' \
+	  'make configure    Configure BUILD_DIR without building' \
+	  'make clean        Remove CMake build trees and the driver link, then configure BUILD_DIR again so compile_commands.json stays current' \
 	  'make test-unit    Run unit tests' \
 	  'make test-sort    Run comparator, merge-sort, loser-tree, Sort, and sort driver tests' \
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
@@ -177,7 +178,6 @@ help:
 	  'make test-boundaries Run every operator through its witnesses over the boundary-input matrix' \
 	  'make test-queries Run the six query plan tests and the query driver checks' \
 	  'make test-query-N Run query N'"'"'s own test file (N = 1 to 6)' \
-	  'make test-storage Run codec, run-file, scan, and result-writing tests' \
+	  'make test-storage Run codec, run-file, CSV, file-scan, read-ahead, and result-writing tests' \
 	  'make test-driver  Run driver CLI/output tests' \
-	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2 DRIVER_LINK=Test.exe' \
-	  'SQL parsing and storage tiers are not available yet.'
+	  'Options: BUILD_DIR=build BUILD_TYPE=Debug JOBS=2 DRIVER_LINK=Test.exe'

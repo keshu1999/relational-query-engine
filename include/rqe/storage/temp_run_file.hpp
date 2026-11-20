@@ -10,6 +10,13 @@ namespace rqe {
 // It reads the limit on each call, since a program may change it between executions.
 [[nodiscard]] std::size_t open_run_file_limit();
 
+// A run file's path string lives outside the budgeted allocators, so operators charge it separately at this size.
+[[nodiscard]] std::size_t path_charge_bytes(std::size_t path_length) noexcept;
+
+// The length of a directory's resolved path, under which run files are created, so a short symlink never makes their paths look cheaper.
+// A directory that cannot be resolved is estimated as given, since an operator that never spills needs no directory at all.
+[[nodiscard]] std::size_t resolved_directory_length(const std::filesystem::path& directory);
+
 // Owns one disposable file, never a user-selected result path or its directory.
 // Close all readers/writers before removing or destroying the owner.
 // Paths must not be externally renamed/replaced while owned.

@@ -63,14 +63,6 @@ rqe::SortKey sort_key(const std::vector<int>& columns, const rqe::Schema& schema
     return key;
 }
 
-rqe::SortKey every_column(const rqe::Schema& schema) {
-    rqe::SortKey key;
-    for (std::size_t column = 0; column < schema.column_count(); column++) {
-        key.emplace_back(column);
-    }
-    return key;
-}
-
 std::string text_of(const rqe::Value& value) {
     const auto& storage = value.storage();
     if (const auto* text = std::get_if<rqe::ValueString>(&storage)) {
@@ -334,32 +326,48 @@ public:
     }
 
     ~PlanRows() override {
-        try {
-            rows_->close();
-        } catch (...) {
-        }
+        finish();
     }
 
+    // A failure closes and destroys the engine's iterator before it propagates, since the kit drops an iterator whose next() throws without deleting it.
+    // That removes the run files and returns the memory the failed plan held.
     Record* next() override {
         if (done_) {
             return nullptr;
         }
-        rqe::Row row;
-        if (!rows_->next(row)) {
-            done_ = true;
-            rows_->close();
-            return nullptr;
+        try {
+            rqe::Row row;
+            if (!rows_->next(row)) {
+                done_ = true;
+                rows_->close();
+                rows_.reset();
+                return nullptr;
+            }
+            std::vector<std::optional<std::string>> values;
+            values.reserve(row.column_count());
+            for (std::size_t i = 0; i < row.column_count(); i++) {
+                const auto& value = row.value(i);
+                values.push_back(value.is_null() ? std::nullopt : std::optional<std::string>{text_of(value)});
+            }
+            return new Record(std::move(values));
+        } catch (...) {
+            finish();
+            throw;
         }
-        std::vector<std::optional<std::string>> values;
-        values.reserve(row.column_count());
-        for (std::size_t i = 0; i < row.column_count(); i++) {
-            const auto& value = row.value(i);
-            values.push_back(value.is_null() ? std::nullopt : std::optional<std::string>{text_of(value)});
-        }
-        return new Record(std::move(values));
     }
 
 private:
+    void finish() noexcept {
+        done_ = true;
+        if (rows_) {
+            try {
+                rows_->close();
+            } catch (...) {
+            }
+            rows_.reset();
+        }
+    }
+
     std::unique_ptr<rqe::ExecutionContext> context_;
     std::unique_ptr<rqe::Plan> plan_;
     std::unique_ptr<rqe::Iterator> rows_;
@@ -544,8 +552,10 @@ std::unique_ptr<rqe::Plan> MergeJoinPlan::build_witnessed() const { return make(
 std::unique_ptr<rqe::Plan> MergeJoinPlan::make(bool witnessed) const {
     auto left = left_->build();
     auto right = right_->build();
-    const rqe::SortKey left_key = set_ ? every_column(left->schema()) : sort_key(left_keys_, left->schema());
-    const rqe::SortKey right_key = set_ ? every_column(right->schema()) : sort_key(right_keys_, right->schema());
+    const rqe::SortKey left_key =
+        set_ ? rqe::every_column(left->schema().column_count()) : sort_key(left_keys_, left->schema());
+    const rqe::SortKey right_key =
+        set_ ? rqe::every_column(right->schema().column_count()) : sort_key(right_keys_, right->schema());
     rqe::queries::QueryOptions options = witnessed_options();
     options.witnessed = witnessed;
     return rqe::queries::witnessed_join(std::move(left), std::move(right), left_key, right_key,

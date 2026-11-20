@@ -52,7 +52,9 @@ struct PipelineSpec {
     std::string select;
 };
 
+// Whether a path names a CSV file, by a .csv or tab-separated .tsv extension in any case, and the delimiter that extension implies.
 [[nodiscard]] bool is_csv(const std::filesystem::path& path);
+[[nodiscard]] char csv_delimiter(const std::filesystem::path& path);
 
 [[nodiscard]] std::unique_ptr<Plan> make_source(const Source& source, std::size_t buffer_bytes);
 

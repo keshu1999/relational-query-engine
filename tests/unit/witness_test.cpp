@@ -22,6 +22,7 @@ namespace {
 using namespace rqe;
 using rqe::test::require;
 using rqe::test::require_throws;
+using rqe::test::require_throws_with;
 using rqe::test::check_row;
 
 std::unique_ptr<Plan> make_scan() {
@@ -66,7 +67,7 @@ void test_order_violation_preserves_output_and_requires_close() {
     iterator->open();
     require(iterator->next(row), "first row missing");
     const Row expected{{Value{2}}};
-    require_throws<std::runtime_error>([&] { (void)iterator->next(row); }, "out-of-order row accepted");
+    require_throws_with<std::runtime_error>([&] { (void)iterator->next(row); }, "out-of-order", "out-of-order row accepted");
     check_row(row, expected);
     require_throws<std::logic_error>([&] { (void)iterator->next(row); }, "failed witness continued");
     iterator->close();
@@ -443,8 +444,9 @@ void test_multiset_corruption_and_reorder() {
                         "reordered second row missing");
                 require(!iterator->next(row), "reordered multiset did not complete");
             } else {
-                require_throws<std::runtime_error>([&] { while (iterator->next(row)) {} },
-                                                  "corrupt or incomplete input passed verification");
+                const char* reason = corruption == Corruption::Partial ? "normal EOF" : "multiset verification";
+                require_throws_with<std::runtime_error>([&] { while (iterator->next(row)) {} }, reason,
+                                                        "corrupt or incomplete input passed verification");
                 require_throws<std::logic_error>([&] { (void)iterator->next(row); },
                                                  "failed verification continued");
             }
@@ -468,8 +470,8 @@ void test_multiset_detects_count_preserving_replacement() {
         require(iterator->next(output), "replacement changed output count");
         check_row(output, Row{{Value{2}}});
     }
-    require_throws<std::runtime_error>([&] { (void)iterator->next(output); },
-                                      "count-preserving replacement escaped multiset verification");
+    require_throws_with<std::runtime_error>([&] { (void)iterator->next(output); }, "multiset verification",
+                                           "count-preserving replacement escaped multiset verification");
     require_throws<std::logic_error>([&] { (void)iterator->next(output); },
                                      "failed replacement verification continued");
     iterator->close();
@@ -484,8 +486,8 @@ void test_multiset_requires_completed_input() {
     auto iterator = output.make_iterator(context);
     iterator->open();
     Row row;
-    require_throws<std::runtime_error>([&] { while (iterator->next(row)) {} },
-                                      "missing input witness passed verification");
+    require_throws_with<std::runtime_error>([&] { while (iterator->next(row)) {} }, "normal EOF",
+                                           "missing input witness passed verification");
     iterator->close();
 }
 
@@ -555,8 +557,8 @@ void test_multiset_detects_floating_bit_changes() {
         iterator->open();
         Row row;
         require(iterator->next(row), "modified floating row missing");
-        require_throws<std::runtime_error>([&] { (void)iterator->next(row); },
-                                          "floating representation change went undetected");
+        require_throws_with<std::runtime_error>([&] { (void)iterator->next(row); }, "multiset verification",
+                                               "floating representation change went undetected");
         iterator->close();
     }
 }

@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -31,6 +32,21 @@ void require_throws(Action&& action, const char* message)
     try {
         std::forward<Action>(action)();
     } catch (const Exception&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+// Like require_throws, but the error must also give the expected reason, so a failure for some other cause does not pass.
+template <typename Exception, typename Action>
+void require_throws_with(Action&& action, std::string_view reason, const char* message)
+{
+    try {
+        std::forward<Action>(action)();
+    } catch (const Exception& error) {
+        if (std::string_view{error.what()}.find(reason) == std::string_view::npos) {
+            throw std::runtime_error(std::string{message} + ", failing for another reason: " + error.what());
+        }
         return;
     }
     throw std::runtime_error(message);

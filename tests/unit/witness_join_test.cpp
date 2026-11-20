@@ -5,10 +5,12 @@
 #include "rqe/operator/witness.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "common/execution_helpers.hpp"
+#include "common/join_tuples.hpp"
 #include "common/file_helpers.hpp"
 #include "common/tamper_plan.hpp"
 #include "common/test_helpers.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -30,10 +32,7 @@ using rqe::test::require;
 using rqe::test::require_detected;
 using rqe::test::require_throws;
 
-struct Tuple {
-    std::optional<std::int64_t> key;
-    std::string text;
-};
+using rqe::test::Tuple;
 
 std::unique_ptr<Plan> sorted(const std::vector<Tuple>& tuples, const char* text_name, const SortKey& key) {
     std::vector<Row> rows;
@@ -130,7 +129,8 @@ void test_correct_joins_pass() {
         for (const auto mode : all_modes) {
             ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
             ExecutionContext plain{ExecutionOptions{1024 * 1024, ".", 42, false}};
-            require(drain(*witnessed_join(mode, key), context) == drain(*join(mode, key, nullptr), plain),
+            require(rqe::test::rendered(*witnessed_join(mode, key), context) ==
+                        rqe::test::rendered(*join(mode, key, nullptr), plain),
                     "the witness changed the join result");
             require(context.memory().used_bytes() == 0, "join witness leaked memory");
         }
@@ -252,6 +252,35 @@ void test_full_outer_all_null_rows() {
     }), context, "unmatched rows");
 }
 
+// An all-NULL padded row may come from either side, so the witness reconciles such rows by count, which only dropping or duplicating one can show.
+void test_all_null_rows_are_counted() {
+    Schema pair{{{"k", DataType::Int64, true}, {"v", DataType::String, true}}};
+    const Row all_null{{Value::null(DataType::Int64), Value::null(DataType::String)}};
+    const std::vector<Row> left{Row{{Value{1}, Value{"a"}}}, all_null};
+    const std::vector<Row> right{Row{{Value{1}, Value{"x"}}}, all_null};
+    const SortKey key{KeyColumn{0}};
+    ExecutionContext plain{ExecutionOptions{65536, ".", 42, false}};
+    const MergeJoinPlan unwitnessed{std::make_unique<ScanPlan>(pair, left), std::make_unique<ScanPlan>(pair, right), key, key,
+                                    MergeJoinMode::FullOuter};
+    const auto rows = rqe::test::execute(unwitnessed, plain);
+    const auto found = std::find_if(rows.begin(), rows.end(), [](const Row& row) {
+        return row.value(0).is_null() && row.value(1).is_null() && row.value(2).is_null() && row.value(3).is_null();
+    });
+    require(found != rows.end(), "the fixture has no all-NULL output row");
+    const auto index = static_cast<std::size_t>(found - rows.begin());
+    for (const auto action : {TamperPlan::Action::Drop, TamperPlan::Action::Duplicate}) {
+        auto state = std::make_shared<WitnessState>();
+        std::unique_ptr<Plan> plan = std::make_unique<MergeJoinPlan>(
+            std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(pair, left), state, WitnessRole::Input),
+            std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(pair, right), state, WitnessRole::RightInput), key,
+            key, MergeJoinMode::FullOuter);
+        plan = std::make_unique<TamperPlan>(std::move(plan), action, index);
+        const WitnessPlan witnessed{std::move(plan), state, WitnessCheck::join(MergeJoinMode::FullOuter, key, key)};
+        ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
+        require_detected(witnessed, context, "unmatched rows");
+    }
+}
+
 void test_skewed_keys_keep_the_witness_bounded() {
     // Two thousand keys below the other side's only key must be settled as unmatched while they stream, not queued.
     // Single-column rows let the set operations, whose keys must cover every column, share the fixture.
@@ -270,6 +299,32 @@ void test_skewed_keys_keep_the_witness_bounded() {
             require(context.memory().peak_bytes() <= 4096, "skewed join witness held completed groups in memory");
         }
     }
+}
+
+// A set operation row that keeps key order but is wrong for the operation fails: one from neither input, or one the operation excludes.
+void test_set_operation_forgeries_are_detected() {
+    const Schema schema{{{"k", DataType::Int64, true}, {"v", DataType::String}}};
+    const SortKey key{KeyColumn{0}, KeyColumn{1}};
+    const std::vector<Row> left{Row{{Value{1}, Value{"a"}}}, Row{{Value{3}, Value{"c"}}}};
+    const std::vector<Row> right{Row{{Value{2}, Value{"b"}}}, Row{{Value{3}, Value{"c"}}}};
+    const auto forged = [&](MergeJoinMode mode, std::size_t index, std::int64_t k, std::string v) {
+        auto state = std::make_shared<WitnessState>();
+        std::unique_ptr<Plan> plan = std::make_unique<MergeJoinPlan>(
+            std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, left), state, WitnessRole::Input),
+            std::make_unique<WitnessPlan>(std::make_unique<ScanPlan>(schema, right), state, WitnessRole::RightInput), key,
+            key, mode);
+        plan = std::make_unique<rqe::test::RewritePlan>(std::move(plan), [index, k, v](std::size_t i, Row& row) {
+            if (i == index) {
+                row = Row{{Value{k}, Value{v}}};
+            }
+        });
+        return std::make_unique<WitnessPlan>(std::move(plan), state, WitnessCheck::join(mode, key, key));
+    };
+    ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
+    require_detected(*forged(MergeJoinMode::Union, 1, 2, "z"), context, "set operation");
+    require_detected(*forged(MergeJoinMode::Except, 0, 3, "c"), context, "set operation");
+    require_detected(*forged(MergeJoinMode::Intersect, 0, 1, "a"), context, "set operation");
+    require(context.memory().used_bytes() == 0, "set operation verification leaked memory");
 }
 
 void test_missing_right_witness_is_reported() {
@@ -300,6 +355,8 @@ void test_filter_witness() {
                      "qualifying input rows");
     require_detected(*witnessed_filter(Corruption{Action::Replace, 0, 1, Value{"forged"}, ""}), context,
                      "qualifying input rows");
+    require_detected(*witnessed_filter(Corruption{Action::Duplicate, 0, 0, std::nullopt, ""}), context,
+                     "qualifying input rows");
     require_detected(*witnessed_filter(Corruption{Action::Replace, 0, 0, Value{std::int64_t{4}}, ""}), context,
                      "fails the filter predicate");
     require(context.memory().used_bytes() == 0, "filter witness leaked memory");
@@ -329,6 +386,8 @@ int main() {
         {"join corruptions are detected", test_join_corruptions_are_detected},
         {"re-pairing within a group is detected", test_repairing_within_a_group_is_detected},
         {"full outer all-NULL rows", test_full_outer_all_null_rows},
+        {"all-NULL rows are counted", test_all_null_rows_are_counted},
+        {"set operation forgeries are detected", test_set_operation_forgeries_are_detected},
         {"skewed keys keep the witness bounded", test_skewed_keys_keep_the_witness_bounded},
         {"missing right witness is reported", test_missing_right_witness_is_reported},
         {"filter witness", test_filter_witness},

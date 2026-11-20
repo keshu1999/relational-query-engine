@@ -2,6 +2,7 @@
 #include "rqe/execution/execution_context.hpp"
 #include "rqe/operator/scan.hpp"
 #include "rqe/storage/csv.hpp"
+#include "common/failing_plan.hpp"
 #include "common/file_helpers.hpp"
 #include "common/test_helpers.hpp"
 
@@ -98,6 +99,7 @@ std::vector<Row> tricky_rows() {
         Row{{Value{std::numeric_limits<std::int64_t>::min()}, Value{" spaces "},
              Value{std::numeric_limits<double>::infinity()}, Value{false}}},
         Row{{Value{std::numeric_limits<std::int64_t>::max()}, Value{"semi;colon"}, Value{1e-300}, Value{true}}},
+        Row{{Value{5}, Value{"lone\rreturn"}, Value{0.25}, Value{false}}},
     };
 }
 
@@ -150,6 +152,13 @@ void test_line_endings_and_options() {
     (void)write_csv(source, out, context, semicolons);
     require(read_file(out).find("\"semi;colon\"") != std::string::npos, "a field holding the delimiter was not quoted");
     require(read_csv(out, context, semicolons).size() == tricky_rows().size(), "a semicolon file did not read back");
+    // A file holding only its header, with or without a final line break, has no rows.
+    for (const char* text : {"id,name,score,active\n", "id,name,score,active", "id,name,score,active\r\n"}) {
+        const auto header_only = directory.path() / "header_only.csv";
+        write_file(header_only, text);
+        require(read_csv(header_only, context).empty(), "a file holding only its header produced rows");
+    }
+    require(context.memory().used_bytes() == 0, "reading CSV options leaked memory");
 }
 
 void require_rejected(const std::string& text, const char* reason) {
@@ -208,6 +217,45 @@ void test_wide_records_stay_in_budget() {
     write_file(path, "x,y\n1,2\n");
     require_throws<std::invalid_argument>([&] { iterator->open(); }, "a header wider than the schema was accepted");
     iterator->close();
+}
+
+// A record longer than the writer's buffer goes out in pieces, so the buffer never grows past its size.
+void test_writer_buffer_never_grows() {
+    const Schema wide{{{"text", DataType::String}}};
+    std::vector<Row> rows;
+    for (int i = 0; i < 4; i++) {
+        rows.push_back(Row{{Value{std::string(900, static_cast<char>('a' + i))}}});
+    }
+    ExecutionContext context{ExecutionOptions{1 << 20, ".", 42, false}};
+    const ScanPlan plan{wide, std::move(rows)};
+    std::ostringstream out;
+    require(write_csv(plan, out, context, {}, 1000) == 4, "the writer lost rows");
+    require(out.str().size() == 5 + 4 * 901, "the writer's chunks did not add up to the whole result");
+    // The buffer and the scan's row copies peak at 3,048 bytes, and a buffer that grew to hold a record peaked at 4,080.
+    require(context.memory().peak_bytes() < 3500, "the writer's buffer grew past its size");
+    require(context.memory().used_bytes() == 0, "the writer leaked memory");
+}
+
+// A plan that fails mid-stream still shows every row it produced before the failure.
+void test_failure_keeps_earlier_rows() {
+    ExecutionContext context{ExecutionOptions{1 << 20, ".", 42, false}};
+    const rqe::test::FailingPlan plan{std::make_unique<ScanPlan>(schema(), tricky_rows()), 2};
+    std::ostringstream out;
+    try {
+        (void)write_csv(plan, out, context);
+        throw std::logic_error("a failing plan was written as a success");
+    } catch (const std::runtime_error& error) {
+        require(std::string{error.what()} == "input failed", "the writer replaced the plan's failure");
+    }
+    std::istringstream lines{out.str()};
+    std::string line;
+    std::size_t count = 0;
+    while (std::getline(lines, line)) {
+        count++;
+    }
+    require(out.str().rfind("id,name,score,active\n1,plain,1.5,true\n-2,\"\",-0,false\n", 0) == 0 && count == 3,
+            "the rows before the failure were not written");
+    require(context.memory().used_bytes() == 0, "the failed write leaked memory");
 }
 
 void test_readers_and_writers_check_options_alike() {
@@ -273,6 +321,8 @@ int main() {
         {"line endings and options", test_line_endings_and_options},
         {"malformed input is rejected", test_malformed_input_is_rejected},
         {"wide records stay in budget", test_wide_records_stay_in_budget},
+        {"writer buffer never grows", test_writer_buffer_never_grows},
+        {"failure keeps earlier rows", test_failure_keeps_earlier_rows},
         {"readers and writers check options alike", test_readers_and_writers_check_options_alike},
         {"lifecycle and failed writes", test_lifecycle_and_failed_writes},
     });

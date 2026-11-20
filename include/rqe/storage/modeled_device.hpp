@@ -12,7 +12,8 @@ namespace rqe {
 // Threads share it, so it locks the one time it keeps.
 class ModeledDevice {
 public:
-    // Throws invalid_argument unless the latency is from 0 to an hour and the bandwidth is finite and at least one byte per second, so every transfer's time stays in range.
+    // Throws invalid_argument unless the latency is from 0 to an hour and the bandwidth is finite and at least one byte per second.
+    // These bounds keep every transfer's time in range.
     ModeledDevice(double latency_seconds, double bandwidth_bytes_per_second);
 
     ModeledDevice(const ModeledDevice&) = delete;

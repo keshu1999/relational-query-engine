@@ -16,7 +16,7 @@ namespace rqe {
 // SQL three-valued logic is the predicate's duty: an UNKNOWN outcome must return false.
 using RowPredicate = std::function<bool(const Row&)>;
 
-// SQL equality between one column and a non-NULL literal.
+// SQL equality between one column and a non-NULL literal, as sorts and conditions compare values, so NaN matches NaN and -0.0 matches 0.0.
 // A NULL column value never matches.
 // Rejects an out-of-range column, a NULL literal, or a literal whose type differs from the column.
 [[nodiscard]] RowPredicate column_equals(std::size_t column, Value literal, const Schema& schema);

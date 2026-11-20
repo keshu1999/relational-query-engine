@@ -8,6 +8,7 @@
 #include "rqe/operator/in_stream.hpp"
 #include "rqe/operator/sort.hpp"
 
+#include <cctype>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -37,23 +38,6 @@ std::vector<std::string_view> split(std::string_view text, char separator) {
         }
     }
     return items;
-}
-
-SortKey every_column(const Schema& schema) {
-    SortKey key;
-    for (std::size_t i = 0; i < schema.column_count(); i++) {
-        key.emplace_back(i);
-    }
-    return key;
-}
-
-bool pairs_rows(MergeJoinMode mode) {
-    return mode == MergeJoinMode::Inner || mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::RightOuter ||
-           mode == MergeJoinMode::FullOuter;
-}
-
-bool is_set_operation(MergeJoinMode mode) {
-    return mode == MergeJoinMode::Intersect || mode == MergeJoinMode::Union || mode == MergeJoinMode::Except;
 }
 
 // Resolves a projection after a join, whose output holds the left columns and then the right ones.
@@ -98,8 +82,11 @@ std::unique_ptr<Plan> join(std::unique_ptr<Plan> left, const PipelineSpec& spec,
     SortKey left_key;
     SortKey right_key;
     if (is_set_operation(spec.mode)) {
-        left_key = every_column(left->schema());
-        right_key = every_column(right->schema());
+        if (!spec.on.empty()) {
+            throw std::invalid_argument("set operations compare every column, so they take no key pairs");
+        }
+        left_key = every_column(left->schema().column_count());
+        right_key = every_column(right->schema().column_count());
     } else {
         if (spec.on.empty()) {
             throw std::invalid_argument("a join needs key pairs such as \"id = id\"");
@@ -126,9 +113,25 @@ std::unique_ptr<Plan> join(std::unique_ptr<Plan> left, const PipelineSpec& spec,
 
 }
 
+namespace {
+
+std::string lowercase_extension(const std::filesystem::path& path) {
+    std::string extension = path.extension().string();
+    for (char& c : extension) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return extension;
+}
+
+}
+
 bool is_csv(const std::filesystem::path& path) {
-    const auto extension = path.extension();
+    const std::string extension = lowercase_extension(path);
     return extension == ".csv" || extension == ".tsv";
+}
+
+char csv_delimiter(const std::filesystem::path& path) {
+    return lowercase_extension(path) == ".tsv" ? '\t' : ',';
 }
 
 std::unique_ptr<Plan> make_source(const Source& source, std::size_t buffer_bytes) {
@@ -136,7 +139,7 @@ std::unique_ptr<Plan> make_source(const Source& source, std::size_t buffer_bytes
         return std::make_unique<FileScanPlan>(source.schema, source.path, buffer_bytes);
     }
     CsvOptions options;
-    options.delimiter = source.path.extension() == ".tsv" ? '\t' : ',';
+    options.delimiter = csv_delimiter(source.path);
     options.header = source.header;
     return std::make_unique<CsvScanPlan>(source.schema, source.path, options, buffer_bytes);
 }
@@ -162,7 +165,7 @@ std::unique_ptr<Plan> make_pipeline(const PipelineSpec& spec, const QueryOptions
             if (!distinct && (spec.keys.empty() || spec.aggregates.empty())) {
                 throw std::invalid_argument("grouping needs a key and at least one aggregate");
             }
-            const SortKey key = spec.keys.empty() ? every_column(plan->schema())
+            const SortKey key = spec.keys.empty() ? every_column(plan->schema().column_count())
                                                   : parse_sort_key(spec.keys, plan->schema());
             const auto aggregates = distinct ? std::vector<Aggregate>{}
                                              : parse_aggregates(spec.aggregates, plan->schema());
@@ -175,7 +178,7 @@ std::unique_ptr<Plan> make_pipeline(const PipelineSpec& spec, const QueryOptions
         case Operation::Join: {
             const std::size_t left_columns = plan->schema().column_count();
             plan = join(std::move(plan), spec, options, buffer_bytes);
-            if (pairs_rows(spec.mode)) {
+            if (forms_pairs(spec.mode)) {
                 left_count = left_columns;
             }
             break;

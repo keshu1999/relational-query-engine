@@ -4,7 +4,9 @@
 #include "rqe/operator/sort.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "common/execution_helpers.hpp"
+#include "common/failing_plan.hpp"
 #include "common/file_helpers.hpp"
+#include "common/join_tuples.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
@@ -25,55 +27,21 @@
 namespace {
 
 using namespace rqe;
+using rqe::test::FailingPlan;
 using rqe::test::execute;
+using rqe::test::describe;
 using rqe::test::require;
+using rqe::test::to_row;
+using rqe::test::Tuple;
+using rqe::test::tuple_schema;
 using rqe::test::require_throws;
-
-struct Tuple {
-    std::optional<std::int64_t> key;
-    std::string text;
-};
-
-Schema schema(const char* text_name) {
-    return Schema{{{"k", DataType::Int64, true}, {text_name, DataType::String}}};
-}
-
-Row to_row(const Tuple& tuple) {
-    return Row{{tuple.key ? Value{*tuple.key} : Value::null(DataType::Int64), Value{tuple.text}}};
-}
 
 std::unique_ptr<Plan> scan(const std::vector<Tuple>& tuples, const char* text_name) {
     std::vector<Row> rows;
     for (const auto& tuple : tuples) {
         rows.push_back(to_row(tuple));
     }
-    return std::make_unique<ScanPlan>(schema(text_name), std::move(rows));
-}
-
-// A canonical rendering, so results compare as multisets regardless of emission order.
-std::string describe(const Row& row) {
-    std::string text;
-    for (std::size_t i = 0; i < row.column_count(); i++) {
-        const auto& value = row.value(i);
-        if (value.is_null()) {
-            text += "NULL|";
-        } else if (const auto* integer = std::get_if<std::int64_t>(&value.storage())) {
-            text += std::to_string(*integer) + "|";
-        } else if (const auto* real = std::get_if<double>(&value.storage())) {
-            text += (std::isnan(*real) ? std::string{"nan"} : std::to_string(*real)) + "|";
-        } else {
-            const auto& string = std::get<ValueString>(value.storage());
-            text += std::string{string.data(), string.size()} + "|";
-        }
-    }
-    return text;
-}
-
-std::string describe(const std::optional<Tuple>& tuple) {
-    if (!tuple) {
-        return "NULL|NULL|";
-    }
-    return (tuple->key ? std::to_string(*tuple->key) : std::string{"NULL"}) + "|" + tuple->text + "|";
+    return std::make_unique<ScanPlan>(tuple_schema(text_name), std::move(rows));
 }
 
 bool pairs_rows(MergeJoinMode mode) {
@@ -262,6 +230,55 @@ void test_single_key_partitions() {
     }
 }
 
+// Semi and anti joins over keys with many rows on both sides, in memory and partitioned with reversed roles.
+// One walk flags a key's build rows for every later probe row, so 5,000 probe rows on one key do not each walk 5,000 build rows.
+void test_semi_and_anti_joins_on_heavy_keys() {
+    std::vector<Tuple> left;
+    std::vector<Tuple> right;
+    for (int i = 0; i < 5000; i++) {
+        left.push_back({i % 50 == 0 ? std::optional<std::int64_t>{i} : std::optional<std::int64_t>{7}, "l" + std::to_string(i)});
+        right.push_back({i % 40 == 0 ? std::optional<std::int64_t>{i + 1} : std::optional<std::int64_t>{7},
+                         "r" + std::to_string(i) + std::string(30, 'y')});
+    }
+    for (const auto mode : {MergeJoinMode::LeftSemi, MergeJoinMode::RightSemi, MergeJoinMode::LeftAnti,
+                            MergeJoinMode::RightAnti}) {
+        for (const std::size_t budget : {std::size_t{4 * 1024 * 1024}, std::size_t{65536}}) {
+            rqe::test::TemporaryDirectory directory;
+            ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
+            HashJoinPlan plan{scan(left, "lv"), scan(right, "rv"), key, key, mode};
+            require(run(plan, context) == join_oracle(left, right, mode), "a semi or anti join on heavy keys differs");
+            require(std::filesystem::is_empty(directory.path()), "a semi or anti join left run files behind");
+        }
+    }
+}
+
+// While a single-key partition pairs its chunk, half the pass's memory stays idle, so a sort above that asks for memory gets some back.
+void test_single_key_partition_releases_memory() {
+    std::vector<Tuple> left;
+    std::vector<Tuple> right;
+    for (int i = 0; i < 3000; i++) {
+        left.push_back({7, "l" + std::to_string(i)});
+    }
+    for (int i = 0; i < 300; i++) {
+        right.push_back({7, "r" + std::to_string(i) + std::string(60, 'y')});
+    }
+    rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+    HashJoinPlan plan{scan(left, "lv"), scan(right, "rv"), key, key, MergeJoinMode::Inner};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row row;
+    while (iterator->next(row) && last_metrics(context).single_key_partitions == 0) {
+    }
+    require(last_metrics(context).single_key_partitions > 0, "the fixture never reached a single-key partition");
+    const std::size_t freed = iterator->release_memory(context.memory().limit_bytes());
+    require(freed >= context.memory().limit_bytes() / 4, "a single-key partition held on to the memory a sort above asked for");
+    iterator->close();
+    row = Row{};
+    require(context.memory().used_bytes() == 0, "the released join leaked memory");
+    require(std::filesystem::is_empty(directory.path()), "the released join left run files behind");
+}
+
 // NULL keys on the build side that outgrow memory move to their own partition file and still come out unmatched.
 void test_null_keys_spill() {
     std::vector<Tuple> left = tuples(300, 50, 5, 10, "l", 7);
@@ -307,13 +324,15 @@ void test_matches_merge_join_on_doubles_and_strings() {
     const SortKey right_key{KeyColumn{1}, KeyColumn{0}};
     for (const auto mode : join_modes) {
         for (const std::size_t budget : {std::size_t{1024 * 1024}, std::size_t{16384}}) {
-            ExecutionContext context{ExecutionOptions{budget, std::filesystem::temp_directory_path(), 42, false}};
+            rqe::test::TemporaryDirectory directory;
+            ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
             HashJoinPlan plan{std::make_unique<ScanPlan>(left_schema, left_rows),
                               std::make_unique<ScanPlan>(right_schema, right_rows), left_key, right_key, mode};
             require(run(plan, context) == run_merge(std::make_unique<ScanPlan>(left_schema, left_rows),
                                                    std::make_unique<ScanPlan>(right_schema, right_rows), left_key,
                                                    right_key, mode),
                     "hash join differs from the merge join on double and string keys");
+            require(std::filesystem::is_empty(directory.path()), "a hash join on doubles and strings left run files behind");
         }
     }
 }
@@ -364,10 +383,12 @@ void test_hierarchy_of_seeds() {
     const auto left = tuples(2000, 300, 9, 30, "l", 8);
     const auto right = tuples(2000, 300, 9, 30, "r", 9);
     for (const std::uint64_t seed : {std::uint64_t{1}, std::uint64_t{99}, std::uint64_t{123456789}}) {
-        ExecutionContext context{ExecutionOptions{32768, std::filesystem::temp_directory_path(), seed, false}};
+        rqe::test::TemporaryDirectory directory;
+        ExecutionContext context{ExecutionOptions{32768, directory.path(), seed, false}};
         HashJoinPlan plan{scan(left, "lv"), scan(right, "rv"), key, key, MergeJoinMode::FullOuter};
         require(run(plan, context) == join_oracle(left, right, MergeJoinMode::FullOuter),
                 "the hash seed changed the result");
+        require(std::filesystem::is_empty(directory.path()), "a seeded hash join left run files behind");
     }
 }
 
@@ -397,6 +418,50 @@ void test_empty_inputs() {
         require(run(no_right, context) == join_oracle(rows, {}, mode), "join with an empty right input failed");
         HashJoinPlan no_left{scan({}, "lv"), scan(rows, "rv"), key, key, mode};
         require(run(no_left, context) == join_oracle({}, rows, mode), "join with an empty left input failed");
+    }
+}
+
+// One row on either side, matched or not, and NULL-keyed, joins as SQL says in memory and when the other side spills.
+void test_single_row_inputs() {
+    const auto many = tuples(2000, 50, 9, 40, "m", 12);
+    for (const Tuple& one : {Tuple{7, "one"}, Tuple{999, "none"}, Tuple{std::nullopt, "null"}}) {
+        for (const std::size_t budget : {std::size_t{1 << 20}, std::size_t{32768}}) {
+            for (const auto mode : join_modes) {
+                rqe::test::TemporaryDirectory directory;
+                ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
+                HashJoinPlan left_one{scan({one}, "lv"), scan(many, "rv"), key, key, mode};
+                require(run(left_one, context) == join_oracle({one}, many, mode), "a single left row joined wrongly");
+                HashJoinPlan right_one{scan(many, "lv"), scan({one}, "rv"), key, key, mode};
+                require(run(right_one, context) == join_oracle(many, {one}, mode), "a single right row joined wrongly");
+                require(std::filesystem::is_empty(directory.path()), "a join with a single row left run files behind");
+            }
+        }
+    }
+}
+
+// Build sides just below and just above what memory holds both join correctly, and only the larger spills.
+void test_build_side_at_the_memory_boundary() {
+    const auto probe = tuples(400, 300, 0, 20, "p", 13);
+    const auto build_of = [](std::size_t count) { return tuples(count, 300, 0, 20, "b", 14); };
+    const auto spills = [&](std::size_t count, MergeJoinMode mode) {
+        rqe::test::TemporaryDirectory directory;
+        ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+        const auto build = build_of(count);
+        HashJoinPlan plan{scan(probe, "lv"), scan(build, "rv"), key, key, mode};
+        require(run(plan, context) == join_oracle(probe, build, mode), "a join near the memory boundary differs from the oracle");
+        require(std::filesystem::is_empty(directory.path()), "a join near the memory boundary left run files behind");
+        return last_metrics(context).spilled_partitions > 0;
+    };
+    std::size_t fits = 1;
+    std::size_t spilled = 4096;
+    require(!spills(fits, MergeJoinMode::Inner) && spills(spilled, MergeJoinMode::Inner), "the boundary search has no bracket");
+    while (spilled - fits > 1) {
+        const std::size_t middle = (fits + spilled) / 2;
+        (spills(middle, MergeJoinMode::Inner) ? spilled : fits) = middle;
+    }
+    for (const auto mode : join_modes) {
+        (void)spills(fits, mode);
+        (void)spills(spilled, mode);
     }
 }
 
@@ -432,47 +497,6 @@ void test_lifecycle() {
     require(context.memory().used_bytes() == 0, "join leaked memory across passes");
     require(context.stats().hash_join_metrics.size() == 2, "each open must record its own metrics");
 }
-
-// Fails on the given row, so a join mid-pass sees its input break.
-class FailingPlan final : public Plan {
-public:
-    FailingPlan(std::unique_ptr<Plan> child, std::size_t fail_at) : child_(std::move(child)), fail_at_(fail_at) {}
-
-    const Schema& schema() const noexcept override { return child_->schema(); }
-
-    std::unique_ptr<Iterator> make_iterator(ExecutionContext& context) const override {
-        return std::make_unique<FailingIterator>(child_->make_iterator(context), fail_at_);
-    }
-
-private:
-    class FailingIterator final : public Iterator {
-    public:
-        FailingIterator(std::unique_ptr<Iterator> child, std::size_t fail_at)
-            : child_(std::move(child)), fail_at_(fail_at) {}
-
-        void open() override {
-            position_ = 0;
-            child_->open();
-        }
-
-        bool next(Row& output) override {
-            if (position_++ == fail_at_) {
-                throw std::runtime_error("input failed");
-            }
-            return child_->next(output);
-        }
-
-        void close() override { child_->close(); }
-
-    private:
-        std::unique_ptr<Iterator> child_;
-        std::size_t fail_at_;
-        std::size_t position_ = 0;
-    };
-
-    std::unique_ptr<Plan> child_;
-    std::size_t fail_at_;
-};
 
 void test_failure_requires_close() {
     rqe::test::TemporaryDirectory directory;
@@ -516,12 +540,16 @@ int main() {
         {"spilled joins match the oracle", test_spilled_joins_match_the_oracle},
         {"recursive partitioning", test_recursive_partitioning},
         {"single-key partitions", test_single_key_partitions},
+        {"semi and anti joins on heavy keys", test_semi_and_anti_joins_on_heavy_keys},
+        {"single-key partition releases memory", test_single_key_partition_releases_memory},
         {"NULL keys spill", test_null_keys_spill},
         {"matches merge join on doubles and strings", test_matches_merge_join_on_doubles_and_strings},
         {"release memory keeps results", test_release_memory_keeps_results},
         {"seeds never change the result", test_hierarchy_of_seeds},
         {"validation", test_validation},
         {"empty inputs", test_empty_inputs},
+        {"single-row inputs", test_single_row_inputs},
+        {"build side at the memory boundary", test_build_side_at_the_memory_boundary},
         {"lifecycle", test_lifecycle},
         {"failure requires close", test_failure_requires_close},
     });

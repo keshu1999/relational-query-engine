@@ -8,6 +8,7 @@
 #include "rqe/sort/sort_metrics.hpp"
 #include "rqe/storage/row_codec.hpp"
 #include "rqe/storage/run_file.hpp"
+#include "rqe/storage/temp_run_file.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -28,8 +29,6 @@ namespace rqe {
 
 namespace {
 
-// Covers the budget's per-allocation header (24 bytes on this platform) with margin.
-constexpr std::size_t allocation_slack_bytes = 64;
 constexpr std::size_t minimum_buffer_bytes = 64;
 // Spare buffers a merge reads ahead into, carved out of the memory planned for its inputs' buffers.
 // An input waits for at most one block at a time, so a merge never takes more spares than it has inputs.
@@ -76,20 +75,7 @@ private:
     std::optional<RunReader> reader_;
 };
 
-// A run's path string lives outside the budgeted allocators, so it is charged separately.
-std::size_t path_charge_bytes(std::size_t path_length) noexcept {
-    return path_length + 1 + allocation_slack_bytes;
-}
-
 using RunList = std::vector<RunDescriptor, BudgetAllocator<RunDescriptor>>;
-
-// Run files are created under the resolved directory, so a short symlink must not make their paths look cheaper than they are.
-// A directory that cannot be resolved is estimated as given, since a sort that never spills needs no directory at all.
-std::size_t resolved_directory_length(const std::filesystem::path& directory) {
-    std::error_code error;
-    const auto resolved = std::filesystem::weakly_canonical(directory, error);
-    return (error ? std::filesystem::absolute(directory) : resolved).native().size();
-}
 
 // Strings this long exceed the small-string buffer of every standard library tested, so they hold a separate allocation.
 constexpr std::size_t inline_string_limit = 32;
@@ -1046,12 +1032,13 @@ private:
         forget_newest();
         release_offsets();
         std::size_t buffer = final_merge_buffer(io_buffer_bytes, headroom_bytes);
-        // Below the floor buffers shrink only as far as a two-way merge needs.
-        while (rows_.empty() && buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, false) < 2) {
+        // Below the floor buffers shrink only as far as a two-way merge needs, or a single input, such as one chain, reads alone.
+        const std::size_t least_fan_in = std::min<std::size_t>(2, merge_inputs());
+        while (rows_.empty() && buffer > minimum_buffer_bytes && permitted_fan_in(buffer, headroom_bytes, false) < least_fan_in) {
             buffer /= 2;
         }
         std::size_t final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
-        if (rows_.empty() && final_fan_in < 2) {
+        if (rows_.empty() && final_fan_in < least_fan_in) {
             throw std::bad_alloc();
         }
 
@@ -1068,6 +1055,10 @@ private:
                     throw std::bad_alloc();
                 }
                 final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
+                // With no reader left for the final merge, merging further could never end.
+                if (final_fan_in == 0) {
+                    throw std::bad_alloc();
+                }
                 if (runs_.size() <= final_fan_in) {
                     break;
                 }

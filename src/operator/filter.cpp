@@ -1,4 +1,5 @@
 #include "rqe/operator/filter.hpp"
+#include "rqe/sort/row_comparator.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -69,7 +70,7 @@ RowPredicate column_equals(std::size_t column, Value literal, const Schema& sche
         if (value.type() != literal.type()) {
             throw std::invalid_argument("Filter row column type differs from the schema");
         }
-        return value.storage() == literal.storage();
+        return compare_values(value, literal) == 0;
     };
 }
 

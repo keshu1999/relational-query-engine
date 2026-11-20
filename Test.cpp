@@ -4,6 +4,7 @@
 #include "query_plans.hpp"
 #include "witnessing.hpp"
 #include "rqe/data/column.hpp"
+#include "rqe/data/hash.hpp"
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/row.hpp"
 #include "rqe/data/schema.hpp"
@@ -50,6 +51,7 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <csignal>
 #include <unistd.h>
 #endif
 
@@ -159,7 +161,7 @@ void print_usage(std::ostream& output) {
            << "--hash joins the inputs unsorted with a hash join instead of sorting both for a\n"
            << "merge join. join-bench joins two generated ROWS-row tables on KEYS distinct keys\n"
            << "(default ROWS) both ways under MEMORY_BYTES and times each.\n"
-           << "Reports are colored on a terminal unless NO_COLOR is set.\n";
+           << "Reports are colored on a terminal unless NO_COLOR is set or TERM is dumb.\n";
 }
 
 // Twenty rows whose tied keys carry first, second and third labels, so sorted output shows that ties keep input order.
@@ -185,16 +187,15 @@ std::vector<rqe::Row> sorted_demo_rows() {
     return rows;
 }
 
-std::vector<rqe::Row> collect_rows(
-    const rqe::Plan& plan, rqe::ExecutionContext& context
-) {
+// Runs a plan to its end, handing each row to visit, and closes it even when a row or the visit fails.
+template <typename Visit>
+void for_each_row(const rqe::Plan& plan, rqe::ExecutionContext& context, Visit&& visit) {
     auto iterator = plan.make_iterator(context);
-    std::vector<rqe::Row> rows;
     try {
         iterator->open();
-        rqe::Row output;
-        while (iterator->next(output)) {
-            rows.push_back(std::move(output));
+        rqe::Row row;
+        while (iterator->next(row)) {
+            visit(row);
         }
     } catch (...) {
         try {
@@ -203,7 +204,17 @@ std::vector<rqe::Row> collect_rows(
         throw;
     }
     iterator->close();
+}
+
+std::vector<rqe::Row> collect_rows(const rqe::Plan& plan, rqe::ExecutionContext& context) {
+    std::vector<rqe::Row> rows;
+    for_each_row(plan, context, [&](rqe::Row& row) { rows.push_back(std::move(row)); });
     return rows;
+}
+
+// Each distinct or grouping witness pair charges four filters of filter_bits / 8 bytes, so small budgets get smaller filters.
+std::size_t witness_filter_bits(std::size_t memory_bytes) {
+    return std::clamp<std::size_t>(std::bit_floor(memory_bytes / 8), 64, std::size_t{1} << 15);
 }
 
 rqe::Schema demo_schema() {
@@ -236,13 +247,13 @@ rqe::RunFileInfo file_sort(const std::filesystem::path& input, const std::filesy
                            rqe::ExecutionContext& context) {
     auto state = std::make_shared<rqe::WitnessState>();
     const rqe::SortKey key{rqe::KeyColumn{0}};
-    auto scan = std::make_unique<rqe::FileScanPlan>(demo_schema(), input, SSD_PAGE_SIZE);
+    auto scan = std::make_unique<rqe::FileScanPlan>(demo_schema(), input, rqe::project::ssd_page_bytes());
     auto input_witness = std::make_unique<rqe::WitnessPlan>(
         std::move(scan), state, rqe::WitnessRole::Input);
     auto sort = std::make_unique<rqe::SortPlan>(std::move(input_witness), key);
     const rqe::WitnessPlan output_witness{
         std::move(sort), state, rqe::WitnessRole::Output, key, true};
-    return rqe::write_result(output_witness, output, context, SSD_PAGE_SIZE);
+    return rqe::write_result(output_witness, output, context, rqe::project::ssd_page_bytes());
 }
 
 // Prints the most recent Sort pass's measurements.
@@ -323,7 +334,7 @@ void run_file_demo(const std::filesystem::path& output) {
     rqe::ExecutionContext setup{rqe::project::make_execution_options()};
     auto input = rqe::TempRunFile::create(setup.options().temporary_directory);
     {
-        rqe::RunWriter writer{input, schema, setup, SSD_PAGE_SIZE};
+        rqe::RunWriter writer{input, schema, setup, rqe::project::ssd_page_bytes()};
         for (const auto& row : rows) {
             writer.append(row);
         }
@@ -333,7 +344,7 @@ void run_file_demo(const std::filesystem::path& output) {
     const auto info = file_sort(input.path(), output, context);
     // Keep verification I/O separate from query counters.
     rqe::ExecutionContext verification{rqe::project::make_execution_options()};
-    rqe::RunReader reader{output, schema, verification, SSD_PAGE_SIZE};
+    rqe::RunReader reader{output, schema, verification, rqe::project::ssd_page_bytes()};
     rqe::Row row;
     for (const auto& expected : sorted_demo_rows()) {
         if (!reader.next(row)) {
@@ -580,37 +591,26 @@ SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool w
     const bool compound = arguments.compound;
     const auto plan = rqe::queries::make_sort(rqe::queries::generated_sort_relation(rows, arguments.distribution),
                                               compound, options);
-    auto iterator = plan->make_iterator(context);
     std::uint64_t emitted = 0;
     std::optional<std::int64_t> previous_key;
     std::int64_t previous_seq = 0;
-    try {
-        iterator->open();
-        rqe::Row row;
-        while (iterator->next(row)) {
-            const auto& key = row.value(0);
-            const auto current_key = key.is_null() ? std::nullopt
-                                                   : std::optional{std::get<std::int64_t>(key.storage())};
-            const auto seq = std::get<std::int64_t>(row.value(1).storage());
-            if (emitted > 0) {
-                // NULL keys sort last, so a non-NULL key may never follow one.
-                const bool ascending = !previous_key ? !current_key : !current_key || *previous_key <= *current_key;
-                const bool tied = previous_key == current_key;
-                if (!ascending || (tied && (compound ? previous_seq <= seq : previous_seq >= seq))) {
-                    throw std::runtime_error("Sort output is out of order or unstable");
-                }
+    for_each_row(*plan, context, [&](const rqe::Row& row) {
+        const auto& key = row.value(0);
+        const auto current_key = key.is_null() ? std::nullopt
+                                               : std::optional{std::get<std::int64_t>(key.storage())};
+        const auto seq = std::get<std::int64_t>(row.value(1).storage());
+        if (emitted > 0) {
+            // NULL keys sort last, so a non-NULL key may never follow one.
+            const bool ascending = !previous_key ? !current_key : !current_key || *previous_key <= *current_key;
+            const bool tied = previous_key == current_key;
+            if (!ascending || (tied && (compound ? previous_seq <= seq : previous_seq >= seq))) {
+                throw std::runtime_error("Sort output is out of order or unstable");
             }
-            previous_key = current_key;
-            previous_seq = seq;
-            emitted++;
         }
-    } catch (...) {
-        try {
-            iterator->close();
-        } catch (...) {}
-        throw;
-    }
-    iterator->close();
+        previous_key = current_key;
+        previous_seq = seq;
+        emitted++;
+    });
     if (emitted != rows) {
         throw std::runtime_error("Sort output has the wrong number of rows");
     }
@@ -855,8 +855,14 @@ RunArguments parse_run_arguments(int argc, char* argv[]) {
     bool header = true;
     bool in_stream = false;
     int operations = 0;
+    std::vector<std::string_view> seen;
     for (int i = 2; i < argc; i++) {
         const std::string_view flag = argv[i];
+        // A repeated flag would silently replace the first, so it is rejected.
+        if (std::find(seen.begin(), seen.end(), flag) != seen.end()) {
+            throw std::invalid_argument(std::string{flag} + " is given twice");
+        }
+        seen.push_back(flag);
         const auto value = [&]() -> std::string {
             if (i + 1 >= argc) {
                 throw std::invalid_argument(std::string{flag} + " needs a value");
@@ -956,7 +962,7 @@ void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::Exe
     csv.header = arguments.spec.input.header;
     std::uint64_t rows = 0;
     if (arguments.output && rqe::queries::is_csv(*arguments.output)) {
-        csv.delimiter = arguments.output->extension() == ".tsv" ? '\t' : ',';
+        csv.delimiter = rqe::queries::csv_delimiter(*arguments.output);
         rows = rqe::write_csv(plan, *arguments.output, context, csv, buffer_bytes);
     } else if (arguments.output) {
         rows = rqe::write_result(plan, *arguments.output, context, buffer_bytes).row_count;
@@ -998,9 +1004,9 @@ int run_command(int argc, char* argv[]) {
     try {
         arguments = parse_run_arguments(argc, argv);
         options.witnessed = arguments.witnessed;
-        options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
-                                                              std::size_t{1} << 15);
-        buffer_bytes = std::clamp<std::size_t>(arguments.memory_bytes / 16, 64, std::max<std::size_t>(SSD_PAGE_SIZE, 64));
+        options.witness_filter_bits = witness_filter_bits(arguments.memory_bytes);
+        buffer_bytes = std::clamp<std::size_t>(arguments.memory_bytes / 16, 64,
+                                               std::max<std::size_t>(rqe::project::ssd_page_bytes(), 64));
         plan = rqe::queries::make_pipeline(arguments.spec, options, buffer_bytes);
     } catch (const std::invalid_argument& error) {
         std::cerr << paint("Invalid run arguments: ", "\x1b[1;31m", use_color(2)) << error.what()
@@ -1117,9 +1123,7 @@ void run_query(const QueryArguments& arguments) {
     rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
     rqe::queries::QueryOptions options;
     options.placement = arguments.placement;
-    // Each distinct or grouping witness pair charges four filters of filter_bits / 8 bytes, so small budgets get smaller filters.
-    options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
-                                                          std::size_t{1} << 15);
+    options.witness_filter_bits = witness_filter_bits(arguments.memory_bytes);
     const auto plan = build_query(arguments, options);
     const auto expected = expected_fixture_lines(arguments.query);
 
@@ -1130,28 +1134,17 @@ void run_query(const QueryArguments& arguments) {
         report << "placement="
                << (arguments.placement == rqe::queries::Placement::InSort ? "in-sort" : "in-stream") << '\n';
     }
-    auto iterator = plan->make_iterator(context);
     std::uint64_t rows = 0;
-    try {
-        iterator->open();
-        rqe::Row row;
-        while (iterator->next(row)) {
-            if (!arguments.rows) {
-                const auto line = format_row(row);
-                if (rows >= expected.size() || expected[rows] != line) {
-                    throw std::runtime_error("Query output differs from the fixture's expected rows");
-                }
-                report << line << '\n';
+    for_each_row(*plan, context, [&](const rqe::Row& row) {
+        if (!arguments.rows) {
+            const auto line = format_row(row);
+            if (rows >= expected.size() || expected[rows] != line) {
+                throw std::runtime_error("Query output differs from the fixture's expected rows");
             }
-            rows++;
+            report << line << '\n';
         }
-    } catch (...) {
-        try {
-            iterator->close();
-        } catch (...) {}
-        throw;
-    }
-    iterator->close();
+        rows++;
+    });
     if (!arguments.rows && rows != expected.size()) {
         throw std::runtime_error("Query output has the wrong number of rows");
     }
@@ -1210,22 +1203,13 @@ JoinBenchArguments parse_join_bench_arguments(int argc, char* argv[]) {
     return arguments;
 }
 
-// splitmix64 finalizer, which turns row numbers into well-spread keys and checksums.
-std::uint64_t spread(std::uint64_t value) {
-    value ^= value >> 30;
-    value *= 0xbf58476d1ce4e5b9ULL;
-    value ^= value >> 27;
-    value *= 0x94d049bb133111ebULL;
-    return value ^ (value >> 31);
-}
-
 // Row i of one side: a key drawn from the side's own sequence and a 40-character payload naming the row.
 std::unique_ptr<rqe::Plan> join_bench_input(const JoinBenchArguments& arguments, std::uint64_t side) {
     rqe::Schema schema{{{"key", rqe::DataType::Int64}, {side == 0 ? "left_payload" : "right_payload", rqe::DataType::String}}};
     const std::uint64_t keys = arguments.keys;
     return std::make_unique<rqe::queries::GeneratedRelationPlan>(std::move(schema), arguments.rows,
         [keys, side](std::uint64_t i, rqe::MemoryBudget& memory) {
-            const auto key = static_cast<std::int64_t>(spread(2 * i + side) % keys);
+            const auto key = static_cast<std::int64_t>(rqe::mix64(2 * i + side) % keys);
             std::string payload = (side == 0 ? "left-" : "right-") + std::to_string(i);
             payload.resize(40, '.');
             rqe::RowStorage values{rqe::BudgetAllocator<rqe::Value>{memory}};
@@ -1259,7 +1243,7 @@ std::uint64_t row_checksum(const rqe::Row& row) {
                 part = part * 131 + static_cast<unsigned char>(character);
             }
         }
-        hash = spread(hash ^ spread(part + i));
+        hash = rqe::mix64(hash ^ rqe::mix64(part + i));
     }
     return hash;
 }
@@ -1269,8 +1253,7 @@ JoinOutcome join_once(const JoinBenchArguments& arguments, bool hash, bool witne
     rqe::ExecutionContext context{rqe::project::make_execution_options(arguments.memory_bytes)};
     rqe::queries::QueryOptions options;
     options.witnessed = witnessed;
-    options.witness_filter_bits = std::clamp<std::size_t>(std::bit_floor(arguments.memory_bytes / 8), 64,
-                                                          std::size_t{1} << 15);
+    options.witness_filter_bits = witness_filter_bits(arguments.memory_bytes);
     const rqe::SortKey key{rqe::KeyColumn{0}};
     auto left = join_bench_input(arguments, 0);
     auto right = join_bench_input(arguments, 1);
@@ -1279,22 +1262,11 @@ JoinOutcome join_once(const JoinBenchArguments& arguments, bool hash, bool witne
                            : rqe::queries::witnessed_join(rqe::queries::witnessed_sort(std::move(left), options, key),
                                                           rqe::queries::witnessed_sort(std::move(right), options, key),
                                                           key, key, arguments.mode, options);
-    auto iterator = plan->make_iterator(context);
     JoinOutcome outcome;
-    try {
-        iterator->open();
-        rqe::Row row;
-        while (iterator->next(row)) {
-            outcome.rows++;
-            outcome.checksum += row_checksum(row);
-        }
-    } catch (...) {
-        try {
-            iterator->close();
-        } catch (...) {}
-        throw;
-    }
-    iterator->close();
+    for_each_row(*plan, context, [&](const rqe::Row& row) {
+        outcome.rows++;
+        outcome.checksum += row_checksum(row);
+    });
     const auto& stats = context.stats();
     outcome.comparisons = stats.row_comparisons;
     outcome.bytes_read = stats.bytes_read;
@@ -1363,6 +1335,10 @@ int argument_error(const std::string& reason) {
 }
 
 int main(int argc, char* argv[]) {
+#if !defined(_WIN32)
+    // A reader that closes the pipe, as head does, then fails a write instead of ending the process, so its run files are removed.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     const std::string_view mode = argc >= 2 ? argv[1] : "sort";
     if (mode == "run") {
         return run_command(argc, argv);

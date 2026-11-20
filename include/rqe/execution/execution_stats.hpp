@@ -39,7 +39,7 @@ struct ExecutionStats {
     std::vector<SortMetrics> sort_metrics;
 
     // Row comparisons that offset-value codes settled without reading any key column, a subset of row_comparisons.
-    // It comes last so that positional initializers of the fields above keep their meaning.
+    // It and every later field come after the original ones, so positional initializers of those keep their meaning.
     std::uint64_t offset_decided_comparisons = 0;
 
     // One entry per successful HashJoin open(), in open order.

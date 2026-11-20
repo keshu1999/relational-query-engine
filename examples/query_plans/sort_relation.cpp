@@ -3,6 +3,7 @@
 #include "witnessing.hpp"
 
 #include "rqe/execution/budget_allocator.hpp"
+#include "rqe/data/hash.hpp"
 
 #include <cstdint>
 #include <string>
@@ -14,10 +15,7 @@ namespace {
 
 // splitmix64, so random keys and payload lengths are a pure function of the row number.
 std::uint64_t mix(std::uint64_t value) {
-    value += 0x9e3779b97f4a7c15ULL;
-    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-    return value ^ (value >> 31);
+    return mix64(value + 0x9e3779b97f4a7c15ULL);
 }
 
 Value generated_key(std::uint64_t i, std::uint64_t rows, KeyDistribution distribution) {

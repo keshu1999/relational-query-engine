@@ -22,20 +22,6 @@ namespace rqe {
 
 namespace {
 
-constexpr std::size_t allocation_slack_bytes = 64;
-
-bool is_set_operation(MergeJoinMode mode) noexcept {
-    return mode == MergeJoinMode::Intersect || mode == MergeJoinMode::Union || mode == MergeJoinMode::Except;
-}
-
-bool keeps_unmatched_left(MergeJoinMode mode) noexcept {
-    return mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::FullOuter;
-}
-
-bool keeps_unmatched_right(MergeJoinMode mode) noexcept {
-    return mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
-}
-
 std::size_t io_buffer_bytes(const ExecutionContext& context) {
     const std::size_t page_bytes = std::max(context.options().page_bytes, allocation_slack_bytes);
     return std::clamp<std::size_t>(context.memory().limit_bytes() / 16, allocation_slack_bytes, page_bytes);
@@ -45,6 +31,9 @@ std::size_t io_buffer_bytes(const ExecutionContext& context) {
 void check_set_operation(const Schema& left, const Schema& right, const SortKey& left_key, const SortKey& right_key) {
     if (left.column_count() != right.column_count()) {
         throw std::invalid_argument("Set operation inputs must have the same number of columns");
+    }
+    if (left_key.size() != right_key.size()) {
+        throw std::invalid_argument("Set operation keys must list every column once, in the same order on both sides");
     }
     std::vector<bool> covered(left.column_count(), false);
     for (std::size_t i = 0; i < left_key.size(); i++) {
@@ -66,13 +55,16 @@ Schema make_schema(const Plan* left, const Plan* right, const SortKey& left_key,
     }
     const auto& left_schema = left->schema();
     const auto& right_schema = right->schema();
+    // A set operation's inputs must match column for column, which explains a mismatch better than the key check would.
+    if (is_set_operation(mode)) {
+        check_set_operation(left_schema, right_schema, left_key, right_key);
+    }
     ExecutionStats unused;
     const KeyComparator validate{left_schema, left_key, right_schema, right_key, unused};
 
     if (!is_set_operation(mode)) {
         return join_schema(left_schema, right_schema, mode);
     }
-    check_set_operation(left_schema, right_schema, left_key, right_key);
     std::vector<Column> columns;
     for (std::size_t i = 0; i < left_schema.column_count(); i++) {
         auto column = left_schema.column(i);
@@ -128,7 +120,7 @@ public:
         position_ = 0;
         if (file_) {
             reader_.reset();
-            reader_ = std::make_unique<RunReader>(file_->path(), schema_, context_, io_buffer_bytes(context_));
+            reader_ = std::make_unique<RunReader>(file_->path(), schema_, context_, spill_buffer_bytes_);
         }
     }
 
@@ -144,20 +136,24 @@ public:
     }
 
 private:
-    // Spills unless memory still leaves room for this row, the next input rows, an output row and replay buffers.
+    // Spills unless memory still leaves room for this row, the next input rows, an output row, and the smallest buffers a spill and its replays need.
+    // Reserving full-size buffers instead would spill every small group whenever the inputs hold most of memory.
     [[nodiscard]] bool must_spill(const Row& row) const {
         const std::size_t encoded = RowCodec::encoded_size(row, schema_);
         const std::size_t row_bound = encoded + allocation_slack_bytes +
                                       schema_.column_count() * (sizeof(Value) + allocation_slack_bytes);
         const std::size_t growth = rows_.size() == rows_.capacity() ? (rows_.size() + 1) * 2 * sizeof(Row) : 0;
         const std::size_t needed = context_.memory().limit_bytes() / 8 + 4 * row_bound + growth +
-                                   2 * (io_buffer_bytes(context_) + allocation_slack_bytes);
+                                   2 * (RunWriter::metadata_bytes(schema_, 0) + 2 * allocation_slack_bytes);
         return context_.memory().remaining_bytes() < needed;
     }
 
+    // The group's file is written and replayed through buffers of a quarter of what is free, up to the usual size.
     void spill() {
+        spill_buffer_bytes_ = std::clamp<std::size_t>(context_.memory().remaining_bytes() / 4, allocation_slack_bytes,
+                                                      io_buffer_bytes(context_));
         file_.emplace(TempRunFile::create(context_.options().temporary_directory));
-        writer_ = std::make_unique<RunWriter>(*file_, schema_, context_, io_buffer_bytes(context_));
+        writer_ = std::make_unique<RunWriter>(*file_, schema_, context_, spill_buffer_bytes_);
         for (const auto& row : rows_) {
             writer_->append(row);
         }
@@ -178,6 +174,7 @@ private:
     std::unique_ptr<RunReader> reader_;
     Row replayed_;
     std::size_t position_ = 0;
+    std::size_t spill_buffer_bytes_ = allocation_slack_bytes;
 };
 
 struct MergeInput {

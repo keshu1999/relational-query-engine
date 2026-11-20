@@ -18,6 +18,7 @@ using namespace rqe;
 using rqe::test::check_rows;
 using rqe::test::execute;
 using rqe::test::require;
+using rqe::test::require_closed_after_failure;
 using rqe::test::require_throws;
 
 // (b INT64 nullable, a INT64 nullable, tag STRING)
@@ -118,16 +119,6 @@ void test_unsorted_input_is_rejected() {
 }
 
 // After a failure the iterator must refuse to continue until it is closed, rather than emit rows from partial state.
-void require_closed_after_failure(Iterator& iterator, const char* message) {
-    Row row;
-    try {
-        (void)iterator.next(row);
-        throw std::runtime_error("a further next() succeeded after a failure");
-    } catch (const std::logic_error& error) {
-        require(std::string{error.what()}.find("must be closed") != std::string::npos, message);
-    }
-}
-
 void test_failure_requires_close() {
     ExecutionContext context{ExecutionOptions{65536, ".", 42, false}};
     InStreamPlan plan{scan({row(Value{2}, Value{1}, "x"), row(Value{1}, Value{1}, "y"), row(Value{3}, Value{1}, "z")}),

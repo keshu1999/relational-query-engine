@@ -1,7 +1,9 @@
+#include "rqe/operator/in_stream.hpp"
 #include "rqe/operator/scan.hpp"
 #include "rqe/operator/sort.hpp"
 #include "rqe/execution/execution_context.hpp"
 #include "common/file_helpers.hpp"
+#include "common/execution_helpers.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
@@ -21,6 +23,7 @@ namespace {
 using namespace rqe;
 using rqe::test::check_row;
 using rqe::test::require;
+using rqe::test::require_closed_after_failure;
 
 // (b INT64 nullable, a INT64 nullable, payload STRING)
 Schema make_schema() {
@@ -234,16 +237,6 @@ void test_distinct_keeps_first_occurrence_across_runs() {
 }
 
 // After a failure the iterator must refuse to continue until it is closed, rather than emit rows from partial state.
-void require_closed_after_failure(Iterator& iterator, const char* message) {
-    Row row;
-    try {
-        (void)iterator.next(row);
-        throw std::runtime_error("a further next() succeeded after a failure");
-    } catch (const std::logic_error& error) {
-        require(std::string{error.what()}.find("must be closed") != std::string::npos, message);
-    }
-}
-
 void test_final_merge_failure_requires_close() {
     // Key 500's two values are the first and last input rows, so they meet, and their SUM overflows, only while the final merge streams.
     rqe::test::TemporaryDirectory directory;
@@ -274,6 +267,51 @@ void test_final_merge_failure_requires_close() {
     row = Row{};
     require(context.memory().used_bytes() == 0, "failed sort leaked memory");
     require(std::filesystem::is_empty(directory.path()), "failed sort left run files behind");
+}
+
+// MIN and MAX skip NULLs that arrive before and after a group's values, in the sort, after spilling, and in InStream.
+// A group whose values are all NULL gives NULL for both.
+void test_min_and_max_skip_nulls_within_a_group() {
+    std::vector<InputRow> input;
+    for (int i = 0; i < 3000; i++) {
+        const std::int64_t group = i % 3;
+        const bool null_a = group == 2 || i % 4 == 1;
+        input.push_back({group, null_a ? std::nullopt : std::optional<std::int64_t>{(i * 37) % 500}, "p" + std::to_string(i)});
+    }
+    std::map<std::int64_t, std::pair<std::int64_t, std::int64_t>> extremes;
+    for (const auto& row : input) {
+        if (row.a) {
+            const auto found = extremes.find(*row.b);
+            if (found == extremes.end()) {
+                extremes[*row.b] = {*row.a, *row.a};
+            } else {
+                found->second = {std::min(found->second.first, *row.a), std::max(found->second.second, *row.a)};
+            }
+        }
+    }
+    std::vector<Row> expected;
+    for (std::int64_t group = 0; group < 3; group++) {
+        const auto found = extremes.find(group);
+        expected.push_back(Row{{Value{group},
+                                found == extremes.end() ? Value::null(DataType::Int64) : Value{found->second.first},
+                                found == extremes.end() ? Value::null(DataType::Int64) : Value{found->second.second}}});
+    }
+    const SortKey key{KeyColumn{0}};
+    const Grouping grouping = Grouping::aggregate({Aggregate::min(1, "min_a"), Aggregate::max(1, "max_a")});
+    for (const std::size_t budget : {std::size_t{1 << 20}, std::size_t{16384}}) {
+        rqe::test::TemporaryDirectory directory;
+        ExecutionContext context{ExecutionOptions{budget, directory.path(), 42, false}};
+        SortPlan in_sort{scan(input), key, grouping};
+        InStreamPlan in_stream{std::make_unique<SortPlan>(scan(input), key), key, grouping};
+        for (const Plan* plan : {static_cast<const Plan*>(&in_sort), static_cast<const Plan*>(&in_stream)}) {
+            auto iterator = plan->make_iterator(context);
+            iterator->open();
+            require_streamed(*iterator, expected);
+            iterator->close();
+        }
+        require(context.memory().used_bytes() == 0 && std::filesystem::is_empty(directory.path()),
+                "MIN and MAX over NULLs leaked memory or run files");
+    }
 }
 
 void test_full_row_distinct_empty_input_and_reopen() {
@@ -307,6 +345,7 @@ int main() {
         {"grouping spills and combines partial states", test_grouping_spills_and_combines_partial_states},
         {"distinct keeps first occurrence across runs", test_distinct_keeps_first_occurrence_across_runs},
         {"final merge failure requires close", test_final_merge_failure_requires_close},
+        {"MIN and MAX skip NULLs within a group", test_min_and_max_skip_nulls_within_a_group},
         {"full-row distinct, empty input and reopen", test_full_row_distinct_empty_input_and_reopen},
     });
 }

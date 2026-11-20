@@ -40,6 +40,9 @@ private:
     std::size_t bytes_ = 0;
 };
 
+// Covers the budget's per-allocation header with margin, for estimates made before allocating.
+inline constexpr std::size_t allocation_slack_bytes = 64;
+
 // Single-threaded accounting, where reserve() alone does not allocate storage.
 class MemoryBudget {
 public:

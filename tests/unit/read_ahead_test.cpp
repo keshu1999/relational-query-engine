@@ -33,7 +33,8 @@ Schema mixed_schema() {
                    {"b", DataType::Boolean, true}, {"s", DataType::String, true}}};
 }
 
-// Values chosen to meet every ordering rule: NULLs, signed zeros, infinities, NaN, extreme integers, and strings that differ only in high bytes, length or an embedded NUL.
+// Values chosen to meet every ordering rule: NULLs, signed zeros, infinities, NaN, and extreme integers.
+// Strings differ only in high bytes, length or an embedded NUL.
 Row mixed_row(std::mt19937_64& random) {
     const std::int64_t integers[] = {std::numeric_limits<std::int64_t>::min(), -1, 0, 1, 7,
                                      std::numeric_limits<std::int64_t>::max()};
@@ -161,7 +162,8 @@ struct Merged {
     ReadAheadMetrics metrics;
 };
 
-// Merges the runs with plain readers of buffer bytes, or with readers that share a read-ahead of that plan and spares buffers, and checks the memory comes back.
+// Merges the runs with plain readers of buffer bytes, or with readers that share a read-ahead of that plan and spares buffers.
+// It checks that the memory comes back.
 Merged merge_runs(const std::vector<TempRunFile>& files, const fs::path& directory, std::size_t buffer,
                   std::size_t spares) {
     ExecutionContext context{ExecutionOptions{64 << 20, directory, 42, false}};
@@ -314,7 +316,8 @@ void test_extra_readers_and_invalid_plans() {
 }
 
 // Spares come out of the planned buffers, so read-ahead starts below reading on demand and never raises the peak.
-// When a run ends, the spares its planned buffer paid for are freed once idle, and each block an input takes frees one, so within as many blocks as there are spares the excess is gone.
+// When a run ends, the spares its planned buffer paid for are freed once idle, and each block an input takes frees one.
+// So within as many blocks as there are spares the excess is gone.
 // From then on read-ahead holds no more than reading on demand, and once every run has ended only its bookkeeping remains.
 void test_memory_never_exceeds_reading_on_demand() {
     const TemporaryDirectory directory;

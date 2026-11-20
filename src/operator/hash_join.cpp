@@ -6,6 +6,7 @@
 #include "rqe/sort/row_comparator.hpp"
 #include "rqe/storage/run_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
+#include "rqe/data/hash.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -29,8 +30,6 @@ namespace rqe {
 
 namespace {
 
-// Covers the budget's per-allocation header with margin.
-constexpr std::size_t allocation_slack_bytes = 64;
 constexpr std::size_t minimum_buffer_bytes = 64;
 // More partitions per pass would leave each writer's buffer too small to write efficiently.
 constexpr std::size_t maximum_partitions = 64;
@@ -45,19 +44,12 @@ constexpr int right_side = 1;
 using Hashes = std::vector<std::uint64_t, BudgetAllocator<std::uint64_t>>;
 using Links = std::vector<std::size_t, BudgetAllocator<std::size_t>>;
 using Flags = std::vector<std::uint8_t, BudgetAllocator<std::uint8_t>>;
-
-bool is_set_operation(MergeJoinMode mode) noexcept {
-    return mode == MergeJoinMode::Intersect || mode == MergeJoinMode::Union || mode == MergeJoinMode::Except;
-}
-
-bool forms_pairs(MergeJoinMode mode) noexcept {
-    return mode == MergeJoinMode::Inner || mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::RightOuter ||
-           mode == MergeJoinMode::FullOuter;
-}
+// A build row's flag after a match, and the flag on a key's first row once one walk has flagged all of that key's rows.
+constexpr std::uint8_t matched_row = 1;
+constexpr std::uint8_t matched_key = 2;
 
 bool keeps_unmatched(MergeJoinMode mode, int side) noexcept {
-    return mode == MergeJoinMode::FullOuter ||
-           mode == (side == left_side ? MergeJoinMode::LeftOuter : MergeJoinMode::RightOuter);
+    return side == left_side ? keeps_unmatched_left(mode) : keeps_unmatched_right(mode);
 }
 
 bool is_semi(MergeJoinMode mode, int side) noexcept {
@@ -78,16 +70,6 @@ bool tracks_matches(MergeJoinMode mode, int side) noexcept {
     return outputs_unmatched(mode, side) || is_semi(mode, side);
 }
 
-// splitmix64 finalizer, which spreads every input bit.
-std::uint64_t mix(std::uint64_t value) noexcept {
-    value ^= value >> 30;
-    value *= 0xbf58476d1ce4e5b9ULL;
-    value ^= value >> 27;
-    value *= 0x94d049bb133111ebULL;
-    value ^= value >> 31;
-    return value;
-}
-
 // Hashes non-NULL key values as comparisons see them, so -0.0 and 0.0 hash alike and so do all NaNs.
 // Each pass hashes under its own seed, so keys that share a partition in one pass spread out in the next.
 std::uint64_t key_hash(const Row& row, const SortKey& key, std::uint64_t seed) {
@@ -95,22 +77,22 @@ std::uint64_t key_hash(const Row& row, const SortKey& key, std::uint64_t seed) {
     for (const auto& column : key) {
         const auto& storage = row.value(column.index).storage();
         if (const auto* integer = std::get_if<std::int64_t>(&storage)) {
-            hash = mix(hash ^ static_cast<std::uint64_t>(*integer));
+            hash = mix64(hash ^ static_cast<std::uint64_t>(*integer));
         } else if (const auto* real = std::get_if<double>(&storage)) {
             const double number = std::isnan(*real) ? std::numeric_limits<double>::quiet_NaN() : *real == 0.0 ? 0.0 : *real;
-            hash = mix(hash ^ std::bit_cast<std::uint64_t>(number));
+            hash = mix64(hash ^ std::bit_cast<std::uint64_t>(number));
         } else if (const auto* flag = std::get_if<bool>(&storage)) {
-            hash = mix(hash ^ (*flag ? 2 : 1));
+            hash = mix64(hash ^ (*flag ? 2 : 1));
         } else {
             const auto& text = std::get<ValueString>(storage);
-            hash = mix(hash ^ text.size());
+            hash = mix64(hash ^ text.size());
             for (std::size_t i = 0; i < text.size(); i += 8) {
                 std::uint64_t chunk = 0;
                 std::memcpy(&chunk, text.data() + i, std::min<std::size_t>(8, text.size() - i));
-                hash = mix(hash ^ chunk);
+                hash = mix64(hash ^ chunk);
             }
         }
-        hash = mix(hash + 0x9e3779b97f4a7c15ULL);
+        hash = mix64(hash + 0x9e3779b97f4a7c15ULL);
     }
     return hash;
 }
@@ -125,18 +107,6 @@ std::size_t row_bytes(const Row& row) {
         }
     }
     return bytes;
-}
-
-// A run file's path string lives outside the budgeted allocators, so it is charged separately.
-std::size_t path_charge_bytes(std::size_t path_length) noexcept {
-    return path_length + 1 + allocation_slack_bytes;
-}
-
-// Run files are created under the resolved directory, so a short symlink must not make their paths look cheaper than they are.
-std::size_t resolved_directory_length(const std::filesystem::path& directory) {
-    std::error_code error;
-    const auto resolved = std::filesystem::weakly_canonical(directory, error);
-    return (error ? std::filesystem::absolute(directory) : resolved).native().size();
 }
 
 // The memory a vector's next push takes while it reallocates, or 0 when it has room.
@@ -161,7 +131,8 @@ struct SpillFile {
     std::uint64_t bytes = 0;
 };
 
-// One partition of a pass: build rows in memory with their hashes and, once indexed, a chain of distinct keys per bucket, each with a list of the rows that repeat its key.
+// One partition of a pass: build rows in memory with their hashes and, once indexed, a chain of distinct keys per bucket.
+// Each key in a chain lists the rows that repeat it.
 // A partition that ran out of memory holds run files of its rows on each side instead.
 struct Partition {
     explicit Partition(MemoryBudget& memory)
@@ -319,7 +290,8 @@ public:
         release();
     }
 
-    // Idle memory beyond an eighth of the budget goes first, then the cushion, then, while probing, partitions still in memory move to run files, largest first.
+    // Idle memory beyond an eighth of the budget goes first, then the cushion.
+    // While probing, partitions still in memory then move to run files, largest first.
     // The eighth kept for the passes still queued goes only when nothing else covers the request, and then the left input releases what it holds.
     // Freed memory beyond the request stays held, up to that eighth, and the partition whose chain a probe row is walking stays.
     std::size_t release_memory(std::size_t bytes) override {
@@ -349,7 +321,8 @@ public:
                         victim = i;
                     }
                 }
-                // A partition moved out keeps its probe writer's memory, whose buffer takes an eighth of the partition, so it frees at least twice what it keeps.
+                // A partition moved out keeps its probe writer's memory, whose buffer takes an eighth of the partition.
+                // So it frees at least twice what it keeps.
                 if (!victim) {
                     break;
                 }
@@ -419,7 +392,6 @@ private:
         pass_allowance_ = allowance;
     }
 
-
     // Memory the pass may still take: its allowance less what it has taken since it began, and never more than the budget has free.
     [[nodiscard]] std::size_t pass_free() const {
         const std::size_t used = context_.memory().used_bytes();
@@ -429,7 +401,8 @@ private:
     }
 
     // A later pass plans from the allowance less what the join holds outside passes.
-    // Memory that operators above gave back since is taken again, up to the allowance the join opened with, as long as an eighth of the budget stays free, as growing operators leave it.
+    // Memory that operators above gave back since is taken again, up to the allowance the join opened with.
+    // It is taken only while an eighth of the budget stays free, as growing operators leave it.
     [[nodiscard]] std::size_t next_allowance() {
         const std::size_t held = held_between_passes();
         const std::size_t own = allowance_ > held ? allowance_ - held : 0;
@@ -518,7 +491,7 @@ private:
 
     // A pass's seed follows from the context's seed and the pass's depth.
     [[nodiscard]] std::uint64_t pass_seed(std::size_t level) const noexcept {
-        return mix(context_.options().random_seed + 0x9e3779b97f4a7c15ULL * (level + 1));
+        return mix64(context_.options().random_seed + 0x9e3779b97f4a7c15ULL * (level + 1));
     }
 
     // Starts an empty pass of regular partitions and one last partition for build rows whose NULL keys match nothing.
@@ -570,7 +543,7 @@ private:
         part.rows.push_back(std::move(row));
         part.hashes.push_back(hash);
         if (tracks_matches(mode_, side)) {
-            part.matched.push_back(matched ? 1 : 0);
+            part.matched.push_back(matched ? matched_row : 0);
         }
         in_memory_rows_++;
     }
@@ -817,8 +790,19 @@ private:
                 const std::size_t key = chain_;
                 chain_ = part.next[key];
                 if (part.hashes[key] == probe_hash_ && same_key(*probe_row_, side, part.rows[key])) {
-                    group_ = key;
                     chain_ = no_row;
+                    // Semi and anti joins on the build side only flag the key's rows, which one walk does for every later probe row.
+                    if (!forms_pairs(mode_) && !part.matched.empty()) {
+                        probe_matched_ = true;
+                        if (part.matched[key] != matched_key) {
+                            for (std::size_t i = key; i != no_row; i = part.same[i]) {
+                                part.matched[i] = matched_row;
+                            }
+                            part.matched[key] = matched_key;
+                        }
+                        continue;
+                    }
+                    group_ = key;
                 }
                 continue;
             }
@@ -826,7 +810,7 @@ private:
             group_ = part.same[i];
             probe_matched_ = true;
             if (!part.matched.empty()) {
-                part.matched[i] = 1;
+                part.matched[i] = matched_row;
             }
             if (forms_pairs(mode_)) {
                 output = side == left_side ? joined_row(*probe_row_, part.rows[i], context_.memory())
@@ -880,8 +864,8 @@ private:
             }
             Task task;
             task.level = level_ + 1;
-            task.files[left_side] = std::move(part.files[left_side]);
-            task.files[right_side] = std::move(part.files[right_side]);
+            task.files[left_side] = std::exchange(part.files[left_side], std::nullopt);
+            task.files[right_side] = std::exchange(part.files[right_side], std::nullopt);
             const auto produces = [&](int side) {
                 const auto& file = task.files[side];
                 return file && (outputs_unmatched(mode_, side) || (is_semi(mode_, side) && file->any_matched));
@@ -937,12 +921,9 @@ private:
         const auto rows = [&](int side) { return task.files[side] ? task.files[side]->rows : 0; };
         const auto bytes = [&](int side) { return task.files[side] ? task.files[side]->bytes : 0; };
         const auto single = [&](int side) { return task.files[side] && task.files[side]->single_key; };
+        // Only build sides are checked for a single key, so at most one side of a partition is known to hold one key.
         if (rows(left_side) > 0 && rows(right_side) > 0 && (single(left_side) || single(right_side))) {
-            // With both sides on one key, the larger side is the one read again for each chunk of the smaller.
-            const int side = single(left_side) && single(right_side)
-                                 ? (bytes(left_side) > bytes(right_side) ? left_side : right_side)
-                                 : (single(left_side) ? left_side : right_side);
-            start_single(std::move(task), side, allowance);
+            start_single(std::move(task), single(left_side) ? left_side : right_side, allowance);
             return;
         }
         // The smaller side builds, so an empty side builds nothing and the other side's rows stream through unmatched.
@@ -995,7 +976,8 @@ private:
     }
 
     // Collects the other side's matching rows into a chunk for pairs, and outputs the rest as the mode asks.
-    // A chunk that fills memory pairs with the single side before more rows are read.
+    // A chunk that fills memory, or half the pass's allowance, pairs with the single side before more rows are read.
+    // The other half stays idle while the chunk pairs, so an operator above can get memory back.
     bool single_probe(Row& output) {
         const int side = 1 - single_side_;
         while (true) {
@@ -1030,17 +1012,17 @@ private:
             if (!forms_pairs(mode_)) {
                 continue;
             }
-            const std::size_t needed = growth_bytes(chunk_.size(), chunk_.capacity(), sizeof(Row)) +
-                                       cushion_ + 4 * row_bytes(row) +
-                                       reader_cost(single_side_);
+            const std::size_t growth = growth_bytes(chunk_.size(), chunk_.capacity(), sizeof(Row)) + row_bytes(row);
+            const std::size_t needed = growth + cushion_ + 3 * row_bytes(row) + reader_cost(single_side_);
             if (pass_free() < needed) {
                 draw_idle(needed - pass_free());
             }
-            if (!chunk_.empty() && pass_free() < needed) {
+            if (!chunk_.empty() && (pass_free() < needed || chunk_bytes_ + growth > pass_allowance_ / 2)) {
                 pending_ = std::move(row);
                 start_cross_or_finish();
                 return false;
             }
+            chunk_bytes_ += growth;
             chunk_.push_back(std::move(row));
         }
     }
@@ -1078,6 +1060,7 @@ private:
                 cross_row_.reset();
                 BudgetedRows empty{chunk_.get_allocator()};
                 chunk_.swap(empty);
+                chunk_bytes_ = 0;
                 hold_idle();
                 if (other_done_) {
                     start_cross_or_finish();
@@ -1138,6 +1121,7 @@ private:
         tasks_.swap(tasks);
         BudgetedRows chunk{chunk_.get_allocator()};
         chunk_.swap(chunk);
+        chunk_bytes_ = 0;
     }
 
     // Closes both children even when one fails, then reports the first failure.
@@ -1211,6 +1195,7 @@ private:
     std::optional<Row> single_row_;
     std::optional<SpillFile> single_file_;
     BudgetedRows chunk_;
+    std::size_t chunk_bytes_ = 0;
     std::optional<Row> pending_;
     std::optional<RunReader> cross_reader_;
     std::optional<Row> cross_row_;

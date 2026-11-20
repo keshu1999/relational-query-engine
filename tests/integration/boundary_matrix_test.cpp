@@ -597,7 +597,8 @@ void test_merge_levels_change_once() {
     }
 }
 
-// In-sort distinct and grouping hold collapsed groups rather than input rows, so their own plans are searched, with each key form, for the largest input that writes no run and the largest merged in one step.
+// In-sort distinct and grouping hold collapsed groups rather than input rows, so their own plans are searched with each key form.
+// The search finds the largest input that writes no run and the largest merged in one step.
 // Shapes with few keys collapse to a handful of groups and must never spill, however large the input.
 void test_in_sort_grouping_boundaries() {
     rqe::test::TemporaryDirectory directory;
@@ -616,7 +617,8 @@ void test_in_sort_grouping_boundaries() {
                                          (compound ? " compound" : " single");
                 if (shape == Shape::Random) {
                     // Random keys come from a range that grows with the row count, so earlier keys change with every size and collapse is not monotonic.
-                    // A binary search would print a boundary inside a flip-flopping region, so every size runs instead and the first transitions are reported as samples.
+                    // A binary search would print a boundary inside a flip-flopping region.
+                    // So every size runs instead and the first transitions are reported as samples.
                     std::optional<std::uint64_t> first_spill;
                     std::optional<std::uint64_t> first_merge;
                     check_case(name + " sampled transitions", [&] {

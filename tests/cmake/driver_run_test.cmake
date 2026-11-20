@@ -126,6 +126,29 @@ if(NOT line_count EQUAL 3001 OR NOT last_output MATCHES "^k,v\n0,row-0-" OR
     message(FATAL_ERROR "a large sort did not spill or lost rows\n${last_error}")
 endif()
 
+# Left and full hash joins whose left keys are partly NULL output padded rows while partitioning, and the CSV writer must not grow past its buffer for them.
+set(lines "k,v\n")
+foreach(i RANGE 0 2999)
+    math(EXPR key "(${i} * 7919) % 3001")
+    math(EXPR null_slot "${i} % 13")
+    if(null_slot EQUAL 0)
+        set(key "")
+    endif()
+    string(APPEND lines "${key},row-${i}-padding-padding-padding\n")
+endforeach()
+file(WRITE "${work}/null_keys.csv" "${lines}")
+foreach(mode IN ITEMS left full)
+    set(null_join --input "${work}/null_keys.csv" --schema "k:int64?,v:string" --join "${work}/null_keys.csv"
+        --join-schema "k:int64?,v:string" --on "k = k" --mode ${mode} --memory 65536)
+    run_command(0 ${null_join})
+    sorted_lines("${last_output}" merged)
+    run_command(0 ${null_join} --hash)
+    sorted_lines("${last_output}" hashed)
+    if(NOT hashed STREQUAL merged)
+        message(FATAL_ERROR "a ${mode} hash join with NULL keys gave other rows than the merge join")
+    endif()
+endforeach()
+
 # A hash join far larger than its budget partitions to run files and gives the merge join's rows.
 set(large_join --input "${work}/large.csv" --schema "k:int64,v:string" --join "${work}/large.csv"
     --join-schema "k:int64,v:string" --on "k = k" --mode full --memory 65536 --stats)
@@ -212,6 +235,11 @@ expect_rejected(2 "--agg needs --group" ${people} --agg "count(*)")
 expect_rejected(2 "--in-stream needs" ${people} --sort id --in-stream)
 expect_rejected(2 "unknown join mode 'sideways'" ${people} ${depts} --on "dept = dept" --mode sideways)
 expect_rejected(2 "--hash need --join" ${people} --sort id --hash)
+expect_rejected(2 "--where is given twice" ${people} --where "id > 1" --where "id < 4")
+file(WRITE "${work}/upper.TSV" "dept\tfloor\neng\t3\n")
+expect_output("dept,floor\neng,3\n" --input "${work}/upper.TSV" --schema "dept:string,floor:int64")
+expect_rejected(2 "take no key pairs" --input "${work}/teams.csv" --schema "dept:string"
+    --join "${work}/units.csv" --join-schema "dept:string" --mode union --on "dept = dept")
 expect_rejected(2 "set operations use the merge join" --input "${work}/teams.csv" --schema "dept:string"
     --join "${work}/units.csv" --join-schema "dept:string" --mode union --hash)
 expect_rejected(2 "on both sides of the join" ${people} ${depts} --on "dept = dept" --select dept)
@@ -221,6 +249,21 @@ expect_rejected(2 "--memory must be a whole number from 1 to 100000000" ${people
 expect_rejected(1 "line 3: invalid value 'x' in column id"
     --input "${work}/bad.csv" --schema "id:int64,name:string,dept:string?,salary:double?")
 expect_rejected(1 "Cannot open CSV input" --input "${work}/missing.csv" --schema "id:int64")
+
+# A reader that closes the pipe early, as head does, makes a spilling sort fail its next write, and its run files are still removed.
+if(UNIX)
+    file(GLOB stale "${temp}/rqe-*")
+    if(stale)
+        file(REMOVE ${stale})
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "TMPDIR=${temp}" sh -c "\"\$0\" \"\$@\" | head -n 1"
+                            "${DRIVER}" run --input "${work}/large.csv" --schema "k:int64,v:string" --sort v --memory 65536
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 120)
+    file(GLOB leftovers "${temp}/rqe-*")
+    if(NOT output STREQUAL "k,v\n" OR leftovers)
+        message(FATAL_ERROR "a sort piped into head left run files behind or printed the wrong head\n${output}\n${leftovers}")
+    endif()
+endif()
 
 # A command whose standard output cannot be written fails instead of reporting success.
 if(UNIX)

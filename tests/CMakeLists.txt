@@ -246,6 +246,16 @@ target_link_libraries(rqe_project_execution_options_test
 )
 add_test(NAME project_execution_options COMMAND rqe_project_execution_options_test)
 
+# The options source alone, built against a MemHierarchy.h whose page sizes are still placeholders.
+add_executable(rqe_project_options_placeholder_test unit/project_options_placeholder_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/project/execution_options.cpp)
+target_include_directories(rqe_project_options_placeholder_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/memhierarchy_placeholders)
+target_include_directories(rqe_project_options_placeholder_test PRIVATE ${PROJECT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(rqe_project_options_placeholder_test PRIVATE rqe_project_options rqe_project_warnings)
+add_test(NAME project_options_placeholder COMMAND rqe_project_options_placeholder_test)
+
 add_executable(rqe_memory_budget_test unit/memory_budget_test.cpp)
 target_link_libraries(rqe_memory_budget_test
     PRIVATE
@@ -281,7 +291,7 @@ set_tests_properties(
     value column schema row row_comparator merge_sort loser_tree sort_metrics scan sort_operator filter_operator witness_operator generated_scan
     condition parse project_operator
     execution_helpers execution_context execution_context_explicit_options
-    project_execution_options memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
+    project_execution_options project_options_placeholder memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
     group_reducer in_stream_operator sort_grouping witness_grouping merge_join_operator hash_join_operator witness_join witness_hash_join
     PROPERTIES LABELS "unit"
 )

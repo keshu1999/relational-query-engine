@@ -11,7 +11,8 @@
 namespace rqe {
 
 // Joins two inputs in any order on keys whose columns pair up in order, giving the rows MergeJoinPlan gives in the same join mode, in no particular order.
-// It builds a hash table on the right input and probes it with the left, and partitions that outgrow the budget move to run files by key hash and join one pair at a time.
+// It builds a hash table on the right input and probes it with the left.
+// Partitions that outgrow the budget move to run files by key hash and join one pair at a time.
 // Each later pass builds on the smaller side under a fresh hash seed, and a partition whose rows on one side share one key joins chunk by chunk.
 // Joins use SQL equality, so a NULL key never matches, and set operations are rejected because they need MergeJoinPlan.
 class HashJoinPlan final : public Plan {

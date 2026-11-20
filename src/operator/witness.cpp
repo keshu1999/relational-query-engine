@@ -1,4 +1,5 @@
 #include "rqe/operator/witness.hpp"
+#include "rqe/data/hash.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/execution/execution_context.hpp"
@@ -139,25 +140,6 @@ bool key_has_null(const Row& row, const SortKey& key, std::size_t offset) {
     return false;
 }
 
-bool forms_pairs(MergeJoinMode mode) noexcept {
-    return mode == MergeJoinMode::Inner || mode == MergeJoinMode::LeftOuter ||
-           mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
-}
-
-bool is_set_operation(MergeJoinMode mode) noexcept {
-    return mode == MergeJoinMode::Intersect || mode == MergeJoinMode::Union || mode == MergeJoinMode::Except;
-}
-
-// splitmix64 finalizer, which spreads every input bit for filter positions and weighted sums.
-std::uint64_t mix(std::uint64_t value) noexcept {
-    value ^= value >> 30;
-    value *= 0xbf58476d1ce4e5b9ULL;
-    value ^= value >> 27;
-    value *= 0x94d049bb133111ebULL;
-    value ^= value >> 31;
-    return value;
-}
-
 // Weighted sums are also kept modulo the prime 2^61 - 1.
 // Modulo 2^64 an error of 2^63 in two groups cancels whenever their key hashes have the same parity, which a prime modulus rules out.
 // Every such sum is still a linear check, so errors correlated across enough groups, or chosen as multiples of the moduli, can cancel all of them.
@@ -186,7 +168,8 @@ std::uint64_t field_multiply(std::uint64_t a, std::uint64_t b) noexcept {
     return field_reduce(field_reduce(low) + 8 * high);
 }
 
-// A polynomial hash modulo the field prime over the same encoding, unrelated to FNV, so two keys share an unordered join's summary only when both hashes collide.
+// A polynomial hash modulo the field prime over the same encoding, unrelated to FNV.
+// Two keys share an unordered join's summary only when both hashes collide.
 class FieldHash {
 public:
     void byte(std::uint8_t value) noexcept {
@@ -247,7 +230,7 @@ std::uint64_t normalized_key_hash(const Row& row, const SortKey& key, std::size_
     for (const auto& column : key) {
         fnv.value(row.value(column.index + offset), true);
     }
-    return mix(fnv.hash());
+    return mix64(fnv.hash());
 }
 
 // A second normalized key hash, which an unordered join's summaries carry beside the first.
@@ -332,7 +315,8 @@ struct WitnessState::Facts {
     // Bit-vector filters of key hashes, and of full rows (Distinct) or group MIN and MAX values (Grouping).
     WitnessWords keys;
     WitnessWords members;
-    // Per aggregate (or for Distinct its row counts), the sums of key hash times contribution modulo 2^64 and modulo the prime, and the exact sum of the contributions.
+    // Per aggregate, or for Distinct its row counts, the sums of key hash times contribution modulo 2^64 and modulo the prime.
+    // The exact sum of the contributions is kept too.
     WitnessWords weighted;
     WitnessWords field_weighted;
     WitnessWords square_weighted;
@@ -340,7 +324,8 @@ struct WitnessState::Facts {
 };
 
 // For a streamed Distinct or Grouping, the input group being read and the one finished but not yet emitted.
-// Aggregates are recomputed in input order exactly as GroupReducer combines them, so even double sums must match bit for bit, except that any NaN matches any NaN.
+// Aggregates are recomputed in input order exactly as GroupReducer combines them.
+// So even double sums must match bit for bit, except that any NaN matches any NaN.
 struct WitnessState::StreamedGroups {
     struct Accumulator {
         std::uint64_t values = 0;
@@ -539,7 +524,7 @@ struct WitnessState::JoinFacts {
 
     // A side-specific odd remix of a row fingerprint, so pair products stay invertible and the two halves cannot trade places.
     static std::uint64_t pair_factor(int side, std::uint64_t row_fingerprint) noexcept {
-        return mix(row_fingerprint + (side == 0 ? 0x9e3779b97f4a7c15ULL : 0xc2b2ae3d27d4eb4fULL)) | 1;
+        return mix64(row_fingerprint + (side == 0 ? 0x9e3779b97f4a7c15ULL : 0xc2b2ae3d27d4eb4fULL)) | 1;
     }
 
     static Summary without(Summary summary, std::uint64_t rows, std::uint64_t row_fingerprint) noexcept {
@@ -550,7 +535,8 @@ struct WitnessState::JoinFacts {
     }
 
     // An unordered check spools through a context that shares the execution budget, so its run files and sort stay out of the operator's statistics.
-    // It also holds back memory for the sort at the end, whatever the operators above hold then: 8 KiB or a quarter of a smaller budget, growing with each spooled row up to a sixteenth of the budget.
+    // It also holds back memory for the sort at the end, whatever the operators above hold then.
+    // The hold starts at 8 KiB or a quarter of a smaller budget and grows with each spooled row up to a sixteenth of the budget.
     JoinFacts(std::shared_ptr<const WitnessCheck> join_check, ExecutionContext& context) : check(std::move(join_check)) {
         if (!check->unordered) {
             return;
@@ -821,8 +807,8 @@ struct WitnessState::JoinFacts {
             const Schema combined{std::move(columns)};
             pair_keys.emplace(combined, key(0), combined, std::move(shifted), stats);
         }
-        const bool keeps_left = mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::FullOuter;
-        const bool keeps_right = mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
+        const bool keeps_left = keeps_unmatched_left(mode);
+        const bool keeps_right = keeps_unmatched_right(mode);
         if (!key_has_null(row, key(0), 0) && !key_has_null(row, key(1), left_columns)) {
             if (pair_keys->compare(row, row) != 0) {
                 throw std::runtime_error("Witness found joined rows whose keys differ");
@@ -869,8 +855,8 @@ struct WitnessState::JoinFacts {
         if (!(output_pairs == expected_pairs)) {
             throw std::runtime_error("Witness joined pairs do not match the inputs");
         }
-        const bool keeps_left = mode == MergeJoinMode::LeftOuter || mode == MergeJoinMode::FullOuter;
-        const bool keeps_right = mode == MergeJoinMode::RightOuter || mode == MergeJoinMode::FullOuter;
+        const bool keeps_left = keeps_unmatched_left(mode);
+        const bool keeps_right = keeps_unmatched_right(mode);
         auto expected_left = unmatched[0];
         auto expected_right = unmatched[1];
         if (mode == MergeJoinMode::FullOuter) {
@@ -1205,7 +1191,7 @@ private:
 
     static void set_bits(WitnessWords& filter, std::uint64_t hash) {
         const std::uint64_t mask = filter.size() * 64 - 1;
-        for (const auto position : {hash & mask, mix(hash) & mask}) {
+        for (const auto position : {hash & mask, mix64(hash) & mask}) {
             filter[position / 64] |= std::uint64_t{1} << (position % 64);
         }
     }
@@ -1226,7 +1212,7 @@ private:
             const bool leading = output && check.kind == WitnessCheck::Kind::Grouping;
             fnv.value(row.value(leading ? i : check.input_key[i].index), true);
         }
-        return mix(fnv.hash());
+        return mix64(fnv.hash());
     }
 
     static void record(const WitnessCheck& check, WitnessState::Summary& summary, WitnessState::Facts* facts,
@@ -1244,7 +1230,7 @@ private:
         if (check.kind == WitnessCheck::Kind::Distinct) {
             // An output row carries its row count last, and each input row counts once.
             const std::size_t columns = output ? row.column_count() - 1 : row.column_count();
-            set_bits(facts->members, mix(fingerprint_columns(row, 0, columns)));
+            set_bits(facts->members, mix64(fingerprint_columns(row, 0, columns)));
             const std::int64_t count = output ? std::get<std::int64_t>(row.value(columns).storage()) : 1;
             if (count < 1) {
                 throw std::runtime_error("Witness distinct row count is not positive");
@@ -1306,7 +1292,7 @@ private:
                     if (!value.is_null()) {
                         Fnv fnv;
                         fnv.value(value, false);
-                        set_bits(facts->members, mix(key ^ mix(fnv.hash() + i)));
+                        set_bits(facts->members, mix64(key ^ mix64(fnv.hash() + i)));
                     }
                     continue;
                 case AggregateFunction::Average:

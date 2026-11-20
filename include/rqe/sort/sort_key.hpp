@@ -30,6 +30,15 @@ struct KeyColumn {
 
 using SortKey = std::vector<KeyColumn>;
 
+// An ascending, NULLs-last key over the first count columns, as set operations and full-row duplicate removal use.
+[[nodiscard]] inline SortKey every_column(std::size_t count) {
+    SortKey key;
+    for (std::size_t i = 0; i < count; i++) {
+        key.emplace_back(i);
+    }
+    return key;
+}
+
 }
 
 #endif
