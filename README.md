@@ -69,7 +69,7 @@ All implemented, with details under [Design](#design):
 
 Every feature above runs end to end, with these limits:
 
-- Memory release spills the rows an operator holds but not a running merge's buffers, so plans with several sorts can fail at a few tens of KiB, and a witnessed sort of a few rows needs about 6 KiB.
+- Memory release spills the rows an operator holds but not a running merge's buffers, so plans with several sorts can fail at a few tens of KiB. In the test kit, sorts still pass at 4 KiB, duplicate removal and InStream grouping need 6 KiB, and joins 8 KiB.
 - Grouping witnesses inside Sort check kept rows and `MIN`/`MAX` with probabilistic filters and leave floating-point aggregates to the oracle tests. InStream checks them exactly.
 - In-sort floating-point `SUM` and `AVG` add partial sums in merge order, so their last bits can differ between budgets.
 - At 16 KiB with a long temporary path, few run descriptors fit and large runs are rewritten repeatedly, so comparisons reach 1.4 to 3.7 times log2(N!).
@@ -300,7 +300,7 @@ An operator holding rows between calls, such as a finished sort feeding a join, 
 
 Sort admits rows while the budget covers the row, scratch, a run writer, and the next row. When memory fills, it stably spills a sorted prefix of the batch that frees at least twice what merging that run will cost, each spill as large as all earlier ones, so runs quickly reach batch size. A run's position is its tie order, which keeps the sort stable. At the end of input the rows still in memory join the final merge directly, after spilling as many as the earlier runs hold and the merge's readers need, so bytes written grow with the excess over memory.
 
-Fan-in comes from the largest row seen and is capped at a quarter of the open-file limit after a reserve of sixteen. When runs outnumber the final fan-in, contiguous windows, which keep stability, merge first, sized so every later merge uses the full fan-in and chosen to rewrite the fewest bytes. Once run descriptors would take an eighth of the budget, Sort also merges during run formation, each time taking the window that rewrites the fewest bytes per run removed. Run descriptors are charged for their paths, so a long temporary directory leaves room for fewer runs at budgets of a few tens of KiB. The final merge streams from a loser tree to the consumer.
+Fan-in comes from the largest row seen and is capped at a quarter of the open-file limit after a reserve of sixteen. When runs outnumber the final fan-in, contiguous windows, which keep stability, merge first, sized so every later merge uses the full fan-in and chosen to rewrite the fewest bytes. Once run descriptors would take an eighth of the budget, Sort also merges during run formation, each time taking the window that rewrites the fewest bytes per run removed. Run descriptors are charged for their paths, so a long temporary directory leaves room for fewer runs at budgets of a few tens of KiB. Fan-in estimates bound each input's worst case, so a merge they rule out at the smallest buffers is still tried, and the budget rejects it only if it really does not fit. The final merge streams from a loser tree to the consumer.
 
 ### NULL Ordering
 

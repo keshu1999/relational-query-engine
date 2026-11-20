@@ -1038,8 +1038,9 @@ private:
             buffer /= 2;
         }
         std::size_t final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
+        // Each input's estimate bounds its worst case, so a merge the estimates rule out is still tried, and the budget rejects it only if it really does not fit.
         if (rows_.empty() && final_fan_in < least_fan_in) {
-            throw std::bad_alloc();
+            final_fan_in = least_fan_in;
         }
 
         if (merge_inputs() > final_fan_in) {
@@ -1050,15 +1051,9 @@ private:
             }
             // Fan-ins are recomputed after every merge, because combined groups can raise the largest row size.
             while (true) {
-                const std::size_t intermediate_fan_in = permitted_fan_in(buffer, headroom_bytes, true);
-                if (intermediate_fan_in < 2) {
-                    throw std::bad_alloc();
-                }
-                final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
-                // With no reader left for the final merge, merging further could never end.
-                if (final_fan_in == 0) {
-                    throw std::bad_alloc();
-                }
+                // As above, widths the estimates rule out are tried at the least that still makes progress.
+                const std::size_t intermediate_fan_in = std::max<std::size_t>(permitted_fan_in(buffer, headroom_bytes, true), 2);
+                final_fan_in = std::max<std::size_t>(permitted_fan_in(buffer, headroom_bytes, false), 1);
                 if (runs_.size() <= final_fan_in) {
                     break;
                 }

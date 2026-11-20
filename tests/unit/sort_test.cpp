@@ -699,6 +699,38 @@ void test_read_ahead_changes_only_buffers_and_waits() {
 
 // Run file buffers stop at one storage page, so a smaller page shrinks them and never changes the rows.
 // A page below the smallest buffer leaves the smallest buffer, so even a one-byte page sorts correctly.
+// At 4 KiB eight small rows spill into two runs whose merge the worst-case estimates rule out, yet it fits, so the sort completes.
+// Before the merge was tried anyway, these rows sorted only from about 4.2 KiB, entirely in memory.
+void test_merge_below_the_estimates() {
+    const Schema schema{{{"id", DataType::String, true}, {"name", DataType::String, true}, {"year", DataType::String, true}}};
+    const char* years[] = {"junior", "senior", "sophomore", "freshman"};
+    std::vector<Row> rows;
+    std::vector<std::pair<std::string, int>> expected;
+    for (int i = 0; i < 8; i++) {
+        const std::string id = std::to_string(1007 - i * 3 % 7);
+        rows.push_back(Row{{Value{id}, Value{"name" + std::to_string(i)}, Value{years[i % 4]}}});
+        expected.emplace_back(id, i);
+    }
+    std::stable_sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{4096, directory.path(), 42, false}};
+    SortPlan plan{std::make_unique<ScanPlan>(schema, rows), SortKey{KeyColumn{0}}};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row row;
+    for (const auto& [id, position] : expected) {
+        require(iterator->next(row), "the sort ended early");
+        const auto& name = std::get<ValueString>(row.value(1).storage());
+        require(std::string{name.data(), name.size()} == "name" + std::to_string(position), "the sort lost order or stability");
+    }
+    require(!iterator->next(row), "the sort emitted extra rows");
+    iterator->close();
+    row = Row{};
+    require(context.stats().sort_metrics.back().initial_runs.size() == 2, "the rows did not spill into two runs");
+    require(context.memory().peak_bytes() <= 4096 && context.memory().used_bytes() == 0, "the sort broke its budget or leaked");
+    require(std::filesystem::is_empty(directory.path()), "the sort left run files behind");
+}
+
 void test_page_size_caps_io_buffers() {
     const Schema schema{{{"a", DataType::Int64}, {"b", DataType::String, true}, {"id", DataType::Int64}}};
     const SortKey key{KeyColumn{0}, KeyColumn{1, SortDirection::Descending, NullOrder::First}};
@@ -1167,6 +1199,7 @@ int main() {
         {"offset-value coding changes column reads only", test_offset_value_coding_changes_column_reads_only},
         {"cache runs change only the in-memory sort", test_cache_runs_change_only_the_in_memory_sort},
         {"read-ahead changes only buffers and waits", test_read_ahead_changes_only_buffers_and_waits},
+        {"merge below the estimates", test_merge_below_the_estimates},
         {"page size caps I/O buffers", test_page_size_caps_io_buffers},
         {"oversized rows fail before merging", test_oversized_rows_fail_before_merging},
         {"many runs keep metadata bounded", test_many_runs_keep_metadata_bounded},

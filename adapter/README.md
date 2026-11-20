@@ -79,7 +79,7 @@ cd kit_extended && make test ENGINE=... ADAPTER=... ENGINE_FLAGS="..." ENGINE_LI
 
 All 74 tests pass with the repository's `MemHierarchy.h`, and rebuilt with `MEMORY_SIZE` of 10 MB, 1 MB, 256 KiB, and 64 KiB, with a `CACHE_SIZE` of 4 KB, and with an `SSD_PAGE_SIZE` of 4 KiB. At 64 KiB the slowest, a count over the hash join of the 100,000-row tables, takes 26 of the kit's 120 seconds, and query 4 over them takes 11.
 
-The 19 public tests also pass at 32, 16, and 8 KiB. Below 64 KiB, plans holding several sorts or joins at once run out of memory with `std::bad_alloc`:
+The 19 public tests also pass at 32, 16, and 8 KiB. At 6 KiB all but the six joins pass, and at 4 KiB, with a short `TMPDIR`, 10 pass: the scans, sorts, in-sort count, set operations, and filters. Below 64 KiB, plans holding several sorts or joins at once run out of memory with `std::bad_alloc`:
 
 - At 32 KiB, 71 pass. Query 4 over the 100,000-row tables, as two merge joins or two hash joins, and a count over a hash join of those tables fail.
 - At 16 KiB, 57 pass. The inner and left outer merge joins of 100,000 by 100,000 rows, the plans built on them, every hash join of those tables, and `COUNT_DISTINCT` in InStream also fail.
