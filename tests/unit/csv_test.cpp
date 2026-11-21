@@ -166,6 +166,19 @@ void test_line_endings_and_options() {
         write_file(header_only, text);
         require(read_csv(header_only, context).empty(), "a file holding only its header produced rows");
     }
+    // A UTF-8 byte-order mark is skipped, with buffers of every size, and leading bytes that are not one are kept.
+    const auto marked = directory.path() / "marked.csv";
+    write_file(marked, "\xEF\xBB\xBFid,name,score,active\n7,x,1,true\n");
+    for (const std::size_t buffer : {std::size_t{65536}, std::size_t{1}, std::size_t{2}}) {
+        const auto marked_rows = read_csv(marked, context, {}, buffer);
+        require(marked_rows.size() == 1 && std::get<std::int64_t>(marked_rows[0].value(0).storage()) == 7,
+                "a file starting with a byte-order mark was misread");
+    }
+    CsvOptions headerless;
+    headerless.header = false;
+    write_file(marked, "12,x,1,true\n");
+    require(std::get<std::int64_t>(read_csv(marked, context, headerless, 1).at(0).value(0).storage()) == 12,
+            "leading bytes that are not a byte-order mark were lost");
     require(context.memory().used_bytes() == 0, "reading CSV options leaked memory");
 }
 

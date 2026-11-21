@@ -1,9 +1,11 @@
 #include "rqe/sql/shell.hpp"
+#include "rqe/sql/expression.hpp"
 #include "rqe/sql/parser.hpp"
 #include "rqe/storage/csv.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -48,11 +50,33 @@ std::string trim(const std::string& text) {
     return text.substr(begin, text.find_last_not_of(" \t\r\n") - begin + 1);
 }
 
+// Splits a command at spaces, where a word in single or double quotes may hold spaces.
 std::vector<std::string> words(const std::string& text) {
     std::vector<std::string> result;
-    std::istringstream stream{text};
-    for (std::string word; stream >> word;) {
-        result.push_back(word);
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) {
+            i++;
+        }
+        if (i == text.size()) {
+            break;
+        }
+        std::string word;
+        if (text[i] == '\'' || text[i] == '"') {
+            const char quote = text[i++];
+            while (i < text.size() && text[i] != quote) {
+                word.push_back(text[i++]);
+            }
+            if (i == text.size()) {
+                throw std::invalid_argument("unterminated quote in command");
+            }
+            i++;
+        } else {
+            while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i]))) {
+                word.push_back(text[i++]);
+            }
+        }
+        result.push_back(std::move(word));
     }
     return result;
 }
@@ -115,6 +139,10 @@ public:
                 }
             }
             return true;
+        } catch (const std::bad_alloc&) {
+            err_ << "Error: out of memory under a budget of " << session_.options().memory_bytes
+                 << " bytes, so raise it with .memory BYTES\n";
+            return false;
         } catch (const std::exception& error) {
             err_ << "Error: " << error.what() << '\n';
             return false;
@@ -223,9 +251,9 @@ private:
     }
 
     bool command(const std::string& line) {
-        const auto args = words(line);
-        const std::string& name = args[0];
         try {
+            const auto args = words(line);
+            const std::string& name = args.at(0);
             if (name == ".help") {
                 out_ << help_text;
             } else if (name == ".quit" || name == ".exit") {
@@ -273,9 +301,10 @@ private:
             } else if (name == ".join" && args.size() == 2 && (args[1] == "merge" || args[1] == "hash")) {
                 session_.options().hash_joins = args[1] == "hash";
             } else if (name == ".memory" && args.size() == 2) {
-                const std::size_t bytes = std::stoull(args[1]);
-                if (bytes == 0) {
-                    throw std::invalid_argument(".memory needs a positive number of bytes");
+                std::size_t bytes = 0;
+                const auto [end, error] = std::from_chars(args[1].data(), args[1].data() + args[1].size(), bytes);
+                if (error != std::errc{} || end != args[1].data() + args[1].size() || bytes == 0) {
+                    throw std::invalid_argument(".memory needs a positive number of bytes, not '" + args[1] + "'");
                 }
                 session_.options().memory_bytes = bytes;
             } else {

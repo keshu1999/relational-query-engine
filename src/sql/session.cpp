@@ -8,6 +8,7 @@
 #include "rqe/sql/expression.hpp"
 #include "rqe/sql/operators.hpp"
 #include "rqe/sql/planner.hpp"
+#include "rqe/sql/text.hpp"
 #include "rqe/storage/csv.hpp"
 
 #include <algorithm>
@@ -26,14 +27,6 @@ namespace rqe::sql {
 namespace fs = std::filesystem;
 
 namespace {
-
-std::string lower(std::string_view text) {
-    std::string result{text};
-    for (char& c : result) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return result;
-}
 
 std::string plural(std::uint64_t count, const char* noun) {
     return std::to_string(count) + " " + noun + (count == 1 ? "" : "s");
@@ -66,7 +59,7 @@ Scope table_scope(const TableInfo& table) {
 
 std::size_t column_index(const TableInfo& table, const std::string& name) {
     for (std::size_t i = 0; i < table.schema.column_count(); i++) {
-        if (lower(table.schema.column(i).name) == lower(name)) {
+        if (lower_case(table.schema.column(i).name) == lower_case(name)) {
             return i;
         }
     }
@@ -74,12 +67,7 @@ std::size_t column_index(const TableInfo& table, const std::string& name) {
 }
 
 BoundPtr column_ref(std::size_t index, const Column& column) {
-    auto bound = std::make_shared<Bound>();
-    bound->kind = Bound::Kind::Column;
-    bound->type = column.type;
-    bound->nullable = column.nullable;
-    bound->column = index;
-    return bound;
+    return bind_column(index, column.type, column.nullable);
 }
 
 BoundPtr null_of(DataType type) {
@@ -103,9 +91,21 @@ std::unique_ptr<Plan> table_scan(const TableInfo& table, std::size_t buffer_byte
 }
 
 // Copies every line after the first from one file to the end of another, which adds the new rows without their header.
+// A table edited by hand may have lost its final line break, which is restored first so the new rows start on their own line.
 void append_rows(const fs::path& from, const fs::path& to) {
+    bool ends_line = true;
+    {
+        std::ifstream last{to, std::ios::binary | std::ios::ate};
+        if (last && last.tellg() > 0) {
+            last.seekg(-1, std::ios::end);
+            ends_line = last.get() == '\n';
+        }
+    }
     std::ifstream in{from, std::ios::binary};
     std::ofstream out{to, std::ios::binary | std::ios::app};
+    if (!ends_line) {
+        out << '\n';
+    }
     std::string header;
     std::getline(in, header);
     out << in.rdbuf();
@@ -181,6 +181,16 @@ std::vector<std::vector<Value>> Session::run_rows(const Plan& plan, std::size_t 
     return rows;
 }
 
+PlannerContext Session::planner_context() const {
+    PlannerContext context{catalog_, database_, {}, options_.hash_joins, buffer_bytes(),
+                           [this](const Plan& plan, std::size_t max_rows) { return run_rows(plan, max_rows); }};
+    context.options.witnessed = options_.witnessed;
+    // Each distinct or grouping witness pair charges four filters of filter_bits / 8 bytes, so small budgets get smaller filters.
+    context.options.witness_filter_bits =
+        std::clamp<std::size_t>(std::bit_floor(options_.memory_bytes / 8), 64, std::size_t{1} << 15);
+    return context;
+}
+
 std::string Session::require_database() const {
     if (database_.empty()) {
         throw std::invalid_argument("no database selected, so run USE name first");
@@ -194,25 +204,25 @@ StatementResult Session::execute(const Statement& statement) {
         if constexpr (std::is_same_v<T, CreateDatabase>) {
             const bool existed = catalog_.has_database(node.name);
             catalog_.create_database(node.name, node.if_not_exists);
-            return {existed ? "Database " + lower(node.name) + " already exists." : "Database " + lower(node.name) + " created.",
+            return {existed ? "Database " + lower_case(node.name) + " already exists." : "Database " + lower_case(node.name) + " created.",
                     nullptr, ""};
         } else if constexpr (std::is_same_v<T, DropDatabase>) {
             catalog_.drop_database(node.name, node.if_exists);
-            if (lower(node.name) == database_) {
+            if (lower_case(node.name) == database_) {
                 database_.clear();
             }
-            return {"Database " + lower(node.name) + " dropped.", nullptr, ""};
+            return {"Database " + lower_case(node.name) + " dropped.", nullptr, ""};
         } else if constexpr (std::is_same_v<T, UseDatabase>) {
             if (!catalog_.has_database(node.name)) {
                 throw std::invalid_argument("unknown database '" + node.name + "'");
             }
-            database_ = lower(node.name);
+            database_ = lower_case(node.name);
             return {"Using database " + database_ + ".", nullptr, ""};
         } else if constexpr (std::is_same_v<T, CreateTable>) {
             return create_table(node);
         } else if constexpr (std::is_same_v<T, DropTable>) {
             catalog_.drop_table(require_database(), node.name, node.if_exists);
-            return {"Table " + lower(node.name) + " dropped.", nullptr, ""};
+            return {"Table " + lower_case(node.name) + " dropped.", nullptr, ""};
         } else if constexpr (std::is_same_v<T, Insert>) {
             return insert(node);
         } else if constexpr (std::is_same_v<T, Update>) {
@@ -240,12 +250,7 @@ StatementResult Session::execute(const Statement& statement) {
                            {"unique", DataType::Boolean}}};
             return {"", std::make_unique<ScanPlan>(std::move(schema), std::move(rows)), ""};
         } else {
-            PlannerContext context{catalog_, database_, {}, options_.hash_joins, buffer_bytes(),
-                                   [this](const Plan& plan, std::size_t max_rows) { return run_rows(plan, max_rows); }};
-            context.options.witnessed = options_.witnessed;
-            context.options.witness_filter_bits =
-                std::clamp<std::size_t>(std::bit_floor(options_.memory_bytes / 8), 64, std::size_t{1} << 15);
-            PlannedQuery planned = plan_query(*node.query, context);
+            PlannedQuery planned = plan_query(*node.query, planner_context());
             return {"", std::move(planned.plan), planned.into};
         }
     }, statement);
@@ -305,7 +310,7 @@ StatementResult Session::create_table(const CreateTable& create) {
     const std::string database = require_database();
     if (catalog_.has_table(database, create.name)) {
         if (create.if_not_exists) {
-            return {"Table " + lower(create.name) + " already exists.", nullptr, ""};
+            return {"Table " + lower_case(create.name) + " already exists.", nullptr, ""};
         }
         throw std::invalid_argument("table '" + create.name + "' already exists");
     }
@@ -317,7 +322,7 @@ StatementResult Session::create_table(const CreateTable& create) {
     }
     if (create.from_file.empty()) {
         catalog_.create_table(database, create.name, Schema{columns}, unique);
-        return {"Table " + lower(create.name) + " created.", nullptr, ""};
+        return {"Table " + lower_case(create.name) + " created.", nullptr, ""};
     }
     const fs::path source = create.from_file;
     if (!fs::exists(source)) {
@@ -369,10 +374,7 @@ StatementResult Session::insert(const Insert& insert) {
     std::unique_ptr<Plan> source;
     Scope source_scope;
     if (insert.query) {
-        PlannerContext context{catalog_, database_, {}, options_.hash_joins, buffer_bytes(),
-                               [this](const Plan& plan, std::size_t max_rows) { return run_rows(plan, max_rows); }};
-        context.options.witnessed = options_.witnessed;
-        source = plan_query(*insert.query, context).plan;
+        source = plan_query(*insert.query, planner_context()).plan;
         const Schema& schema = source->schema();
         for (std::size_t i = 0; i < schema.column_count(); i++) {
             source_scope.push_back(ScopeColumn{"", schema.column(i).name, schema.column(i).type, schema.column(i).nullable});
@@ -502,26 +504,6 @@ StatementResult Session::remove(const Delete& remove) {
     const FilterPlan kept{table_scan(table, buffer_bytes()), [matches](const Row& row) { return !matches(row); }};
     const std::uint64_t after = rewrite(table, kept);
     return {plural(before - after, "row") + " deleted.", nullptr, ""};
-}
-
-std::string display_text(const Value& value) {
-    if (value.is_null()) {
-        return "NULL";
-    }
-    const auto& storage = value.storage();
-    if (const auto* integer = std::get_if<std::int64_t>(&storage)) {
-        return std::to_string(*integer);
-    }
-    if (const auto* real = std::get_if<double>(&storage)) {
-        std::array<char, 64> buffer{};
-        const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *real);
-        return std::string(buffer.data(), result.ptr);
-    }
-    if (const auto* flag = std::get_if<bool>(&storage)) {
-        return *flag ? "true" : "false";
-    }
-    const auto& text = std::get<ValueString>(storage);
-    return std::string(text.data(), text.size());
 }
 
 }

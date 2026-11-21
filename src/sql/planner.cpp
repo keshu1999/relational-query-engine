@@ -5,6 +5,7 @@
 #include "rqe/operator/scan.hpp"
 #include "rqe/sql/lexer.hpp"
 #include "rqe/sql/operators.hpp"
+#include "rqe/sql/text.hpp"
 #include "witnessing.hpp"
 
 #include <algorithm>
@@ -25,14 +26,6 @@ using queries::witnessed_in_stream;
 using queries::witnessed_join;
 using queries::witnessed_hash_join;
 using queries::witnessed_sort;
-
-std::string lower(std::string_view text) {
-    std::string result{text};
-    for (char& c : result) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return result;
-}
 
 [[noreturn]] void fail_at(const Expr& expr, const std::string& message) {
     throw std::invalid_argument(located(Token{TokenKind::End, "", expr.line, expr.column}, message));
@@ -76,8 +69,8 @@ void flatten(const Expr* expr, std::vector<const Expr*>& conjuncts) {
 std::optional<std::size_t> resolve(const Expr& column, const Scope& scope) {
     std::optional<std::size_t> found;
     for (std::size_t i = 0; i < scope.size(); i++) {
-        if (lower(scope[i].name) == lower(column.name) &&
-            (column.table.empty() || lower(scope[i].table) == lower(column.table))) {
+        if (lower_case(scope[i].name) == lower_case(column.name) &&
+            (column.table.empty() || lower_case(scope[i].table) == lower_case(column.table))) {
             if (found) {
                 fail_at(column, "column '" + column.name + "' is ambiguous, so qualify it as table." + column.name);
             }
@@ -120,12 +113,16 @@ bool is_rownum(const Expr& expr) {
 }
 
 BoundPtr column_ref(std::size_t index, const ScopeColumn& column) {
-    auto bound = std::make_shared<Bound>();
-    bound->kind = Bound::Kind::Column;
-    bound->type = column.type;
-    bound->nullable = column.nullable;
-    bound->column = index;
-    return bound;
+    return bind_column(index, column.type, column.nullable);
+}
+
+// Whether a column resolves in a scope, where an ambiguous name counts as resolved because it names a column there.
+bool resolves(const Expr& column, const Scope& scope) {
+    try {
+        return resolve(column, scope).has_value();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
 }
 
 BoundPtr combine(const std::vector<BoundPtr>& conditions) {
@@ -215,6 +212,12 @@ private:
         SortKey left_key;
         SortKey right_key;
         for (const auto& [l, r] : keys) {
+            // An INTEGER key meeting a DOUBLE key is compared as DOUBLE, as the comparison l = r would be.
+            if (left.scope[l].type == DataType::Int64 && right.scope[r].type == DataType::Double) {
+                widen_column(left, l);
+            } else if (left.scope[l].type == DataType::Double && right.scope[r].type == DataType::Int64) {
+                widen_column(right, r);
+            }
             if (left.scope[l].type != right.scope[r].type) {
                 fail_at(at, "join keys " + left.scope[l].name + " and " + right.scope[r].name + " have different types (" +
                                 sql_type_name(left.scope[l].type) + " and " + sql_type_name(right.scope[r].type) + ")");
@@ -239,6 +242,53 @@ private:
         return result;
     }
 
+    void widen_column(Relation& relation, std::size_t index) const {
+        std::vector<DataType> types;
+        for (const auto& column : relation.scope) {
+            types.push_back(column.type);
+        }
+        types[index] = DataType::Double;
+        relation = widen(std::move(relation), types);
+    }
+
+    // Whether a subquery names a column only the outer query has, which only EXISTS joined by AND in WHERE supports.
+    bool correlated(const Query& query, const Scope& outer) const {
+        for (const auto& core : query.cores) {
+            const Scope inner = core.from ? from_scope(core) : Scope{};
+            std::vector<const Expr*> columns;
+            for (const auto& item : core.items) {
+                if (item.expr) {
+                    columns_in(*item.expr, columns);
+                }
+            }
+            for (const auto* expr : {core.where.get(), core.having.get()}) {
+                if (expr) {
+                    columns_in(*expr, columns);
+                }
+            }
+            for (const auto& key : core.group_by) {
+                columns_in(*key, columns);
+            }
+            for (const auto& join : core.joins) {
+                if (join.on) {
+                    columns_in(*join.on, columns);
+                }
+            }
+            for (const auto* column : columns) {
+                if (!resolves(*column, inner) && resolves(*column, outer)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void require_uncorrelated(const Expr& at, const Scope& outer) const {
+        if (correlated(*at.query, outer)) {
+            fail_at(at, "a subquery that refers to the outer query is only supported as EXISTS in a WHERE condition joined by AND");
+        }
+    }
+
     Relation subquery_relation(const Expr& at, const Query& query) const {
         Planner inner{context_};
         Relation relation = inner.query(query);
@@ -251,6 +301,9 @@ private:
     // Replaces uncorrelated subqueries inside expressions by their values.
     BindHook subquery_hook(const Scope& scope, const BindHook& next) const {
         return [this, &scope, next](const Expr& expr) -> BoundPtr {
+            if (is_subquery(expr)) {
+                require_uncorrelated(expr, scope);
+            }
             if (expr.kind == ExprKind::Subquery) {
                 Relation relation = subquery_relation(expr, *expr.query);
                 auto rows = context_.run(*relation.plan, 2);
@@ -266,16 +319,22 @@ private:
             }
             if (expr.kind == ExprKind::InQuery) {
                 Relation relation = subquery_relation(expr, *expr.query);
-                constexpr std::size_t most = 100000;
+                auto left = bind_expression(*expr.args[0], scope, subquery_hook(scope, next));
+                const DataType type = relation.scope[0].type;
+                if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
+                    fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
+                }
+                // These values live in the plan, outside the budget, so the list is kept small, and the AND form joins instead.
+                constexpr std::size_t most = 10000;
                 auto rows = context_.run(*relation.plan, most + 1);
                 if (rows.size() > most) {
-                    fail_at(expr, "IN with a subquery of over 100,000 rows is only supported as a WHERE condition joined by AND");
+                    fail_at(expr, "IN with a subquery of over 10,000 rows is only supported as a WHERE condition joined by AND");
                 }
                 auto list = std::make_shared<Bound>();
                 list->kind = Bound::Kind::InList;
                 list->type = DataType::Boolean;
                 list->negated = expr.negated;
-                list->args.push_back(bind_expression(*expr.args[0], scope, subquery_hook(scope, next)));
+                list->args.push_back(std::move(left));
                 for (auto& row : rows) {
                     list->nullable = list->nullable || row[0].is_null();
                     list->args.push_back(bind_literal(std::move(row[0])));
@@ -578,9 +637,17 @@ private:
             (void)bind_expression(left, outer.scope);
             throw std::logic_error("unresolved column");
         }
+        if (correlated(*conjunct.query, outer.scope)) {
+            fail_at(conjunct, "IN with a subquery that refers to the outer query is not supported, so write it as EXISTS");
+        }
         Relation inner = subquery_relation(conjunct, *conjunct.query);
         if (negated) {
-            // NOT IN is never TRUE for a NULL on the left, and never TRUE at all once the subquery holds a NULL.
+            // NOT IN over a subquery without rows is TRUE for every row, NULLs included.
+            Relation probe = subquery_relation(conjunct, *conjunct.query);
+            if (context_.run(LimitPlan{std::move(probe.plan), 1}, 1).empty()) {
+                return outer;
+            }
+            // Otherwise NOT IN is never TRUE for a NULL on the left, and never TRUE at all once the subquery holds a NULL.
             outer.plan = filter(std::move(outer.plan), bind_is_not_null(*position, outer.scope[*position]));
             if (inner.scope[0].nullable) {
                 Relation check = subquery_relation(conjunct, *conjunct.query);
@@ -611,10 +678,26 @@ private:
 
     Relation exists(Relation outer, const Expr& conjunct) const {
         const Query& query = *conjunct.query;
+        // An uncorrelated subquery is planned in full and run once, so every clause it has counts.
+        if (!correlated(query, outer.scope)) {
+            Relation inner = Planner{context_}.query(query);
+            const bool found = !context_.run(LimitPlan{std::move(inner.plan), 1}, 1).empty();
+            if (found == conjunct.negated) {
+                outer.plan = filter(std::move(outer.plan), bind_literal(Value{false}));
+            }
+            return outer;
+        }
         if (query.cores.size() != 1 || !query.cores[0].from) {
-            fail_at(conjunct, "EXISTS supports a single SELECT with FROM");
+            fail_at(conjunct, "a correlated EXISTS supports a single SELECT with FROM");
         }
         const SelectCore& inner_core = query.cores[0];
+        bool aggregated = !inner_core.group_by.empty() || inner_core.having != nullptr;
+        for (const auto& item : inner_core.items) {
+            aggregated = aggregated || (item.expr && has_aggregate(*item.expr));
+        }
+        if (aggregated || query.limit || query.offset) {
+            fail_at(conjunct, "a correlated EXISTS cannot use GROUP BY, HAVING, aggregates, LIMIT or OFFSET");
+        }
         const Scope inner_scope = from_scope(inner_core);
         std::vector<const Expr*> where;
         flatten(inner_core.where.get(), where);
@@ -646,12 +729,7 @@ private:
             }
         }
         if (keys.empty()) {
-            Relation inner = from_where(inner_core, inner_where);
-            const bool found = !context_.run(*std::make_unique<LimitPlan>(std::move(inner.plan), 1), 1).empty();
-            if (found == conjunct.negated) {
-                outer.plan = filter(std::move(outer.plan), bind_literal(Value{false}));
-            }
-            return outer;
+            fail_at(conjunct, "a correlated EXISTS needs an equality between an inner and an outer column");
         }
         Relation inner = from_where(inner_core, inner_where);
         return join(std::move(outer), std::move(inner), conjunct.negated ? MergeJoinMode::LeftAnti : MergeJoinMode::LeftSemi,
@@ -712,9 +790,22 @@ private:
         }
         auto shared_scope = std::make_shared<Scope>(input.scope);
         const BindHook plain = subquery_hook(*shared_scope, {});
+        // A GROUP BY name that is no input column but a select alias groups by that item's expression.
+        std::vector<const Expr*> group_by;
+        for (const auto& key : core.group_by) {
+            const Expr* chosen = key.get();
+            if (key->kind == ExprKind::Column && key->table.empty() && !resolves(*key, *shared_scope)) {
+                for (const auto& item : core.items) {
+                    if (item.expr && lower_case(item.alias) == lower_case(key->name)) {
+                        chosen = item.expr.get();
+                    }
+                }
+            }
+            group_by.push_back(chosen);
+        }
         std::vector<BoundPtr> expressions;
         std::vector<Column> columns;
-        for (const auto& key : core.group_by) {
+        for (const auto* key : group_by) {
             if (has_aggregate(*key)) {
                 fail_at(*key, "GROUP BY cannot hold an aggregate");
             }
@@ -797,7 +888,7 @@ private:
         }
         std::vector<std::string> group_keys;
         std::vector<std::optional<std::size_t>> group_columns;
-        for (const auto& group_key : core.group_by) {
+        for (const auto* group_key : group_by) {
             group_keys.push_back(canonical(*group_key));
             group_columns.push_back(group_key->kind == ExprKind::Column ? resolve(*group_key, *shared_scope) : std::nullopt);
         }
@@ -871,7 +962,7 @@ private:
                 }
                 bool any = false;
                 for (std::size_t i = 0; i < scope->size(); i++) {
-                    if (!item.star_table.empty() && lower((*scope)[i].table) != lower(item.star_table)) {
+                    if (!item.star_table.empty() && lower_case((*scope)[i].table) != lower_case(item.star_table)) {
                         continue;
                     }
                     any = true;
@@ -894,7 +985,7 @@ private:
         SortKey key;
         if (order) {
             for (const auto& item : *order) {
-                std::optional<std::size_t> index = output_position(*item.expr, columns, sources);
+                std::optional<std::size_t> index = output_position(*item.expr, columns, sources, scope.get());
                 if (!index) {
                     if (core.distinct) {
                         fail_at(*item.expr, "with SELECT DISTINCT, ORDER BY must name a selected column");
@@ -937,7 +1028,7 @@ private:
 
     // An ORDER BY item names an output column by position, by alias or name, or by repeating its expression.
     static std::optional<std::size_t> output_position(const Expr& expr, const std::vector<Column>& columns,
-                                                      const std::vector<const Expr*>& sources) {
+                                                      const std::vector<const Expr*>& sources, const Scope* scope) {
         if (expr.kind == ExprKind::Literal && std::holds_alternative<std::int64_t>(expr.literal)) {
             const auto position = std::get<std::int64_t>(expr.literal);
             if (position < 1 || static_cast<std::size_t>(position) > columns.size()) {
@@ -947,7 +1038,7 @@ private:
         }
         if (expr.kind == ExprKind::Column && expr.table.empty()) {
             for (std::size_t i = 0; i < columns.size(); i++) {
-                if (lower(columns[i].name) == lower(expr.name)) {
+                if (lower_case(columns[i].name) == lower_case(expr.name)) {
                     return i;
                 }
             }
@@ -956,6 +1047,16 @@ private:
         for (std::size_t i = 0; i < sources.size(); i++) {
             if (sources[i] && canonical(*sources[i]) == key) {
                 return i;
+            }
+        }
+        // A column written another way, such as s.name for a selected name, is the same output column.
+        if (scope && expr.kind == ExprKind::Column && resolves(expr, *scope)) {
+            const auto wanted = resolve(expr, *scope);
+            for (std::size_t i = 0; i < sources.size(); i++) {
+                if (sources[i] && sources[i]->kind == ExprKind::Column && resolves(*sources[i], *scope) &&
+                    resolve(*sources[i], *scope) == wanted) {
+                    return i;
+                }
             }
         }
         return std::nullopt;
@@ -1037,7 +1138,7 @@ private:
         SortKey key;
         const std::vector<const Expr*> sources(columns.size(), nullptr);
         for (const auto& item : order) {
-            const auto index = output_position(*item.expr, columns, sources);
+            const auto index = output_position(*item.expr, columns, sources, nullptr);
             if (!index) {
                 fail_at(*item.expr, "ORDER BY after a set operation must name an output column or position");
             }

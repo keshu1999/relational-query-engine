@@ -1,6 +1,7 @@
 #include "rqe/sql/expression.hpp"
 #include "rqe/sort/row_comparator.hpp"
 #include "rqe/sql/lexer.hpp"
+#include "rqe/sql/text.hpp"
 
 #include <array>
 #include <cctype>
@@ -15,14 +16,6 @@
 namespace rqe::sql {
 
 namespace {
-
-std::string lower(std::string_view text) {
-    std::string result{text};
-    for (char& c : result) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return result;
-}
 
 [[noreturn]] void fail(const Expr& expr, const std::string& message) {
     throw std::invalid_argument(located(Token{TokenKind::End, "", expr.line, expr.column}, message));
@@ -271,8 +264,8 @@ private:
         std::optional<std::size_t> found;
         for (std::size_t i = 0; i < scope_.size(); i++) {
             const auto& candidate = scope_[i];
-            if (lower(candidate.name) != lower(expr.name) ||
-                (!expr.table.empty() && lower(candidate.table) != lower(expr.table))) {
+            if (lower_case(candidate.name) != lower_case(expr.name) ||
+                (!expr.table.empty() && lower_case(candidate.table) != lower_case(expr.table))) {
                 continue;
             }
             if (found) {
@@ -564,6 +557,16 @@ BoundPtr bind_literal(Value value) {
     return bound;
 }
 
+BoundPtr bind_column(std::size_t index, DataType type, bool nullable) {
+    auto bound = make(Bound::Kind::Column, type, nullable);
+    bound->column = index;
+    return bound;
+}
+
+std::string display_text(const Value& value) {
+    return value.is_null() ? "NULL" : text_of(value);
+}
+
 Value evaluate(const Bound& expr, const Row& row, EvalContext& context) {
     switch (expr.kind) {
         case Bound::Kind::Literal:
@@ -639,6 +642,10 @@ Value evaluate(const Bound& expr, const Row& row, EvalContext& context) {
             return boolean(inside && expr.negated ? std::optional{!*inside} : inside);
         }
         case Bound::Kind::InList: {
+            // An empty list, as a subquery without rows gives, holds nothing, so IN is FALSE and NOT IN TRUE even for NULL.
+            if (expr.args.size() == 1) {
+                return Value{expr.negated};
+            }
             const Value value = evaluate(*expr.args[0], row, context);
             if (value.is_null()) {
                 return Value::null(DataType::Boolean);

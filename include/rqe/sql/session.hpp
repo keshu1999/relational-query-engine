@@ -6,6 +6,7 @@
 #include "rqe/execution/plan.hpp"
 #include "rqe/sql/ast.hpp"
 #include "rqe/sql/catalog.hpp"
+#include "rqe/sql/planner.hpp"
 
 #include <cstddef>
 #include <filesystem>
@@ -53,6 +54,7 @@ public:
 
 private:
     [[nodiscard]] std::string require_database() const;
+    [[nodiscard]] PlannerContext planner_context() const;
     StatementResult create_table(const CreateTable& create);
     StatementResult insert(const Insert& insert);
     StatementResult update(const Update& update);
@@ -67,9 +69,6 @@ private:
     Catalog catalog_;
     std::string database_;
 };
-
-// Formats a value as the shell shows it, with NULL for a missing value.
-[[nodiscard]] std::string display_text(const Value& value);
 
 }
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -80,6 +81,7 @@ public:
             line_ = 1;
             is_open_ = true;
             failed_ = false;
+            skip_byte_order_mark();
             if (options_.header) {
                 check_header();
             }
@@ -129,8 +131,26 @@ private:
         throw std::invalid_argument("CSV " + input_.string() + " line " + std::to_string(record_line_) + ": " + reason);
     }
 
+    // A UTF-8 byte-order mark, as spreadsheets often write, is skipped so it never becomes part of the first field.
+    // Other leading bytes are replayed before the buffer, which works for any buffer size and for inputs that cannot seek.
+    void skip_byte_order_mark() {
+        errno = 0;
+        lead_end_ = std::fread(lead_.data(), 1, lead_.size(), file_);
+        context_.stats().bytes_read += lead_end_;
+        if (std::ferror(file_)) {
+            throw std::filesystem::filesystem_error("Cannot read CSV input", input_,
+                                                    std::error_code{errno, std::generic_category()});
+        }
+        const bool mark = lead_end_ == 3 && static_cast<unsigned char>(lead_[0]) == 0xEF &&
+                          static_cast<unsigned char>(lead_[1]) == 0xBB && static_cast<unsigned char>(lead_[2]) == 0xBF;
+        lead_begin_ = mark ? lead_end_ : 0;
+    }
+
     // The next byte of the file, or EOF, refilling the buffer as needed.
     int get() {
+        if (lead_begin_ < lead_end_) {
+            return static_cast<unsigned char>(lead_[lead_begin_++]);
+        }
         if (begin_ == end_ && !refill()) {
             return EOF;
         }
@@ -138,6 +158,9 @@ private:
     }
 
     int peek() {
+        if (lead_begin_ < lead_end_) {
+            return static_cast<unsigned char>(lead_[lead_begin_]);
+        }
         if (begin_ == end_ && !refill()) {
             return EOF;
         }
@@ -315,6 +338,9 @@ private:
     std::FILE* file_ = nullptr;
     std::size_t begin_ = 0;
     std::size_t end_ = 0;
+    std::array<char, 3> lead_{};
+    std::size_t lead_begin_ = 0;
+    std::size_t lead_end_ = 0;
     // Fields keep their charged capacity across records, and only the first used_fields_ belong to the current one.
     Fields fields_;
     std::size_t used_fields_ = 0;

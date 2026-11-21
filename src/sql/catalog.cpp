@@ -1,6 +1,8 @@
 #include "rqe/sql/catalog.hpp"
+#include "rqe/sql/text.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <fstream>
@@ -15,14 +17,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::string lower(std::string_view text) {
-    std::string result{text};
-    for (char& c : result) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return result;
-}
-
 std::string checked_name(const std::string& name, const char* what) {
     const bool valid = !name.empty() && (std::isalpha(static_cast<unsigned char>(name[0])) || name[0] == '_') &&
                        std::all_of(name.begin(), name.end(), [](char c) {
@@ -32,7 +26,7 @@ std::string checked_name(const std::string& name, const char* what) {
         throw std::invalid_argument(std::string{what} + " name '" + name +
                                     "' must be letters, digits and underscores, starting with a letter or underscore");
     }
-    return lower(name);
+    return lower_case(name);
 }
 
 const char* type_token(DataType type) {
@@ -130,7 +124,7 @@ bool read_record(std::istream& in, char delimiter, std::vector<std::string>& fie
 }
 
 DataType value_type(const std::string& text) {
-    const std::string folded = lower(text);
+    const std::string folded = lower_case(text);
     if (folded == "true" || folded == "false") {
         return DataType::Boolean;
     }
@@ -270,7 +264,7 @@ TableInfo Catalog::create_table(const std::string& database, const std::string& 
             throw std::invalid_argument("column names must be non-empty and hold no tab or line break");
         }
         for (std::size_t j = 0; j < i; j++) {
-            if (lower(schema.column(j).name) == lower(column.name)) {
+            if (lower_case(schema.column(j).name) == lower_case(column.name)) {
                 throw std::invalid_argument("column '" + column.name + "' appears twice");
             }
         }
@@ -319,13 +313,20 @@ fs::path Catalog::scratch_path(const std::string& database, const std::string& t
 }
 
 char delimiter_for(const fs::path& file) {
-    return lower(file.extension().string()) == ".tsv" ? '\t' : ',';
+    return lower_case(file.extension().string()) == ".tsv" ? '\t' : ',';
 }
 
 Schema infer_schema(const fs::path& file) {
     std::ifstream in{file, std::ios::binary};
     if (!in) {
         throw std::invalid_argument("cannot open " + file.string());
+    }
+    // A UTF-8 byte-order mark, as spreadsheets often write, is not part of the first column's name.
+    std::array<char, 3> mark{};
+    in.read(mark.data(), mark.size());
+    if (in.gcount() != 3 || mark != std::array<char, 3>{'\xEF', '\xBB', '\xBF'}) {
+        in.clear();
+        in.seekg(0);
     }
     const char delimiter = delimiter_for(file);
     std::vector<std::string> header;

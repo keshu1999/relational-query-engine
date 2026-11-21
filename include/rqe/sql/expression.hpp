@@ -60,6 +60,12 @@ using BindHook = std::function<BoundPtr(const Expr&)>;
 // A literal bound expression, used where a subquery's result replaces it.
 [[nodiscard]] BoundPtr bind_literal(Value value);
 
+// A bound reference to an input column of the given type.
+[[nodiscard]] BoundPtr bind_column(std::size_t index, DataType type, bool nullable);
+
+// A value as the shell shows it, with NULL for a missing value and shortest exact text for doubles.
+[[nodiscard]] std::string display_text(const Value& value);
+
 // Evaluates under SQL's three-valued logic, so a comparison with NULL is NULL, and returns a value of the bound type.
 // Integer overflow throws overflow_error, and division or remainder by zero gives NULL.
 [[nodiscard]] Value evaluate(const Bound& expr, const Row& row, EvalContext& context);
