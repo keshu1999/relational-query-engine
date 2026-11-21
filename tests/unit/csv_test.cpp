@@ -35,6 +35,11 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc{};
 }
 
+// GCC inlines these replacements into new-expressions and then takes the matching free for a mismatch, so that warning is off here.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 void operator delete(void* pointer) noexcept {
     std::free(pointer);
 }
@@ -42,6 +47,9 @@ void operator delete(void* pointer) noexcept {
 void operator delete(void* pointer, std::size_t) noexcept {
     std::free(pointer);
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace {
 

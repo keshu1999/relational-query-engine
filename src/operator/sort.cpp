@@ -1038,7 +1038,8 @@ private:
             buffer /= 2;
         }
         std::size_t final_fan_in = permitted_fan_in(buffer, headroom_bytes, false);
-        // Each input's estimate bounds its worst case, so a merge the estimates rule out is still tried, and the budget rejects it only if it really does not fit.
+        // Each input's estimate bounds its worst case.
+        // So a merge the estimates rule out is still tried, and the budget rejects it only if it really does not fit.
         if (rows_.empty() && final_fan_in < least_fan_in) {
             final_fan_in = least_fan_in;
         }

@@ -20,9 +20,11 @@ enum class WitnessRole { Input, RightInput, Output };
 
 // The check an output witness runs at normal exhaustion, where Multiset and Filter require exactly the (qualifying) input rows.
 // Distinct and Grouping require strictly increasing keys and reconcile row counts, from Distinct's trailing count column or Grouping's COUNT(*).
-// They compare them exactly and as sums weighted by the key hash and its square, which catch any error within one group and independent errors with high probability.
+// They compare them exactly and as sums weighted by the key hash and its square.
+// Those sums catch any error within one group, and independent errors with high probability.
 // Errors correlated across groups can still cancel, so a match is evidence rather than proof.
-// Grouping also reconciles COUNT and Int64 SUM, rejects counts outside their group's range, and requires NULL results exactly where the paired COUNT(column) is zero.
+// Grouping also reconciles COUNT and Int64 SUM and rejects counts outside their group's range.
+// It requires NULL results exactly where the paired COUNT(column) is zero.
 // Bit-vector filters, which weaken as they fill, check that kept rows and MIN and MAX values occur in the input.
 // Join pairs per-key group facts from both sorted inputs to predict every result row, and Project requires exactly the input rows' chosen columns.
 // An unordered Join, for inputs in any order such as a hash join's, spools a summary of each input row to a run file.
