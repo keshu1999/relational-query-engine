@@ -45,6 +45,17 @@ make sql                                   # the same, with the data in ./rqe-da
 
 Statements end with `;` and may span several lines. Dot-commands such as `.help` take a line of their own and no `;`. Leave with `.quit`, `.exit`, or Ctrl-D.
 
+At a terminal the shell edits lines as you type, and keeps the lines of the current session as history, which ends with the session.
+
+| Keys | Action |
+|---|---|
+| Left, Right, Home, End | Move the cursor, as do Ctrl-B, Ctrl-F, Ctrl-A, and Ctrl-E |
+| Up, Down | Recall earlier lines of this session, as do Ctrl-P and Ctrl-N |
+| Alt-B, Alt-F, Ctrl-Left, Ctrl-Right | Move by word |
+| Backspace, Delete, Ctrl-D | Delete the character before or under the cursor |
+| Ctrl-W, Ctrl-U, Ctrl-K | Delete the word before the cursor, everything before it, or everything after it |
+| Ctrl-C | Abandon the statement being typed |
+
 ## Load Data
 
 A database is a folder inside the data folder, and a table is a CSV file with a schema file beside it.

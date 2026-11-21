@@ -109,6 +109,10 @@ add_executable(rqe_sql_parser_test unit/sql_parser_test.cpp)
 target_link_libraries(rqe_sql_parser_test PRIVATE rqe_test_support rqe_sql rqe_project_options rqe_project_warnings)
 add_test(NAME sql_parser COMMAND rqe_sql_parser_test)
 
+add_executable(rqe_sql_line_editor_test unit/sql_line_editor_test.cpp)
+target_link_libraries(rqe_sql_line_editor_test PRIVATE rqe_test_support rqe_sql rqe_project_options rqe_project_warnings)
+add_test(NAME sql_line_editor COMMAND rqe_sql_line_editor_test)
+
 add_executable(rqe_sql_shell_test unit/sql_shell_test.cpp)
 target_link_libraries(rqe_sql_shell_test PRIVATE rqe_test_support rqe_sql rqe_project_options rqe_project_warnings)
 add_test(NAME sql_shell COMMAND rqe_sql_shell_test)
@@ -316,7 +320,7 @@ set_tests_properties(merge_join_operator hash_join_operator PROPERTIES LABELS "u
 set_tests_properties(witness_join witness_hash_join PROPERTIES LABELS "unit;join;witness")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
 set_tests_properties(read_ahead PROPERTIES LABELS "unit;storage;sort")
-set_tests_properties(sql_parser sql_shell PROPERTIES LABELS "unit;sql")
+set_tests_properties(sql_parser sql_shell sql_line_editor PROPERTIES LABELS "unit;sql")
 set_tests_properties(limit_operator PROPERTIES LABELS "unit")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)

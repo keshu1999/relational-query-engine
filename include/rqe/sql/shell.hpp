@@ -1,6 +1,7 @@
 #ifndef RQE_SQL_SHELL_HPP
 #define RQE_SQL_SHELL_HPP
 
+#include "rqe/sql/line_editor.hpp"
 #include "rqe/sql/session.hpp"
 
 #include <iosfwd>
@@ -20,6 +21,8 @@ struct ShellOptions {
     // Whether to print measurements after each statement, as .stats on does, and whether to color them for a terminal.
     bool stats = false;
     bool color = false;
+    // Reads interactive lines with editing and history, and without it the shell prints its prompt and reads plain lines.
+    LineReader read_line;
 };
 
 // Reads statements ending in ';' and dot-commands such as .help and .tables, runs them, and prints messages and results.

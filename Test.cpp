@@ -1042,6 +1042,9 @@ int sql_command(int argc, char* argv[]) {
     options.interactive = options.commands.empty() && options.scripts.empty() && isatty(STDIN_FILENO);
 #endif
     options.color = use_color(1);
+    if (options.interactive) {
+        options.read_line = rqe::sql::terminal_line_reader();
+    }
     try {
         return rqe::sql::run_shell(options, std::cin, std::cout, std::cerr);
     } catch (const std::exception& error) {

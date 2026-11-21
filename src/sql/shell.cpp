@@ -88,18 +88,32 @@ class Shell {
 public:
     Shell(const ShellOptions& options, std::ostream& out, std::ostream& err)
         : session_(options.session), interactive_(options.interactive), out_(out), err_(err), stats_(options.stats),
-          color_(options.color) {}
+          color_(options.color), read_line_(options.read_line) {}
 
     // Runs one source of input, returning false when an error should stop the shell.
     bool run(std::istream& in) {
         std::string buffer;
         std::string line;
         while (true) {
-            if (interactive_) {
-                out_ << (buffer.empty() ? prompt() : "   ...> ") << std::flush;
-            }
-            if (!std::getline(in, line)) {
-                break;
+            const std::string shown = buffer.empty() ? prompt() : "   ...> ";
+            if (interactive_ && read_line_) {
+                // Ctrl-C abandons the statement typed so far, as a terminal user expects.
+                auto typed = read_line_(shown);
+                if (!typed) {
+                    break;
+                }
+                if (typed->interrupted) {
+                    buffer.clear();
+                    continue;
+                }
+                line = std::move(typed->text);
+            } else {
+                if (interactive_) {
+                    out_ << shown << std::flush;
+                }
+                if (!std::getline(in, line)) {
+                    break;
+                }
             }
             if (buffer.empty() && trim(line).starts_with(".")) {
                 if (!command(trim(line))) {
@@ -347,6 +361,7 @@ private:
     bool timer_ = false;
     bool stats_ = false;
     bool color_ = false;
+    LineReader read_line_;
     bool quit_ = false;
     std::unique_ptr<std::ofstream> file_;
     // Results saved to a .tsv file are separated by tabs, as loading one expects, and other files by commas.

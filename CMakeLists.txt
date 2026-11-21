@@ -106,6 +106,7 @@ add_library(rqe_sql
     src/sql/session.cpp
     src/sql/shell.cpp
     src/sql/statistics.cpp
+    src/sql/line_editor.cpp
 )
 target_link_libraries(rqe_sql
     PUBLIC rqe_query_plans
