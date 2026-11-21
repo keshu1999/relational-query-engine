@@ -1,11 +1,15 @@
 #include "rqe/sql/shell.hpp"
+#include "rqe/sql/statistics.hpp"
 #include "common/file_helpers.hpp"
 #include "common/test_helpers.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -300,7 +304,7 @@ void test_expressions_and_null_logic() {
                                          "SELECT 'abc' LIKE 'a%', 'abc' LIKE 'A%', '50%' LIKE '50!%' ESCAPE '!', 3 NOT BETWEEN 1 AND 2;\n"),
                    "NULL AND FALSE,NULL OR TRUE,NOT (NULL = 1) IS NULL,\"1 IN (2, NULL)\",\"1 IN (1, NULL)\",NULL AND TRUE,NULL OR FALSE\n"
                    "false,true,false,,true,,\n"
-                   "7 / 2,7 / 2,7 % 3,1 / 0,5,2 + (3 * 4)\n3,3.5,1,,5,14\n"
+                   "7 / 2,7.0 / 2,7 % 3,1 / 0,5,2 + (3 * 4)\n3,3.5,1,,5,14\n"
                    "'ab' || 'cd',UPPER('x'),LENGTH('four'),\"COALESCE(NULL, 'y')\",\"NULLIF(3, 3)\",ABS(-2)\nabcd,X,4,y,,2\n"
                    "'abc' LIKE 'a%','abc' LIKE 'A%','50%' LIKE '50!%',3 NOT BETWEEN 1 AND 2\ntrue,false,true,true\n",
                    "expressions evaluated wrongly");
@@ -348,6 +352,184 @@ void test_output_files() {
 
 }
 
+void test_aggregates_changes_and_exports() {
+    rqe::test::TemporaryDirectory directory;
+    write(directory.path() / "o.csv", "status,priority\na,1\na,\nb,2\na,1\n");
+    // Aggregates over different CASE expressions, and different scalar subqueries, are separate columns.
+    require_output(run(directory.path(), "CREATE DATABASE d; USE d;\nCREATE TABLE o FROM " + quoted(directory.path() / "o.csv") +
+                                             ";\n.mode csv\nSELECT status, SUM(CASE WHEN priority = 1 THEN 1 ELSE 0 END) AS urgent, "
+                                             "SUM(CASE WHEN priority IS NULL THEN 1 ELSE 0 END) AS unranked, (SELECT COUNT(*) FROM o) AS a, "
+                                             "(SELECT MAX(priority) FROM o) AS b FROM o GROUP BY status ORDER BY status;\n"),
+                   "Database d created.\nUsing database d.\nTable o created with 4 rows.\nstatus,urgent,unranked,a,b\na,2,1,4,2\nb,0,0,4,2\n",
+                   "two CASE aggregates or two scalar subqueries were taken for one");
+    // UPDATE and DELETE may use subqueries, which see the table as it was before the change.
+    require_output(run(directory.path(), "USE d;\nUPDATE o SET priority = (SELECT MAX(priority) FROM o) "
+                                         "WHERE status IN (SELECT status FROM o WHERE priority IS NULL);\n"
+                                         "DELETE FROM o WHERE status IN (SELECT status FROM o WHERE priority = 2 AND status = 'b');\n"
+                                         ".mode csv\nSELECT status, priority FROM o ORDER BY status, priority;\n"),
+                   "Using database d.\n3 rows updated.\n1 row deleted.\nstatus,priority\na,2\na,2\na,2\n",
+                   "UPDATE or DELETE with a subquery changed the wrong rows");
+    // Results saved to a .tsv file are tab-separated, so they load back as the same columns.
+    const auto saved = directory.path() / "by.tsv";
+    require_output(run(directory.path(), "USE d;\nSELECT status, COUNT(*) AS n FROM o GROUP BY status INTO " + quoted(saved) +
+                                             ";\nCREATE TABLE counts FROM " + quoted(saved) + ";\n.mode csv\nSELECT SUM(n) FROM counts;\n"),
+                   "Using database d.\n1 row written to " + saved.string() + ".\nTable counts created with 1 row.\nSUM(n)\n3\n",
+                   "a .tsv result did not load back as its columns");
+    require_error(run(directory.path(), "USE d; SELECT COUNT(*), COUNT(DISTINCT status) FROM o;"),
+                  "COUNT(*) cannot be combined with DISTINCT aggregates", "mixing COUNT(*) with DISTINCT was not explained");
+    // A double literal never matches an integer one, so a / 2 is not the grouped a / 2.0.
+    require_error(run(directory.path(), "USE d; SELECT priority / 2 FROM o GROUP BY priority / 2.0;"), "must appear in GROUP BY",
+                  "an integer expression matched a grouped double expression");
+}
+
+void test_mixed_keys_and_quantified() {
+    rqe::test::TemporaryDirectory directory;
+    write(directory.path() / "i.csv", "a,b\n5,1\n7,2\n");
+    write(directory.path() / "d.csv", "d,e\n5.0,1\n7.0,3\n");
+    write(directory.path() / "s.csv", "k\n5\n5\n\n");
+    write(directory.path() / "t.csv", "k\n5\n6\n7\n");
+    const std::string setup = "CREATE DATABASE x; USE x;\nCREATE TABLE i FROM " + quoted(directory.path() / "i.csv") +
+                              ";\nCREATE TABLE d FROM " + quoted(directory.path() / "d.csv") + ";\nCREATE TABLE s FROM " +
+                              quoted(directory.path() / "s.csv") + ";\nCREATE TABLE t FROM " + quoted(directory.path() / "t.csv") + ";\n.mode csv\n";
+    // An INTEGER key meets a DOUBLE key as DOUBLE, while the INTEGER column keeps its type above the join, even beside another key.
+    require_output(run(directory.path(), setup +
+                       "SELECT i.a / 2, i.a FROM i JOIN d ON i.a = d.d ORDER BY 2;\n"
+                       "SELECT * FROM i JOIN d ON i.b = d.e AND d.d = i.a;\n"
+                       ".join hash\nSELECT i.a % 2, d.e FROM i FULL JOIN d ON i.a = d.d AND i.b = d.e ORDER BY 1 NULLS LAST, 2;\n"),
+                   "Database x created.\nUsing database x.\nTable i created with 2 rows.\nTable d created with 2 rows.\n"
+                   "Table s created with 3 rows.\nTable t created with 3 rows.\ni.a / 2,a\n2,5\n3,7\na,b,d,e\n5,1,5,1\ni.a % 2,e\n1,1\n1,\n,3\n",
+                   "an INTEGER and DOUBLE join changed a column's type or paired the wrong rows");
+    // Every ANY and ALL form works anywhere, and IN with an expression on its left works joined by AND, with SQL's NULL rules.
+    require_output(run(directory.path(), "USE x;\n.mode csv\n"
+                                         "SELECT a, a = ALL (SELECT k FROM s), a <> ANY (SELECT k FROM s), a = ANY (SELECT k FROM s), "
+                                         "a <> ALL (SELECT k FROM s), a = ALL (SELECT k FROM s WHERE k IS NOT NULL) FROM i ORDER BY a;\n"
+                                         "SELECT a, a = ALL (SELECT k FROM t), a <> ANY (SELECT k FROM t), a + 1 = ANY (SELECT k FROM t), "
+                                         "a + 1 <> ALL (SELECT k FROM t) FROM i ORDER BY a;\n"
+                                         "SELECT a FROM i WHERE a + 0 IN (SELECT k FROM s) AND b > 0;\n"
+                                         "SELECT ROUND(-0.25), ROUND(0.5);\n"),
+                   "Using database x.\na,a = ALL (SELECT k FROM s),a <> ANY (SELECT k FROM s),a = ANY (SELECT k FROM s),"
+                   "a <> ALL (SELECT k FROM s),a = ALL (SELECT k FROM s WHERE k IS NOT NULL)\n5,,,true,false,true\n7,false,true,,,false\n"
+                   "a,a = ALL (SELECT k FROM t),a <> ANY (SELECT k FROM t),(a + 1) = ANY (SELECT k FROM t),(a + 1) <> ALL (SELECT k FROM t)\n"
+                   "5,false,true,true,false\n7,false,true,false,true\n"
+                   "a\n5\nROUND(-0.25),ROUND(0.5)\n0,1\n",
+                   "ANY, ALL, or IN with an expression gave a wrong answer");
+}
+
+// Two hash joins in one plan, each between witnesses, must leave each other and their witnesses room, which wide rows under a large budget test.
+void test_chained_hash_joins() {
+    rqe::test::TemporaryDirectory directory;
+    std::uint64_t state = 3;
+    const auto next = [&state](std::uint64_t bound) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (state >> 33) % bound;
+    };
+    const int customers = 20000;
+    std::vector<bool> nz(customers + 1);
+    std::string text = "id,first,last,email,country,city,signup,points,active,credit\n";
+    for (int i = 1; i <= customers; i++) {
+        nz[i] = next(5) == 0;
+        text += std::to_string(i) + ",Name" + std::to_string(i % 97) + ",Last" + std::to_string(i % 89) + ",user" + std::to_string(i) +
+                "@example.com," + (nz[i] ? "NZ" : "US") + ",City" + std::to_string(i % 50) + ",2022-04-22," + std::to_string(next(1000)) +
+                ",true," + std::to_string(next(10000)) + ".5\n";
+    }
+    write(directory.path() / "c.csv", text);
+    std::vector<std::uint64_t> order_customer(100001);
+    text = "id,customer,date,status,ship,priority,total\n";
+    for (int i = 1; i <= 100000; i++) {
+        order_customer[i] = next(21000) + 1;
+        text += std::to_string(i) + "," + std::to_string(order_customer[i]) + ",2023-01-04,delivered,GB," + std::to_string(next(4)) + "," +
+                std::to_string(next(100000)) + ".25\n";
+    }
+    write(directory.path() / "o.csv", text);
+    std::vector<std::uint64_t> payments_of(101001);
+    text = "id,order_id,method,amount,paid,refunded\n";
+    for (int i = 1; i <= 93000; i++) {
+        const std::uint64_t order = next(101000) + 1;
+        payments_of[order]++;
+        text += std::to_string(i) + "," + std::to_string(order) + ",bank," + std::to_string(next(100000)) + ".75,2021-02-06 23:02:01,false\n";
+    }
+    write(directory.path() / "p.csv", text);
+    // Each NZ customer gives a row per order and payment, a row for an order without payments, and a row without orders.
+    std::vector<std::uint64_t> orders_of(customers + 1);
+    std::uint64_t rows = 0, with_order = 0, with_payment = 0;
+    for (int i = 1; i <= 100000; i++) {
+        if (order_customer[i] <= static_cast<std::uint64_t>(customers) && nz[order_customer[i]]) {
+            orders_of[order_customer[i]]++;
+            const std::uint64_t paid = payments_of[i];
+            rows += std::max<std::uint64_t>(paid, 1);
+            with_order += std::max<std::uint64_t>(paid, 1);
+            with_payment += paid;
+        }
+    }
+    for (int c = 1; c <= customers; c++) {
+        rows += nz[c] && orders_of[c] == 0;
+    }
+    const auto outcome = run(directory.path(), "CREATE DATABASE d; USE d;\nCREATE TABLE c FROM " + quoted(directory.path() / "c.csv") +
+                                                   ";\nCREATE TABLE o FROM " + quoted(directory.path() / "o.csv") + ";\nCREATE TABLE p FROM " +
+                                                   quoted(directory.path() / "p.csv") + ";\n.mode csv\n"
+                                                   "SELECT COUNT(*), COUNT(o.id), COUNT(y.id) FROM c LEFT JOIN o ON c.id = o.customer "
+                                                   "LEFT JOIN p y ON o.id = y.order_id WHERE c.country = 'NZ';\n",
+                             100000000, true);
+    require(outcome.code == 0 && outcome.out.ends_with("COUNT(*),COUNT(o.id),COUNT(y.id)\n" + std::to_string(rows) + "," +
+                                                       std::to_string(with_order) + "," + std::to_string(with_payment) + "\n"),
+            ("a chain of hash joins failed or miscounted: " + outcome.err + outcome.out).c_str());
+}
+
+void test_stats() {
+    rqe::test::TemporaryDirectory directory;
+    write(directory.path() / "t.csv", "k,v\n3,c\n1,a\n2,b\n");
+    const auto outcome = run(directory.path(), "CREATE DATABASE d; USE d;\nCREATE TABLE t FROM " + quoted(directory.path() / "t.csv") +
+                                                   ";\n.stats on\n.mode csv\nUSE d;\nSELECT v FROM t ORDER BY k;\n.stats off\nSELECT v FROM t ORDER BY k;\n");
+    require(outcome.code == 0, "the statements with .stats failed");
+    const std::string& out = outcome.out;
+    // USE runs no plan, so only the first query prints measurements, and without color when not writing to a terminal.
+    require(out.starts_with("Database d created.\nUsing database d.\nTable t created with 3 rows.\nUsing database d.\nv\na\nb\nc\nStats\n  Time  "),
+            ("the measurements did not follow the rows:\n" + out).c_str());
+    require(out.find("Stats\n") == out.rfind("Stats\n"), ".stats off did not stop the measurements");
+    require(out.find("  Rows         3 scanned, 3 returned\n") != std::string::npos, "the row counts were wrong");
+    require(out.find("  Sort 1       3 rows, in memory, at least 3 comparisons by log2(N!)\n") != std::string::npos,
+            ("the sort line was wrong:\n" + out).c_str());
+    require(out.find('\x1b') == std::string::npos, "measurements were colored outside a terminal");
+}
+
+void test_stats_format() {
+    rqe::sql::StatsReport report;
+    report.budget_bytes = 1 << 20;
+    report.stats.peak_bytes = 1 << 19;
+    report.rows_returned = 5;
+    report.milliseconds = 1.5;
+    report.stats.execution.rows_scanned = 1234567;
+    rqe::SortMetrics sort;
+    sort.input_rows = sort.output_rows = 100;
+    sort.initial_run_count = 2;
+    sort.initial_run_rows = 100;
+    sort.initial_run_bytes = 4096;
+    sort.final_fan_in = 2;
+    report.stats.execution.sort_metrics.push_back(sort);
+    rqe::HashJoinMetrics join;
+    join.probe_rows = 10;
+    join.build_rows = 4;
+    join.partitions = 8;
+    join.spilled_partitions = 2;
+    join.spilled_rows = 6;
+    join.partition_passes = join.deepest_pass = 1;
+    report.stats.execution.hash_join_metrics.push_back(join);
+    const std::string plain = rqe::sql::format_stats(report, false);
+    require(plain == "Stats\n"
+                     "  Time         1.5 ms\n"
+                     "  Rows         1,234,567 scanned, 5 returned\n"
+                     "  Comparisons  0 rows, 0 key columns\n"
+                     "  I/O          0 B read, 0 B written\n"
+                     "  Memory       512.0 KiB peak of a 1.0 MiB budget (50%)\n"
+                     "  Sort 1       100 rows, spilled 2 runs averaging 50 rows (4.0 KiB), final fan-in 2, at least 525 comparisons by log2(N!)\n"
+                     "  Hash join 1  10 probe and 4 build rows, 8 partitions, 2 spilled with 6 rows, 1 later pass, deepest 1\n",
+            ("the plain measurements were laid out wrongly:\n" + plain).c_str());
+    const std::string colored = rqe::sql::format_stats(report, true);
+    require(colored.find("\x1b[36mRows         \x1b[0m") != std::string::npos && colored.find("\x1b[33mspilled 2 runs\x1b[0m") != std::string::npos &&
+                colored.find("\x1b[32m(50%)\x1b[0m") != std::string::npos,
+            "the colored measurements lacked their colors");
+}
+
 int main() {
     return rqe::test::run_tests({
         {"inference", test_inference},
@@ -361,5 +543,10 @@ int main() {
         {"expressions and NULL logic", test_expressions_and_null_logic},
         {"errors", test_errors},
         {"output files", test_output_files},
+        {"aggregates, changes, and exports", test_aggregates_changes_and_exports},
+        {"mixed keys and quantified comparisons", test_mixed_keys_and_quantified},
+        {"chained hash joins", test_chained_hash_joins},
+        {"stats", test_stats},
+        {"stats format", test_stats_format},
     });
 }

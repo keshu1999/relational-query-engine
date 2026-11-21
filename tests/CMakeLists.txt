@@ -382,6 +382,16 @@ add_test(NAME driver_sql
 )
 set_tests_properties(driver_sql PROPERTIES LABELS "driver;sql")
 
+# Random queries checked against SQLite, which needs Python 3 and skips itself when its sqlite3 module is missing or old.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME sql_oracle
+        COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/sql/oracle.py"
+            --engine $<TARGET_FILE:rqe_driver> --work "${CMAKE_CURRENT_BINARY_DIR}/sql-oracle" --seed 1 --queries 200
+    )
+    set_tests_properties(sql_oracle PROPERTIES LABELS "sql;oracle" SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
+
 add_test(NAME driver_queries
     COMMAND ${CMAKE_COMMAND}
         "-DDRIVER=$<TARGET_FILE:rqe_driver>"

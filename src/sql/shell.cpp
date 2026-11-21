@@ -37,6 +37,7 @@ constexpr const char* help_text =
     "  .mode table|csv|tsv   how results print\n"
     "  .output FILE|stdout   send results to a new CSV file, or back to the terminal\n"
     "  .timer on|off         show how long each statement took\n"
+    "  .stats on|off         show rows, comparisons, I/O, memory, sorts and hash joins after each statement\n"
     "  .witness on|off       verify each operator's result while it runs (default on)\n"
     "  .join merge|hash      join by sorting both inputs, or by hashing (default merge)\n"
     "  .memory BYTES         the memory budget for each statement\n"
@@ -86,7 +87,8 @@ enum class Mode { Table, Csv, Tsv };
 class Shell {
 public:
     Shell(const ShellOptions& options, std::ostream& out, std::ostream& err)
-        : session_(options.session), interactive_(options.interactive), out_(out), err_(err) {}
+        : session_(options.session), interactive_(options.interactive), out_(out), err_(err), stats_(options.stats),
+          color_(options.color) {}
 
     // Runs one source of input, returning false when an error should stop the shell.
     bool run(std::istream& in) {
@@ -128,14 +130,24 @@ public:
             for (const auto& statement : parse_statements(text)) {
                 const auto start = std::chrono::steady_clock::now();
                 StatementResult result = session_.execute(statement);
+                // The plans the session ran while planning or changing a table count with the plan of the shown rows.
+                StatsReport report;
+                report.stats = session_.statement_stats();
                 if (result.plan) {
-                    show(*result.plan, result.into);
+                    ExecutionContext context = session_.make_context();
+                    report.rows_returned = show(*result.plan, result.into, context);
+                    report.stats.add(context);
                 } else {
                     out_ << result.message << '\n';
                 }
+                const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
                 if (timer_) {
-                    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
                     out_ << "Time: " << elapsed.count() << " ms\n";
+                }
+                if (stats_ && report.stats.plans > 0) {
+                    report.budget_bytes = session_.options().memory_bytes;
+                    report.milliseconds = elapsed.count();
+                    out_ << format_stats(report, color_);
                 }
             }
             return true;
@@ -158,29 +170,32 @@ private:
         return session_.database().empty() ? "rqe> " : "rqe(" + session_.database() + ")> ";
     }
 
-    void show(const Plan& plan, const std::string& into) {
-        ExecutionContext context = session_.make_context();
+    // Prints or saves a plan's rows and returns how many there were.
+    std::uint64_t show(const Plan& plan, const std::string& into, ExecutionContext& context) {
         if (!into.empty()) {
-            const auto rows = write_csv(plan, into, context, CsvOptions{}, session_.buffer_bytes());
+            CsvOptions options;
+            options.delimiter = delimiter_for(into);
+            const auto rows = write_csv(plan, into, context, options, session_.buffer_bytes());
             out_ << rows << " row" << (rows == 1 ? "" : "s") << " written to " << into << ".\n";
-            return;
+            return rows;
         }
         if (file_) {
-            (void)write_csv(plan, *file_, context, CsvOptions{}, session_.buffer_bytes());
+            CsvOptions options;
+            options.delimiter = file_delimiter_;
+            const auto rows = write_csv(plan, *file_, context, options, session_.buffer_bytes());
             file_->flush();
-            return;
+            return rows;
         }
         if (mode_ != Mode::Table) {
             CsvOptions options;
             options.delimiter = mode_ == Mode::Csv ? ',' : '\t';
-            (void)write_csv(plan, out_, context, options, session_.buffer_bytes());
-            return;
+            return write_csv(plan, out_, context, options, session_.buffer_bytes());
         }
-        table(plan, context);
+        return table(plan, context);
     }
 
     // Column widths come from the header and the first rows, and later rows only widen their own lines.
-    void table(const Plan& plan, ExecutionContext& context) {
+    std::uint64_t table(const Plan& plan, ExecutionContext& context) {
         const Schema& schema = plan.schema();
         const std::size_t width = schema.column_count();
         std::vector<std::size_t> widths(width);
@@ -239,6 +254,7 @@ private:
         }
         iterator->close();
         out_ << "(" << count << " row" << (count == 1 ? "" : "s") << ")\n";
+        return count;
     }
 
     bool on_off(const std::vector<std::string>& args, bool& setting) {
@@ -289,6 +305,7 @@ private:
                         throw std::invalid_argument(args[1] + " already exists, and results never replace a file");
                     }
                     file_ = std::make_unique<std::ofstream>(args[1], std::ios::binary);
+                    file_delimiter_ = delimiter_for(args[1]);
                     if (!*file_) {
                         file_.reset();
                         throw std::invalid_argument("cannot create " + args[1]);
@@ -296,6 +313,8 @@ private:
                 }
             } else if (name == ".timer") {
                 return on_off(args, timer_);
+            } else if (name == ".stats") {
+                return on_off(args, stats_);
             } else if (name == ".witness") {
                 return on_off(args, session_.options().witnessed);
             } else if (name == ".join" && args.size() == 2 && (args[1] == "merge" || args[1] == "hash")) {
@@ -323,8 +342,12 @@ private:
     std::ostream& err_;
     Mode mode_ = Mode::Table;
     bool timer_ = false;
+    bool stats_ = false;
+    bool color_ = false;
     bool quit_ = false;
     std::unique_ptr<std::ofstream> file_;
+    // Results saved to a .tsv file are separated by tabs, as loading one expects, and other files by commas.
+    char file_delimiter_ = ',';
 };
 
 }

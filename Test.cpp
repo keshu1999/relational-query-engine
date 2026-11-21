@@ -133,6 +133,7 @@ void print_usage(std::ostream& output) {
            << "           or --join FILE --join-schema SPEC [--on PAIRS] [--mode MODE] [--hash], and --in-stream\n"
            << "           moves distinct or grouping out of the sort.\n"
            << "       Test.exe sql [--data DIR] [--memory BYTES] [-f SCRIPT]... [-c STATEMENT]... [--no-witness] [--hash]\n"
+           << "                [--stats]\n"
            << "           opens a SQL shell over databases stored under DIR (default rqe-data), or runs the scripts\n"
            << "           and statements given. Type .help in the shell for examples.\n"
            << "       Test.exe join-bench ROWS MEMORY_BYTES [KEYS] [MODE]\n"
@@ -1025,6 +1026,8 @@ int sql_command(int argc, char* argv[]) {
                 options.session.witnessed = false;
             } else if (flag == "--hash") {
                 options.session.hash_joins = true;
+            } else if (flag == "--stats") {
+                options.stats = true;
             } else {
                 throw std::invalid_argument("unknown option '" + std::string{flag} + "'");
             }
@@ -1038,6 +1041,7 @@ int sql_command(int argc, char* argv[]) {
 #else
     options.interactive = options.commands.empty() && options.scripts.empty() && isatty(STDIN_FILENO);
 #endif
+    options.color = use_color(1);
     try {
         return rqe::sql::run_shell(options, std::cin, std::cout, std::cerr);
     } catch (const std::exception& error) {

@@ -150,10 +150,20 @@ std::string output_name(const SelectItem& item) {
         return item.expr->name;
     }
     std::string text = canonical(*item.expr);
-    if (text.size() > 2 && text.front() == '(' && text.back() == ')') {
-        text = text.substr(1, text.size() - 2);
+    // Only parentheses around the whole text go, not the two ends of (a + 1) = ANY (SELECT ...), and none inside quotes count.
+    int depth = 0;
+    bool quoted = false;
+    for (std::size_t i = 0; i < text.size(); i++) {
+        if (text[i] == '\'') {
+            quoted = !quoted;
+        } else if (!quoted && (text[i] == '(' || text[i] == ')')) {
+            depth += text[i] == '(' ? 1 : -1;
+            if (depth == 0 && i + 1 < text.size()) {
+                return text;
+            }
+        }
     }
-    return text;
+    return text.size() > 2 && text.front() == '(' && text.back() == ')' ? text.substr(1, text.size() - 2) : text;
 }
 
 bool numeric(DataType type) {
@@ -187,6 +197,10 @@ public:
         return result;
     }
 
+    BoundPtr bind_now(const Expr& expr, const Scope& scope) const {
+        return bind_expression(expr, scope, subquery_hook(scope, {}));
+    }
+
 private:
     TableInfo table_info(const TableRef& ref) const {
         if (context_.database.empty()) {
@@ -211,12 +225,14 @@ private:
                   const std::vector<std::pair<std::size_t, std::size_t>>& keys, const Expr& at) const {
         SortKey left_key;
         SortKey right_key;
-        for (const auto& [l, r] : keys) {
-            // An INTEGER key meeting a DOUBLE key is compared as DOUBLE, as the comparison l = r would be.
+        const std::size_t left_width = left.scope.size();
+        const std::size_t right_width = right.scope.size();
+        for (auto [l, r] : keys) {
+            // An INTEGER key meeting a DOUBLE key is compared as DOUBLE, as l = r would be, through a copy that the join's output drops.
             if (left.scope[l].type == DataType::Int64 && right.scope[r].type == DataType::Double) {
-                widen_column(left, l);
+                l = add_double(left, l);
             } else if (left.scope[l].type == DataType::Double && right.scope[r].type == DataType::Int64) {
-                widen_column(right, r);
+                r = add_double(right, r);
             }
             if (left.scope[l].type != right.scope[r].type) {
                 fail_at(at, "join keys " + left.scope[l].name + " and " + right.scope[r].name + " have different types (" +
@@ -234,21 +250,47 @@ private:
                                          witnessed_sort(std::move(right.plan), context_.options, right_key), left_key,
                                          right_key, mode, context_.options);
         }
+        const std::size_t left_total = left.scope.size();
         result.scope = std::move(left.scope);
         if (forms_pairs(mode)) {
             result.scope.insert(result.scope.end(), right.scope.begin(), right.scope.end());
         }
         refresh(result);
+        if (left_total > left_width || right.scope.size() > right_width) {
+            std::vector<std::size_t> kept;
+            Scope scope;
+            for (std::size_t i = 0; i < result.scope.size(); i++) {
+                if (i < left_width || (i >= left_total && i < left_total + right_width)) {
+                    kept.push_back(i);
+                    scope.push_back(result.scope[i]);
+                }
+            }
+            result.plan = std::make_unique<ProjectPlan>(std::move(result.plan), kept);
+            result.scope = std::move(scope);
+        }
         return result;
     }
 
-    void widen_column(Relation& relation, std::size_t index) const {
-        std::vector<DataType> types;
-        for (const auto& column : relation.scope) {
-            types.push_back(column.type);
+    // Appends a DOUBLE copy of an INTEGER column to compare it with a DOUBLE key, and returns the copy's position.
+    static std::size_t add_double(Relation& relation, std::size_t index) {
+        std::vector<BoundPtr> expressions;
+        std::vector<Column> columns;
+        for (std::size_t i = 0; i < relation.scope.size(); i++) {
+            expressions.push_back(column_ref(i, relation.scope[i]));
+            columns.emplace_back(relation.scope[i].name, relation.scope[i].type, relation.scope[i].nullable);
         }
-        types[index] = DataType::Double;
-        relation = widen(std::move(relation), types);
+        const ScopeColumn& source = relation.scope[index];
+        auto copy = std::make_shared<Bound>();
+        copy->kind = Bound::Kind::Function;
+        copy->op = "COALESCE";
+        copy->type = DataType::Double;
+        copy->nullable = source.nullable;
+        copy->args.push_back(column_ref(index, source));
+        expressions.push_back(copy);
+        columns.emplace_back(source.name, DataType::Double, source.nullable);
+        relation.scope.push_back(ScopeColumn{"", "", DataType::Double, source.nullable});
+        relation.plan = std::make_unique<ComputePlan>(std::move(relation.plan), Schema{columns}, expressions);
+        return relation.scope.size() - 1;
     }
 
     // Whether a subquery names a column only the outer query has, which only EXISTS joined by AND in WHERE supports.
@@ -285,7 +327,7 @@ private:
 
     void require_uncorrelated(const Expr& at, const Scope& outer) const {
         if (correlated(*at.query, outer)) {
-            fail_at(at, "a subquery that refers to the outer query is only supported as EXISTS in a WHERE condition joined by AND");
+            fail_at(at, "a subquery that refers to the outer query is only supported as EXISTS in the WHERE condition of a SELECT, joined by AND");
         }
     }
 
@@ -318,29 +360,7 @@ private:
                 return bind_literal(Value{found != expr.negated});
             }
             if (expr.kind == ExprKind::InQuery) {
-                Relation relation = subquery_relation(expr, *expr.query);
-                auto left = bind_expression(*expr.args[0], scope, subquery_hook(scope, next));
-                const DataType type = relation.scope[0].type;
-                if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
-                    fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
-                }
-                // These values live in the plan, outside the budget, so the list is kept small, and the AND form joins instead.
-                constexpr std::size_t most = 10000;
-                auto rows = context_.run(*relation.plan, most + 1);
-                if (rows.size() > most) {
-                    fail_at(expr, "IN with a subquery of over 10,000 rows is only supported as a WHERE condition joined by AND");
-                }
-                auto list = std::make_shared<Bound>();
-                list->kind = Bound::Kind::InList;
-                list->type = DataType::Boolean;
-                list->negated = expr.negated;
-                list->args.push_back(std::move(left));
-                for (auto& row : rows) {
-                    list->nullable = list->nullable || row[0].is_null();
-                    list->args.push_back(bind_literal(std::move(row[0])));
-                }
-                list->nullable = list->nullable || list->args[0]->nullable;
-                return list;
+                return in_list(expr, expr.negated, scope, next);
             }
             if (expr.kind == ExprKind::Quantified) {
                 return quantified(expr, scope, next);
@@ -349,10 +369,47 @@ private:
         };
     }
 
+    // x IN (subquery) as a list of the subquery's values, for where a semi join cannot go.
+    BoundPtr in_list(const Expr& expr, bool negated, const Scope& scope, const BindHook& next) const {
+        Relation relation = subquery_relation(expr, *expr.query);
+        auto left = bind_expression(*expr.args[0], scope, subquery_hook(scope, next));
+        const DataType type = relation.scope[0].type;
+        if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
+            fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
+        }
+        // These values live in the plan, outside the budget, so the list is kept small, and the AND form joins instead.
+        constexpr std::size_t most = 10000;
+        auto rows = context_.run(*relation.plan, most + 1);
+        if (rows.size() > most) {
+            fail_at(expr, "IN with a subquery of over 10,000 rows is only supported as a WHERE condition joined by AND, with a column on its left");
+        }
+        auto list = std::make_shared<Bound>();
+        list->kind = Bound::Kind::InList;
+        list->type = DataType::Boolean;
+        list->negated = negated;
+        list->args.push_back(std::move(left));
+        for (auto& row : rows) {
+            list->nullable = list->nullable || row[0].is_null();
+            list->args.push_back(bind_literal(std::move(row[0])));
+        }
+        list->nullable = list->nullable || list->args[0]->nullable;
+        return list;
+    }
+
+    static BoundPtr connective(Bound::Kind kind, BoundPtr left, BoundPtr right) {
+        auto result = std::make_shared<Bound>();
+        result->kind = kind;
+        result->type = DataType::Boolean;
+        result->nullable = true;
+        result->args = {std::move(left), std::move(right)};
+        return result;
+    }
+
     // x op ANY or ALL (subquery) compares x with the subquery's smallest or largest value, with SQL's rules for empty results and NULLs.
+    // = ANY is IN and <> ALL is NOT IN, while = ALL needs both extremes equal to x and <> ANY either one different.
     BoundPtr quantified(const Expr& expr, const Scope& scope, const BindHook& next) const {
-        if (expr.name == "=" || expr.name == "<>") {
-            fail_at(expr, "= ANY and <> ALL are supported as WHERE conditions joined by AND, and = ALL and <> ANY are not supported");
+        if ((expr.name == "=") != expr.all && (expr.name == "=" || expr.name == "<>")) {
+            return in_list(expr, expr.all, scope, next);
         }
         Relation relation = subquery_relation(expr, *expr.query);
         const DataType type = relation.scope[0].type;
@@ -369,17 +426,26 @@ private:
         if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
             fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
         }
-        const bool greater = expr.name == ">" || expr.name == ">=";
-        // ANY needs the comparison to hold for the most favorable value, and ALL for the least favorable one.
-        const bool use_low = expr.all ? !greater : greater;
-        auto compare = std::make_shared<Bound>();
-        compare->kind = Bound::Kind::Compare;
-        compare->type = DataType::Boolean;
-        compare->op = expr.name;
-        compare->nullable = true;
-        compare->args = {left, bind_literal(std::move(row[use_low ? 2 : 3]))};
+        const auto compare = [&](Value extreme) {
+            auto bound = std::make_shared<Bound>();
+            bound->kind = Bound::Kind::Compare;
+            bound->type = DataType::Boolean;
+            bound->op = expr.name;
+            bound->nullable = true;
+            bound->args = {left, bind_literal(std::move(extreme))};
+            return bound;
+        };
+        const Bound::Kind joined = expr.all ? Bound::Kind::And : Bound::Kind::Or;
+        BoundPtr test;
+        if (expr.name == "=" || expr.name == "<>") {
+            test = connective(joined, compare(std::move(row[2])), compare(std::move(row[3])));
+        } else {
+            const bool greater = expr.name == ">" || expr.name == ">=";
+            // ANY needs the comparison to hold for the most favorable value, and ALL for the least favorable one.
+            test = compare(std::move(row[(expr.all ? !greater : greater) ? 2 : 3]));
+        }
         if (non_null == rows) {
-            return compare;
+            return test;
         }
         auto unknown = std::make_shared<Bound>();
         unknown->kind = Bound::Kind::Literal;
@@ -387,12 +453,7 @@ private:
         unknown->untyped_null = true;
         unknown->nullable = true;
         unknown->literal = Value::null(DataType::Boolean);
-        auto result = std::make_shared<Bound>();
-        result->kind = expr.all ? Bound::Kind::And : Bound::Kind::Or;
-        result->type = DataType::Boolean;
-        result->nullable = true;
-        result->args = {compare, unknown};
-        return result;
+        return connective(joined, std::move(test), std::move(unknown));
     }
 
     // Scopes of the tables in a FROM clause, without planning them.
@@ -461,9 +522,12 @@ private:
                 rownums.push_back(conjunct);
                 continue;
             }
-            const bool joinable = conjunct->kind == ExprKind::InQuery || conjunct->kind == ExprKind::Exists ||
-                                  (conjunct->kind == ExprKind::Quantified &&
-                                   ((conjunct->name == "=" && !conjunct->all) || (conjunct->name == "<>" && conjunct->all)));
+            // IN and its = ANY and <> ALL forms join only with a column on the left, and otherwise test a list of values.
+            const bool joinable = conjunct->kind == ExprKind::Exists ||
+                                  ((conjunct->kind == ExprKind::InQuery ||
+                                    (conjunct->kind == ExprKind::Quantified &&
+                                     ((conjunct->name == "=" && !conjunct->all) || (conjunct->name == "<>" && conjunct->all)))) &&
+                                   conjunct->args[0]->kind == ExprKind::Column);
             if (joinable) {
                 subqueries.push_back(conjunct);
                 continue;
@@ -819,8 +883,11 @@ private:
         std::vector<Aggregate> aggregates;
         for (const auto* call : calls) {
             if (call->star) {
-                if (call->name != "COUNT" || distinct) {
+                if (call->name != "COUNT") {
                     fail_at(*call, call->name + "(*) is not supported, only COUNT(*)");
+                }
+                if (distinct) {
+                    fail_at(*call, "COUNT(*) cannot be combined with DISTINCT aggregates, which must all be DISTINCT over one expression");
                 }
                 aggregates.push_back(Aggregate::count_rows("a" + std::to_string(aggregates.size())));
                 continue;
@@ -1157,6 +1224,10 @@ PlannedQuery plan_query(const Query& query, const PlannerContext& context) {
     Planner planner{context};
     Relation relation = planner.query(query);
     return PlannedQuery{std::move(relation.plan), query.into};
+}
+
+BoundPtr bind_with_subqueries(const Expr& expr, const Scope& scope, const PlannerContext& context) {
+    return Planner{context}.bind_now(expr, scope);
 }
 
 RowPredicate predicate_of(BoundPtr condition) {

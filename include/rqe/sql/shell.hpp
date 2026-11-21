@@ -17,6 +17,9 @@ struct ShellOptions {
     std::vector<std::string> scripts;
     // Whether to show prompts and keep going after an error, as a terminal user expects.
     bool interactive = false;
+    // Whether to print measurements after each statement, as .stats on does, and whether to color them for a terminal.
+    bool stats = false;
+    bool color = false;
 };
 
 // Reads statements ending in ';' and dot-commands such as .help and .tables, runs them, and prints messages and results.

@@ -178,7 +178,12 @@ std::vector<std::vector<Value>> Session::run_rows(const Plan& plan, std::size_t 
         throw;
     }
     iterator->close();
+    stats_.add(context);
     return rows;
+}
+
+const StatementStats& Session::statement_stats() const noexcept {
+    return stats_;
 }
 
 PlannerContext Session::planner_context() const {
@@ -199,6 +204,7 @@ std::string Session::require_database() const {
 }
 
 StatementResult Session::execute(const Statement& statement) {
+    stats_ = {};
     return std::visit([this](const auto& node) -> StatementResult {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, CreateDatabase>) {
@@ -292,6 +298,7 @@ std::uint64_t Session::append(const TableInfo& table, const Plan& rows) {
     Scratch scratch{catalog_.scratch_path(require_database(), table.name)};
     ExecutionContext context = make_context();
     const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+    stats_.add(context);
     check_unique(table, {table.data, scratch.path()});
     append_rows(scratch.path(), table.data);
     return written;
@@ -301,6 +308,7 @@ std::uint64_t Session::rewrite(const TableInfo& table, const Plan& rows) {
     Scratch scratch{catalog_.scratch_path(require_database(), table.name)};
     ExecutionContext context = make_context();
     const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+    stats_.add(context);
     check_unique(table, {scratch.path()});
     fs::rename(scratch.path(), table.data);
     return written;
@@ -337,6 +345,7 @@ StatementResult Session::create_table(const CreateTable& create) {
     const CsvScanPlan rows{schema, source, input, buffer_bytes()};
     ExecutionContext context = make_context();
     const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+    stats_.add(context);
     const TableInfo table = catalog_.create_table(database, create.name, schema, unique);
     try {
         check_unique(table, {scratch.path()});
@@ -445,9 +454,11 @@ StatementResult Session::insert(const Insert& insert) {
 StatementResult Session::update(const Update& update) {
     const TableInfo table = catalog_.table(require_database(), update.table);
     const Scope scope = table_scope(table);
+    // Subqueries run before the table is rewritten, so they see it as it was, as in standard SQL.
+    const PlannerContext context = planner_context();
     BoundPtr condition;
     if (update.where) {
-        condition = bind_expression(*update.where, scope);
+        condition = bind_with_subqueries(*update.where, scope, context);
         require_condition(*condition);
     }
     std::vector<BoundPtr> expressions;
@@ -462,7 +473,7 @@ StatementResult Session::update(const Update& update) {
         }
         assigned[index] = true;
         const Column& column = table.schema.column(index);
-        BoundPtr bound = bind_expression(*value, scope);
+        BoundPtr bound = bind_with_subqueries(*value, scope, context);
         if (!bound->untyped_null && !assignable(bound->type, column.type)) {
             throw std::invalid_argument("column " + column.name + " is " + sql_type_name(column.type) +
                                         ", so it cannot take a " + sql_type_name(bound->type) + " value");
@@ -495,7 +506,7 @@ StatementResult Session::remove(const Delete& remove) {
     const TableInfo table = catalog_.table(require_database(), remove.table);
     BoundPtr condition;
     if (remove.where) {
-        condition = bind_expression(*remove.where, table_scope(table));
+        condition = bind_with_subqueries(*remove.where, table_scope(table), planner_context());
         require_condition(*condition);
     }
     const GlobalAggregatePlan count{table_scan(table, buffer_bytes()), {Aggregate::count_rows("n")}};

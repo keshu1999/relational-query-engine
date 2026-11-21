@@ -40,6 +40,9 @@ struct PlannedQuery {
 // NULLs sort last ascending and first descending, as in PostgreSQL.
 [[nodiscard]] PlannedQuery plan_query(const Query& query, const PlannerContext& context);
 
+// Binds an expression whose subqueries run once now and become values, as UPDATE and DELETE need before they rewrite a table.
+[[nodiscard]] BoundPtr bind_with_subqueries(const Expr& expr, const Scope& scope, const PlannerContext& context);
+
 // A predicate for a FilterPlan from a bound condition, true only where the condition is TRUE.
 [[nodiscard]] RowPredicate predicate_of(BoundPtr condition);
 

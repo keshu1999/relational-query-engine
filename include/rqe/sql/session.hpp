@@ -7,6 +7,7 @@
 #include "rqe/sql/ast.hpp"
 #include "rqe/sql/catalog.hpp"
 #include "rqe/sql/planner.hpp"
+#include "rqe/sql/statistics.hpp"
 
 #include <cstddef>
 #include <filesystem>
@@ -52,6 +53,9 @@ public:
     // Runs a plan and returns at most max_rows rows, with strings copied out of the plan's budget.
     [[nodiscard]] std::vector<std::vector<Value>> run_rows(const Plan& plan, std::size_t max_rows) const;
 
+    // What the plans the last statement ran itself measured, such as subqueries while planning and the rows a change wrote.
+    [[nodiscard]] const StatementStats& statement_stats() const noexcept;
+
 private:
     [[nodiscard]] std::string require_database() const;
     [[nodiscard]] PlannerContext planner_context() const;
@@ -68,6 +72,7 @@ private:
     SessionOptions options_;
     Catalog catalog_;
     std::string database_;
+    mutable StatementStats stats_;
 };
 
 }

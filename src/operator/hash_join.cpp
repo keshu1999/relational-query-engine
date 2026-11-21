@@ -450,8 +450,9 @@ private:
     }
 
     // Holds the allowance the pass leaves unused while later passes are due, apart from the cushion, which is held only between calls.
+    // Both leave a sixteenth of the budget free, so operators around this join, such as another join or a witness, can still take rows.
     void hold_idle() {
-        const std::size_t free = pass_free();
+        const std::size_t free = std::min(pass_free(), spare());
         if (free > cushion_) {
             add_idle(free - cushion_);
         }
@@ -460,7 +461,13 @@ private:
 
     void hold_cushion() {
         cushion_hold_.reset();
-        cushion_hold_ = context_.memory().reserve(std::min(cushion_, pass_free()));
+        cushion_hold_ = context_.memory().reserve(std::min({cushion_, pass_free(), spare()}));
+    }
+
+    [[nodiscard]] std::size_t spare() const {
+        const std::size_t remaining = context_.memory().remaining_bytes();
+        const std::size_t margin = context_.memory().limit_bytes() / 16;
+        return remaining > margin ? remaining - margin : 0;
     }
 
     [[nodiscard]] std::size_t writer_cost(int side) const {
