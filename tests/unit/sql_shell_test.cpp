@@ -375,6 +375,11 @@ void test_aggregates_changes_and_exports() {
                                              ";\nCREATE TABLE counts FROM " + quoted(saved) + ";\n.mode csv\nSELECT SUM(n) FROM counts;\n"),
                    "Using database d.\n1 row written to " + saved.string() + ".\nTable counts created with 1 row.\nSUM(n)\n3\n",
                    "a .tsv result did not load back as its columns");
+    // Dropping what is not there with IF EXISTS says so, and INTO never replaces a file.
+    require_output(run(directory.path(), "USE d; DROP TABLE IF EXISTS nope; DROP DATABASE IF EXISTS nope;\n"),
+                   "Using database d.\nTable nope does not exist.\nDatabase nope does not exist.\n", "dropping a missing table reported it dropped");
+    require_error(run(directory.path(), "USE d; SELECT * FROM o INTO " + quoted(saved) + ";"), "already exists, and results never replace a file",
+                  "INTO over an existing file was not refused clearly");
     require_error(run(directory.path(), "USE d; SELECT COUNT(*), COUNT(DISTINCT status) FROM o;"),
                   "COUNT(*) cannot be combined with DISTINCT aggregates", "mixing COUNT(*) with DISTINCT was not explained");
     // A double literal never matches an integer one, so a / 2 is not the grouped a / 2.0.

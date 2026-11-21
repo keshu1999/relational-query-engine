@@ -1,4 +1,4 @@
-Database company dropped.
+Database company does not exist.
 Database company created.
 Using database company.
 Table employees created with 6 rows.

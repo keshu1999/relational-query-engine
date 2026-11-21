@@ -8,7 +8,7 @@ A C++20 query execution engine for memory-constrained relational processing. Pla
 - **Merge and hash joins:** Inner, outer, semi, and anti joins of sorted inputs by merging or of unsorted inputs by hashing, and intersection, union, and difference, with SQL NULL semantics.
 - **Runtime verification:** Input/output witnesses check each operator's result and fail the query on a mismatch.
 - **Your own data:** CSV input and output, typed conditions, projection, and a `run` command that chains them.
-- **SQL:** A shell with databases, tables loaded from CSV with inferred types, `INSERT`, `UPDATE`, `DELETE`, and queries planned onto the same operators.
+- **SQL:** A shell that loads CSV files as tables and plans queries and changes onto the same operators, covered in the [SQL Handbook](SQL_HANDBOOK.md).
 
 ## Quick Start
 
@@ -20,7 +20,6 @@ make test                                 # run every test suite
 ./build/Test.exe sort 100000 1048576      # sort 100,000 generated rows in 1 MiB
 ./build/Test.exe query-4                  # a three-way join over sample data
 make demo-run                             # group a CSV file by department
-make sql                                  # open the SQL shell
 ```
 
 `make` also links the driver as `./Test.exe`. Large sorts and sweeps run several times faster in a Release build, `make BUILD_DIR=out/release BUILD_TYPE=Release`. CMake also works directly:
@@ -47,7 +46,7 @@ ctest --test-dir build --output-on-failure
 | `Witness` | Complete | `make demo-witness`, `test-witness` | Input/output checks for every operator, see [Runtime Verification](#runtime-verification) |
 | Queries 1 to 6 | Complete | `make query-1` ... `query-6` | Each with its own test file, see [Example Queries](#example-queries) |
 | CSV input and output, `run` command | Complete | `make demo-run` | One operation per invocation |
-| SQL shell, catalog, and DML | Complete | `make sql`, `make demo-sql` | See [SQL](#sql) |
+| SQL shell, catalog, and DML | Complete | `make sql`, `make demo-sql` | See the [SQL Handbook](SQL_HANDBOOK.md) |
 | `HashJoin`: every join mode on unsorted inputs | Complete | `make demo-hash-joins`, `join-bench` | Rows in no particular order. Set operations use MergeJoin |
 | Adaptive sort, offset-value coding, cache-sized runs, read-ahead | Complete | See [Extra Credit](#extra-credit) | |
 | Merge sort across storage tiers | Not implemented | | |
@@ -81,14 +80,13 @@ Every feature above runs end to end, with these limits:
 - Offset-value codes stay inside Sort, and cache-sized runs gain only 4 to 10%.
 - Read-ahead hides merge reads, not spill writes, and gains nothing on a cached file system or the modeled HDD.
 - The hash join is slower than the merge join when many rows share each key, and a sort above a witnessed hash join needs at least 64 KiB.
-- The `run` command's conditions have no arithmetic or functions, which [SQL](#sql) provides.
+- The `run` command's conditions have no arithmetic or functions, which the [SQL shell](SQL_HANDBOOK.md) provides.
 
 ### Not Yet Implemented
 
 - Merge sorting across memory, SSD, and HDD tiers
-- A cost-based optimizer that reorders joins and chooses join methods
-- Non-equality joins, cross joins, and derived tables in `FROM`
-- Transactions, indexes, and concurrent access
+- Non-equality joins
+- The SQL shell's own limits are listed in the [SQL Handbook](SQL_HANDBOOK.md#rules-and-limits)
 
 ## Running
 
@@ -173,31 +171,9 @@ PASS: sort
 
 In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument errors, including a flag given twice, exit with 2 before anything runs, and a failure while running, such as a malformed record, exits with 1 after the rows printed so far.
 
-### SQL
+### SQL Shell
 
-`Test.exe sql` opens a shell, and `-f SCRIPT` or `-c STATEMENT` run scripts and statements instead. Databases are folders under `--data DIR` (default `rqe-data`), and each table is a CSV file with a schema file beside it, so tables can be read or edited by hand.
-
-```sql
-CREATE DATABASE school;
-USE school;
-CREATE TABLE students FROM 'students.csv';
-CREATE TABLE grades (id INTEGER NOT NULL, course INTEGER, grade TEXT);
-INSERT INTO grades VALUES (1, 764, 'A'), (2, 540, NULL);
-SELECT s.name, COUNT(*) AS taken FROM students s JOIN grades g ON s.id = g.id
-  WHERE g.grade IN ('A', 'B') GROUP BY s.name HAVING COUNT(*) > 1 ORDER BY taken DESC LIMIT 10;
-UPDATE grades SET grade = 'B' WHERE grade IS NULL;
-SELECT * FROM grades INTO 'grades_copy.csv';
-```
-
-- **Statements:** `CREATE` and `DROP DATABASE`, `USE`, `SHOW DATABASES`, `SHOW TABLES`, `DESCRIBE`, `CREATE TABLE` with `INTEGER`, `DOUBLE`, `TEXT`, or `BOOLEAN` columns, or synonyms such as `BIGINT`, `REAL`, and `VARCHAR`, and `NOT NULL`, `UNIQUE`, or `PRIMARY KEY`, `DROP TABLE`, `INSERT INTO ... VALUES` or `SELECT`, `UPDATE`, and `DELETE`.
-- **Queries:** `SELECT [DISTINCT]` with `*`, expressions, and `AS`, `INNER`, `LEFT`, `RIGHT`, and `FULL [OUTER] JOIN` on equalities, comma joins with equalities in `WHERE`, `GROUP BY` on expressions or select aliases with `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, and `COUNT(DISTINCT ...)`, `HAVING`, `ORDER BY` with `ASC`, `DESC`, and `NULLS FIRST` or `LAST`, `LIMIT` and `OFFSET`, `UNION [ALL]`, `INTERSECT`, `EXCEPT`, and `INTO 'file.csv'`, which writes tabs for a `.tsv` file.
-- **Conditions and expressions:** Comparisons, `AND`, `OR`, `NOT` under three-valued logic, `IS [NOT] NULL`, `BETWEEN`, `IN` with a list or a subquery, `LIKE` with `%` and `_`, `EXISTS`, `ANY` and `ALL`, scalar subqueries, `CASE`, arithmetic, `||`, `ABS`, `ROUND`, `LOWER`, `UPPER`, `TRIM`, `LENGTH`, `COALESCE`, `NULLIF`, and `ROWNUM`.
-- **Plans:** Conditions on one table move below the joins. Joins sort both inputs for a merge join, or hash with `.join hash` or `--hash`, and an `INTEGER` key meeting a `DOUBLE` key is compared as `DOUBLE`. `IN` with a column on its left and `EXISTS`, in conditions joined by `AND`, become semi and anti joins, and every sort, join, grouping, and filter runs between witnesses unless `.witness off` or `--no-witness`.
-- **Type inference:** `CREATE TABLE t FROM 'file'` reads a `.csv` or `.tsv` file with a header line. Each column's type comes from its first non-empty value: `true` or `false` in any case make it `BOOLEAN`, a whole number that fits 64 bits `INTEGER`, another number `DOUBLE`, and anything else `TEXT`. Inferred columns are nullable, and a later row that does not fit its column's type stops the load with its line number before the table exists. A file with a header and no rows is rejected, since its types cannot be inferred. Explicit columns, `CREATE TABLE t (...) FROM 'file'`, override inference.
-- **Changes:** `INSERT`, `UPDATE`, and `DELETE` write the new table to a scratch file that replaces the old one only once types, `NOT NULL`, and `UNIQUE` hold, so a failed statement leaves the table as it was. Their conditions and values may use subqueries, which run once and see the table as it was before the change.
-- **Shell commands:** `.help` lists them with examples. `.mode table|csv|tsv` sets how results print, `.output FILE` sends them to a new file, tab-separated for `.tsv`, and `.import`, `.read`, `.timer`, `.witness`, `.join`, and `.memory` cover the rest.
-- **Measurements:** `.stats on` or `--stats` prints, after each statement, its time, rows scanned and returned, row and key comparisons, bytes read and written, and peak memory against the budget. Then comes a line per sort with its runs, merges, and log₂(N!) bound, and per hash join with its partitions, in color on a terminal unless `NO_COLOR` is set.
-- **Limits:** `ORDER BY` treats NULL as the smallest value, as SQLite does, so NULLs come first ascending and last descending unless `NULLS FIRST` or `LAST` says otherwise. This is only the SQL default, and the C++ `Sort` keeps its own default of NULLs last. Integer division truncates and division by zero gives `NULL`, as in SQLite. `LIKE` matches case. `ROWNUM` numbers rows before `ORDER BY`, as in Oracle. Set operations apply left to right. A query's `DISTINCT` aggregates must all be `DISTINCT` over one expression. Joins need at least one equality, and outer joins only equalities, in `ON`. A subquery that refers to the outer query is supported as `EXISTS` in the `WHERE` condition of a `SELECT`, joined by `AND`, without `GROUP BY`, `HAVING`, aggregates, or `LIMIT`. Any other `IN`, `ANY`, or `ALL` subquery runs once, and an `IN` list from it holds up to 10,000 values outside the budget, and strings a condition makes while it decides one row are not charged to it either.
+`Test.exe sql` opens a SQL shell over databases of CSV files, and plans each query and change onto the operators above. The [SQL Handbook](SQL_HANDBOOK.md) covers building, starting it, loading data, changing tables, writing queries, and its limits.
 
 ### Make Targets
 
@@ -210,7 +186,7 @@ SELECT * FROM grades INTO 'grades_copy.csv';
 | `make test-sort` | Comparator, merge sort, loser tree, Sort, and the sort commands |
 | `make test-grouping` | Duplicate removal and grouping in Sort and InStream |
 | `make test-join` | MergeJoin and HashJoin joins, set operations, and their witnesses |
-| `make test-sql` | The SQL parser, the shell over scripts with exact expected output, the `sql` command, and random queries checked against SQLite |
+| `make test-sql` | The SQL shell's tests, described in the [SQL Handbook](SQL_HANDBOOK.md#testing) |
 | `make test-witness` | Witnesses, including rejection of tampered results |
 | `make test-boundaries` | Every operator over the boundary-input matrix |
 | `make test-queries`, `make test-query-1` ... `test-query-6` | The example queries' tests, together or one at a time |
@@ -389,7 +365,7 @@ The boundary-input matrix (`make test-boundaries`) runs Sort, distinct and group
 
 The driver tests check every distribution and both key forms, in memory, spilling under 64 KiB, and across many runs under 1 MiB, against their reports: run sizes add up to the reported sums, written and resident rows add up to the input, and comparisons stay within 1.15 times log2(N!), 0.15 times for keys in order, and 1.25 times for unordered input many times the budget (10,000 rows under 32 KiB, 50,000 under 64 KiB). Sort tests also cover keys up to an eighth of the budget wide and rows so wide that few fit, and query tests run joins where every sort spills. Each extension's tests are listed in its section, and [adapter/README.md](adapter/README.md) shows witnesses catching broken operators in the test kit.
 
-The SQL tests run scripts through the shell in process and compare their exact output, including the same queries at 64 KiB with hash joins, constraint failures that must leave tables unchanged, and error positions. `tests/sql/oracle.py` generates tables and random queries across joins, grouping, subqueries, and set operations, runs each under three shell settings, and compares the rows with SQLite's. It needs Python 3 with SQLite 3.30 or later, and `--seed` and `--queries` run more. Every test runs with `TMPDIR=/tmp`, because sorts at a few KiB charge each run for its path and the tests check how they spill and merge, and the driver tests point it at directories of their own under the build tree. The `make_targets` test runs every feature, query, and demo target except `sort-sweep-full`, requires its exact PASS lines or the rows in `tests/fixtures/make_targets/`, and checks that `make` links a working driver. It shares the build directory, so it runs alone.
+The SQL shell's tests are described in the [SQL Handbook](SQL_HANDBOOK.md#testing). Every test runs with `TMPDIR=/tmp`, because sorts at a few KiB charge each run for its path and the tests check how they spill and merge, and the driver tests point it at directories of their own under the build tree. The `make_targets` test runs every feature, query, and demo target except `sort-sweep-full`, requires its exact PASS lines or the rows in `tests/fixtures/make_targets/`, and checks that `make` links a working driver. It shares the build directory, so it runs alone.
 
 For a sanitizer build:
 
@@ -614,6 +590,7 @@ adapter/                The test kit adapter and the engine sources the kit comp
 cmake/                  Build configuration
 Test.cpp                Command-line driver
 Makefile                Build, test, and demonstration targets
+SQL_HANDBOOK.md         Guide to the SQL shell
 ```
 
 ## References

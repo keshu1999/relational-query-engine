@@ -161,8 +161,9 @@ add_custom_target(run-sort-sweep
     VERBATIM
 )
 
-# Average salary per department over the bundled example data.
+# The SQL tour over the bundled example data, on a fresh data folder each run.
 add_custom_target(run-demo-sql
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${CMAKE_BINARY_DIR}/demo-sql-data"
     COMMAND $<TARGET_FILE:rqe_driver> sql --data "${CMAKE_BINARY_DIR}/demo-sql-data" -f "${PROJECT_SOURCE_DIR}/examples/sql/company.sql"
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     DEPENDS rqe_driver

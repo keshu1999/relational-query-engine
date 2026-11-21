@@ -35,7 +35,7 @@ constexpr const char* help_text =
     "  .import FILE TABLE    create TABLE from a CSV or TSV file, inferring its types\n"
     "  .read FILE            run the statements in FILE\n"
     "  .mode table|csv|tsv   how results print\n"
-    "  .output FILE|stdout   send results to a new CSV file, or back to the terminal\n"
+    "  .output FILE|stdout   send results to a new CSV or TSV file, or back to the terminal\n"
     "  .timer on|off         show how long each statement took\n"
     "  .stats on|off         show rows, comparisons, I/O, memory, sorts and hash joins after each statement\n"
     "  .witness on|off       verify each operator's result while it runs (default on)\n"
@@ -173,6 +173,9 @@ private:
     // Prints or saves a plan's rows and returns how many there were.
     std::uint64_t show(const Plan& plan, const std::string& into, ExecutionContext& context) {
         if (!into.empty()) {
+            if (std::filesystem::exists(into)) {
+                throw std::invalid_argument(into + " already exists, and results never replace a file");
+            }
             CsvOptions options;
             options.delimiter = delimiter_for(into);
             const auto rows = write_csv(plan, into, context, options, session_.buffer_bytes());

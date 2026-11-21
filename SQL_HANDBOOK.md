@@ -1,0 +1,214 @@
+# SQL Handbook
+
+Write SQL against your CSV files and run it on the engine's own operators. Each statement is parsed, planned onto Sort, Filter, MergeJoin, HashJoin, and the rest, and run under one memory budget with witnesses checking every step. Tables are plain CSV files, so you can read and edit them by hand.
+
+The sections follow the order you would use them. The engine itself is described in the [README](README.md).
+
+- [Build](#build)
+- [Start the Shell](#start-the-shell)
+- [Load Data](#load-data)
+- [Change Data](#change-data)
+- [Query Data](#query-data)
+- [Run Statements and Save Results](#run-statements-and-save-results)
+- [See What a Query Did](#see-what-a-query-did)
+- [How Statements Run](#how-statements-run)
+- [Rules and Limits](#rules-and-limits)
+- [Testing](#testing)
+- [Troubleshooting](#troubleshooting)
+
+## Build
+
+```sh
+make                                              # Debug build, driver at ./build/Test.exe
+make BUILD_DIR=out/release BUILD_TYPE=Release     # several times faster on large tables, driver at ./out/release/Test.exe
+```
+
+The examples run from the repository root with the Debug driver. Use `./out/release/Test.exe` instead for the Release build.
+
+## Start the Shell
+
+There is no server to start or stop. Like `sqlite3`, the shell opens a data folder directly, and each statement reads and writes the files in it.
+
+```sh
+./build/Test.exe sql --data ~/rqe-data     # an interactive shell, with the prompt rqe>
+make sql                                   # the same, with the data in ./rqe-data
+```
+
+| Option | Meaning |
+|---|---|
+| `--data DIR` | The folder that holds the databases, `rqe-data` by default |
+| `--memory BYTES` | The memory budget for each statement, at most and by default `MEMORY_SIZE` (100,000,000) |
+| `-c STATEMENT`, `-f SCRIPT` | Run statements or a script file, each repeatable, then exit instead of opening the shell |
+| `--hash` | Join with hash joins instead of sorting both inputs for a merge join |
+| `--no-witness` | Run without the witnesses that verify each operator |
+| `--stats` | Print what each statement measured, as `.stats on` does |
+
+Statements end with `;` and may span several lines. Dot-commands such as `.help` take a line of their own and no `;`. Leave with `.quit`, `.exit`, or Ctrl-D.
+
+## Load Data
+
+A database is a folder inside the data folder, and a table is a CSV file with a schema file beside it.
+
+```sql
+CREATE DATABASE company;
+USE company;
+CREATE TABLE employees FROM 'examples/data/employees.csv';
+CREATE TABLE departments (dept TEXT PRIMARY KEY, floor INTEGER NOT NULL) FROM 'examples/data/departments.csv';
+CREATE TABLE reviews (id INTEGER PRIMARY KEY, score INTEGER NOT NULL);
+.import examples/data/offices_2025.csv offices
+SHOW DATABASES;
+SHOW TABLES;
+DESCRIBE employees;
+```
+
+```text
+~/rqe-data/
+  company/
+    employees.csv        the rows, with a header line
+    employees.schema     a line per column: name, type, nullable or not null, unique or -
+    departments.csv
+    departments.schema
+    ...
+```
+
+- **From a file:** `CREATE TABLE t FROM 'file'` reads a `.csv` or tab-separated `.tsv` file with a header line, checks every row, and writes the table's own CSV copy. The source file never changes. `.import FILE TABLE` does the same.
+- **Inferred types:** Each column takes its type from its first non-empty value. `true` or `false` in any case make it `BOOLEAN`, a whole number that fits 64 bits makes it `INTEGER`, another number makes it `DOUBLE`, and anything else makes it `TEXT`. Inferred columns are nullable.
+- **Strict loading:** A later value that does not fit its column stops the load with its line number, before the table exists. A file with a header and no rows is rejected, since its types cannot be inferred.
+- **Explicit columns:** `CREATE TABLE t (...) FROM 'file'` uses the types and constraints you give instead of inferring them.
+- **Types and constraints:** `INTEGER`, `DOUBLE`, `TEXT`, and `BOOLEAN`, with synonyms such as `BIGINT`, `REAL`, and `VARCHAR`. `NOT NULL`, `UNIQUE`, and `PRIMARY KEY`, which means both.
+- **CSV:** RFC 4180 quoting, LF or CRLF line ends, and a leading UTF-8 byte-order mark is skipped. An empty unquoted field is NULL and `""` is an empty string.
+- **Paths:** A path is relative to the folder the shell started in. Quote a path with spaces, as in `.import 'my data/sales.csv' sales`.
+- **Removing:** `DROP TABLE t;` and `DROP DATABASE company;` delete the files. `IF EXISTS` and `IF NOT EXISTS` work on every `CREATE` and `DROP`.
+
+## Change Data
+
+```sql
+INSERT INTO reviews VALUES (1, 4), (3, 5);
+INSERT INTO reviews (score, id) VALUES (3, 7);
+INSERT INTO reviews SELECT id, 4 FROM employees WHERE dept = 'hr';
+UPDATE employees SET salary = salary + 10 WHERE dept = 'ops';
+DELETE FROM employees WHERE dept IS NULL;
+INSERT INTO reviews VALUES (1, 2);   -- Error: UNIQUE constraint failed for column id: 1 appears 2 times
+```
+
+- **INSERT:** The new rows go to a scratch file in the database folder, where their types, `NOT NULL`, and `UNIQUE` over the old and new rows together are checked. Only then are they appended to the table's CSV.
+- **UPDATE and DELETE:** The whole table streams through the change into a scratch file, which replaces the table's CSV only once every constraint holds.
+- **Failures:** A failed statement leaves the table as it was and leaves no scratch file.
+- **Subqueries:** Conditions and new values may use subqueries, which run once and see the table as it was before the change.
+- **Editing by hand:** The table files may be edited while no statement runs, and an append first restores a missing final line break.
+
+## Query Data
+
+```sql
+SELECT name, salary FROM employees WHERE salary >= 90 ORDER BY salary DESC;
+SELECT e.name, d.floor FROM employees e LEFT JOIN departments d ON e.dept = d.dept ORDER BY e.name;
+SELECT dept, COUNT(*) AS people, AVG(salary) AS mean FROM employees GROUP BY dept HAVING COUNT(*) > 1;
+SELECT name FROM employees WHERE dept IN (SELECT dept FROM departments WHERE floor > 1);
+SELECT name FROM employees e WHERE NOT EXISTS (SELECT 1 FROM reviews r WHERE r.id = e.id);
+SELECT dept FROM employees UNION SELECT dept FROM departments ORDER BY 1;
+SELECT name, CASE WHEN salary >= 100 THEN 'senior' ELSE 'staff' END AS level FROM employees LIMIT 3 OFFSET 1;
+```
+
+- **Queries:** `SELECT [DISTINCT]` with `*`, expressions, and `AS`, `INNER`, `LEFT`, `RIGHT`, and `FULL [OUTER] JOIN` on equalities, and comma joins with equalities in `WHERE`.
+- **Grouping:** `GROUP BY` on expressions or select aliases, with `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, and `COUNT(DISTINCT ...)`, and `HAVING`.
+- **Ordering:** `ORDER BY` a column, alias, position, or expression, with `ASC`, `DESC`, and `NULLS FIRST` or `LAST`, then `LIMIT` and `OFFSET`.
+- **Set operations:** `UNION [ALL]`, `INTERSECT`, and `EXCEPT`.
+- **Conditions:** Comparisons, `AND`, `OR`, and `NOT` under three-valued logic, `IS [NOT] NULL`, `BETWEEN`, `IN` with a list or a subquery, `LIKE` with `%` and `_`, `EXISTS`, `ANY` and `ALL` with every comparison, and scalar subqueries.
+- **Expressions:** Arithmetic with `+`, `-`, `*`, `/`, and `%`, `||`, `CASE`, `ABS`, `ROUND`, `LOWER`, `UPPER`, `TRIM`, `LENGTH`, `COALESCE`, `NULLIF`, and `ROWNUM`.
+
+## Run Statements and Save Results
+
+```sh
+./build/Test.exe sql --data ~/rqe-data -c "USE company" -c "SELECT * FROM employees"
+./build/Test.exe sql --data ~/rqe-data -f examples/sql/company.sql
+echo "USE company; SELECT COUNT(*) FROM employees;" | ./build/Test.exe sql --data ~/rqe-data
+make demo-sql                                 # runs examples/sql/company.sql on a fresh data folder
+```
+
+With `-c`, `-f`, or input from a pipe, the statements run in order and the first error stops them with exit status 1. Argument errors exit with 2 before anything runs.
+
+| Command | Purpose |
+|---|---|
+| `.help` | List the commands, with examples |
+| `.databases`, `.tables`, `.schema TABLE` | List databases, or the current database's tables, or one table's columns |
+| `.import FILE TABLE` | Create a table from a CSV or TSV file, inferring its types |
+| `.read FILE` | Run the statements in a file |
+| `.mode table\|csv\|tsv` | How results print |
+| `.output FILE`, `.output stdout` | Send results to a new file, tab-separated for `.tsv`, or back to the terminal |
+| `.timer on\|off`, `.stats on\|off` | Show each statement's time, or its full measurements |
+| `.witness on\|off`, `.join merge\|hash`, `.memory BYTES` | Verify operators or not, choose the join method, and set the budget |
+| `.quit`, `.exit` | Leave the shell |
+
+`SELECT ... INTO 'result.csv';` saves one query's rows instead of printing them, tab-separated for a `.tsv` path. Neither `INTO` nor `.output` replaces an existing file.
+
+## See What a Query Did
+
+`.stats on` or `--stats` prints, after each statement that runs a plan, what its plans measured, including subqueries run while planning and the rows a change wrote. This query joins and groups the example tables:
+
+```sql
+SELECT d.floor, COUNT(*) AS people, AVG(e.salary) AS mean FROM employees e JOIN departments d ON e.dept = d.dept GROUP BY d.floor ORDER BY d.floor;
+```
+
+```text
+Stats
+  Time         2.2 ms
+  Rows         10 scanned, 3 returned
+  Comparisons  47 rows, 45 key columns, 2 settled by offset-value codes
+  I/O          135 B read, 0 B written
+  Memory       275.2 KiB peak of a 95.4 MiB budget (0%)
+  Sort 1       6 rows, in memory, at least 10 comparisons by log2(N!)
+  Sort 2       4 rows, in memory, at least 5 comparisons by log2(N!)
+  Sort 3       5 -> 3 rows, in memory, at least 7 comparisons by log2(N!)
+  Sort 4       3 rows, in memory, at least 3 comparisons by log2(N!)
+```
+
+The two join inputs are sorted first, the grouping sort merges five joined rows into three groups, and the last sort is the `ORDER BY`. On a terminal the labels are cyan, an in-memory step is green, and a spill is yellow, and `NO_COLOR` turns colors off.
+
+- **Sorts:** Each sort shows its rows, any merged by grouping or duplicate removal as `5 -> 3`, and whether it stayed in memory. A spilled sort also shows its runs, average run size, intermediate merges, final fan-in, and blocks read ahead.
+- **Hash joins:** Each hash join shows its probe and build rows, partitions, and any spilled partitions and later passes.
+
+## How Statements Run
+
+- **Plans:** Statements are planned by rules, without a cost model, so joins run in the order `FROM` lists them.
+- **Filters:** Conditions on one table move below the joins.
+- **Joins:** Joins sort both inputs for a merge join, or hash with `.join hash` or `--hash`. An `INTEGER` key meeting a `DOUBLE` key is compared as `DOUBLE`.
+- **Subqueries:** `IN` with a column on its left and `EXISTS`, in conditions joined by `AND`, become semi and anti joins. Other subqueries run once and become values.
+- **Grouping and order:** `GROUP BY` and `DISTINCT` run inside Sort, set operations are MergeJoin's set modes, `ORDER BY` is a Sort, and `LIMIT` stops reading once it has its rows.
+- **Verification:** Every sort, join, grouping, and filter runs between witnesses unless `.witness off` or `--no-witness`.
+- **Memory:** Each statement runs under the budget, and operators spill to temporary files rather than exceed it.
+
+## Rules and Limits
+
+- **NULL order:** `ORDER BY` treats NULL as the smallest value, as SQLite does, so NULLs come first ascending and last descending unless `NULLS FIRST` or `LAST` says otherwise. The C++ `Sort` keeps its own default of NULLs last.
+- **NULL matching:** NULL keys never match in a join. Grouping, `DISTINCT`, and set operations treat NULLs as equal, and `COUNT(column)` skips NULLs.
+- **Arithmetic:** Integer division truncates, and division by zero gives `NULL`, as in SQLite.
+- **Text:** `LIKE` matches case. `ROWNUM` numbers rows before `ORDER BY`, as in Oracle. Set operations apply left to right.
+- **Aggregates:** A query's `DISTINCT` aggregates must all be `DISTINCT` over one expression, without plain aggregates beside them.
+- **Joins:** A join needs at least one equality in `ON`, and an outer join only equalities. Cross joins and subqueries in `FROM` are not supported.
+- **Correlated subqueries:** A subquery that refers to the outer query works as `EXISTS` in the `WHERE` condition of a `SELECT`, joined by `AND`, without `GROUP BY`, `HAVING`, aggregates, or `LIMIT`.
+- **Memory outside the budget:** An `IN` list built from a subquery holds up to 10,000 values outside the budget, and strings a condition makes while it decides one row are not charged either.
+- **Not supported:** Transactions, indexes, concurrent access to one data folder, and a cost-based optimizer.
+
+## Testing
+
+`make test-sql` runs the parser tests, the shell over scripts with exact expected output, and the `sql` command's options and exit codes. The shell tests also rerun the queries at 64 KiB with hash joins and without witnesses, check that failed changes leave tables unchanged, and sweep budgets where a grouping over a join once ran out of memory.
+
+`tests/sql/oracle.py` generates tables and random queries across joins, grouping, subqueries, and set operations, runs each under three shell settings, and compares the rows with SQLite's. A query that runs out of memory under a small budget is retried at twice and four times that budget and reported with the budget it needed. It runs in `make test-sql` when Python 3 with SQLite 3.30 or later is present, and runs more queries by hand:
+
+```sh
+python3 tests/sql/oracle.py --engine build/Test.exe --work /tmp/rqe-oracle --seed 2 --queries 500
+```
+
+## Troubleshooting
+
+| Message | Cause and fix |
+|---|---|
+| `no database selected, so run USE name first` | Run `USE name;` or create one with `CREATE DATABASE name;` |
+| `line L, column C: ...` | A syntax or naming error at that place in the statement |
+| `unknown column 'x' (columns: ...)` | The message lists the columns in scope. Qualify a name that two tables share, as in `e.dept` |
+| `... has no data rows, so its column types cannot be inferred` | Give the columns, as in `CREATE TABLE t (a INTEGER, b TEXT) FROM 'file.csv'` |
+| `UNIQUE constraint failed ...`, `NOT NULL constraint failed ...` | The change was refused and the table is unchanged |
+| `out of memory under a budget of N bytes, so raise it with .memory BYTES` | The plan needs more memory than the budget. Each join and sort needs some, so plans with many hash joins and witnesses need about 80 KiB or more |
+| `a subquery that refers to the outer query is only supported as EXISTS ...` | Write it as `EXISTS` in `WHERE`, or as a join |
+| `... already exists, and results never replace a file` | Choose a new path for `INTO` or `.output` |
+| `cannot compare TEXT with INTEGER` | The two sides have different types. Compare like with like |

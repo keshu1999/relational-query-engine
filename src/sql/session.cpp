@@ -213,6 +213,9 @@ StatementResult Session::execute(const Statement& statement) {
             return {existed ? "Database " + lower_case(node.name) + " already exists." : "Database " + lower_case(node.name) + " created.",
                     nullptr, ""};
         } else if constexpr (std::is_same_v<T, DropDatabase>) {
+            if (node.if_exists && !catalog_.has_database(node.name)) {
+                return {"Database " + lower_case(node.name) + " does not exist.", nullptr, ""};
+            }
             catalog_.drop_database(node.name, node.if_exists);
             if (lower_case(node.name) == database_) {
                 database_.clear();
@@ -227,6 +230,9 @@ StatementResult Session::execute(const Statement& statement) {
         } else if constexpr (std::is_same_v<T, CreateTable>) {
             return create_table(node);
         } else if constexpr (std::is_same_v<T, DropTable>) {
+            if (node.if_exists && !catalog_.has_table(require_database(), node.name)) {
+                return {"Table " + lower_case(node.name) + " does not exist.", nullptr, ""};
+            }
             catalog_.drop_table(require_database(), node.name, node.if_exists);
             return {"Table " + lower_case(node.name) + " dropped.", nullptr, ""};
         } else if constexpr (std::is_same_v<T, Insert>) {
