@@ -332,7 +332,10 @@ private:
 int run_shell(const ShellOptions& options, std::istream& in, std::ostream& out, std::ostream& err) {
     Shell shell{options, out, err};
     for (const auto& command : options.commands) {
-        std::istringstream text{command + (ends_statement(command) ? "\n" : ";\n")};
+        // A statement may leave out its semicolon, but a dot-command would read one as part of its last word.
+        const auto start = command.find_first_not_of(" \t");
+        const bool dot = start != std::string::npos && command[start] == '.';
+        std::istringstream text{command + (dot || ends_statement(command) ? "\n" : ";\n")};
         if (!shell.run(text)) {
             return 1;
         }

@@ -28,6 +28,12 @@ if(NOT last_output STREQUAL "Database d created.\nUsing database d.\nTable peopl
     message(FATAL_ERROR "-c and -f gave the wrong output:\n${last_output}")
 endif()
 
+# A dot-command given with -c takes no semicolon, so its last word stays intact.
+sql(0 -c "USE d" -c ".mode csv" -c "SELECT id FROM people WHERE name = 'Cy'")
+if(NOT last_output STREQUAL "Using database d.\nid\n3\n")
+    message(FATAL_ERROR "a dot-command given with -c did not apply:\n${last_output}")
+endif()
+
 # A script piped on standard input runs like a file, and a failing statement stops it with exit 1 after the earlier output.
 file(WRITE "${work}/stdin.sql" "USE d;\nSELECT COUNT(*) AS n FROM people;\nSELECT nope FROM people;\nSELECT 1;\n")
 sql(1)
