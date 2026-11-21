@@ -24,6 +24,7 @@ Testing/
 
 # Runtime artifacts
 *.run
+rqe-data/
 *.tmp
 trace
 logs/

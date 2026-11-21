@@ -8,7 +8,7 @@ JOBS ?= 2
 # The link to the built driver that make leaves in this directory.
 DRIVER_LINK ?= Test.exe
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-joins demo-hash-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache sort-read-ahead join-bench queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-sql test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-sql sql demo-joins demo-hash-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache sort-read-ahead join-bench queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -34,6 +34,9 @@ test-grouping: all
 
 test-join: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L join --output-on-failure
+
+test-sql: all
+	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L sql --output-on-failure
 
 test-witness: all
 	$(CTEST) --test-dir "$(BUILD_DIR)" -C "$(BUILD_TYPE)" -L witness --output-on-failure
@@ -68,6 +71,13 @@ demo-file-sort: configure
 
 demo-run: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-demo-run --parallel "$(JOBS)"
+
+demo-sql: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-demo-sql --parallel "$(JOBS)"
+
+# Opens the SQL shell on databases kept in rqe-data, created on first use.
+sql: all
+	"$(BUILD_DIR)/Test.exe" sql --data rqe-data
 
 demo-joins: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-demo-joins --parallel "$(JOBS)"
@@ -148,6 +158,8 @@ help:
 	  'make demo-witness Run Scan + Sort with input/output witnesses' \
 	  'make demo-file-sort Write a witnessed file-sort demo (destination must be new)' \
 	  'make demo-run     Group the example employees CSV by department with the run command' \
+	  'make demo-sql     Create, query and change tables from the example CSV files with SQL' \
+	  'make sql          Open the SQL shell on databases kept in rqe-data' \
 	  'make demo-joins   Run all eight join modes over the example employees and departments' \
 	  'make demo-hash-joins Run the eight join modes again as hash joins of the unsorted inputs' \
 	  'make demo-set-ops Run intersect, union and except over two years of office cities' \
@@ -174,6 +186,7 @@ help:
 	  'make test-sort    Run comparator, merge-sort, loser-tree, Sort, and sort driver tests' \
 	  'make test-grouping Run distinct/grouping tests for Sort, InStream, and Witness' \
 	  'make test-join    Run MergeJoin, HashJoin, set operation, and join witness tests' \
+	  'make test-sql     Run the SQL parser, shell, and command tests' \
 	  'make test-witness Run the input/output witness tests' \
 	  'make test-boundaries Run every operator through its witnesses over the boundary-input matrix' \
 	  'make test-queries Run the six query plan tests and the query driver checks' \

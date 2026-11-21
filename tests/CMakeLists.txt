@@ -105,6 +105,18 @@ add_executable(rqe_filter_test unit/filter_test.cpp)
 target_link_libraries(rqe_filter_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME filter_operator COMMAND rqe_filter_test)
 
+add_executable(rqe_sql_parser_test unit/sql_parser_test.cpp)
+target_link_libraries(rqe_sql_parser_test PRIVATE rqe_test_support rqe_sql rqe_project_options rqe_project_warnings)
+add_test(NAME sql_parser COMMAND rqe_sql_parser_test)
+
+add_executable(rqe_sql_shell_test unit/sql_shell_test.cpp)
+target_link_libraries(rqe_sql_shell_test PRIVATE rqe_test_support rqe_sql rqe_project_options rqe_project_warnings)
+add_test(NAME sql_shell COMMAND rqe_sql_shell_test)
+
+add_executable(rqe_limit_test unit/limit_test.cpp)
+target_link_libraries(rqe_limit_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME limit_operator COMMAND rqe_limit_test)
+
 add_executable(rqe_csv_test unit/csv_test.cpp)
 target_link_libraries(rqe_csv_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME csv COMMAND rqe_csv_test)
@@ -304,6 +316,8 @@ set_tests_properties(merge_join_operator hash_join_operator PROPERTIES LABELS "u
 set_tests_properties(witness_join witness_hash_join PROPERTIES LABELS "unit;join;witness")
 set_tests_properties(row_codec temp_run_file run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
 set_tests_properties(read_ahead PROPERTIES LABELS "unit;storage;sort")
+set_tests_properties(sql_parser sql_shell PROPERTIES LABELS "unit;sql")
+set_tests_properties(limit_operator PROPERTIES LABELS "unit")
 
 foreach(driver_case IN ITEMS default scan sort witness help unknown extra witness_extra)
     add_test(NAME driver_${driver_case}
@@ -359,6 +373,14 @@ add_test(NAME driver_run
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_run_test.cmake"
 )
 set_tests_properties(driver_run PROPERTIES LABELS "driver")
+
+add_test(NAME driver_sql
+    COMMAND "${CMAKE_COMMAND}"
+        -DDRIVER=$<TARGET_FILE:rqe_driver>
+        -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/driver-sql
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_sql_test.cmake"
+)
+set_tests_properties(driver_sql PROPERTIES LABELS "driver;sql")
 
 add_test(NAME driver_queries
     COMMAND ${CMAKE_COMMAND}

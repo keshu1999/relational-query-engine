@@ -1,0 +1,805 @@
+#include "rqe/sql/expression.hpp"
+#include "rqe/sort/row_comparator.hpp"
+#include "rqe/sql/lexer.hpp"
+
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+#include <variant>
+
+namespace rqe::sql {
+
+namespace {
+
+std::string lower(std::string_view text) {
+    std::string result{text};
+    for (char& c : result) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return result;
+}
+
+[[noreturn]] void fail(const Expr& expr, const std::string& message) {
+    throw std::invalid_argument(located(Token{TokenKind::End, "", expr.line, expr.column}, message));
+}
+
+bool numeric(DataType type) {
+    return type == DataType::Int64 || type == DataType::Double;
+}
+
+bool comparable(const Bound& left, const Bound& right) {
+    if (left.untyped_null || right.untyped_null) {
+        return true;
+    }
+    return left.type == right.type || (numeric(left.type) && numeric(right.type));
+}
+
+std::shared_ptr<Bound> make(Bound::Kind kind, DataType type, bool nullable) {
+    auto bound = std::make_shared<Bound>();
+    bound->kind = kind;
+    bound->type = type;
+    bound->nullable = nullable;
+    return bound;
+}
+
+// The type several branches share: numbers widen to double, NULL fits anything, and other mixes are errors.
+DataType unify(const Expr& at, const std::vector<BoundPtr>& branches, bool& untyped) {
+    std::optional<DataType> type;
+    for (const auto& branch : branches) {
+        if (!branch || branch->untyped_null) {
+            continue;
+        }
+        if (!type) {
+            type = branch->type;
+        } else if (*type != branch->type) {
+            if (numeric(*type) && numeric(branch->type)) {
+                type = DataType::Double;
+            } else {
+                fail(at, "branches mix " + sql_type_name(*type) + " and " + sql_type_name(branch->type));
+            }
+        }
+    }
+    untyped = !type.has_value();
+    return type.value_or(DataType::String);
+}
+
+std::string text_of(const Value& value) {
+    const auto& storage = value.storage();
+    if (const auto* integer = std::get_if<std::int64_t>(&storage)) {
+        return std::to_string(*integer);
+    }
+    if (const auto* real = std::get_if<double>(&storage)) {
+        std::array<char, 64> buffer{};
+        const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *real);
+        return std::string(buffer.data(), result.ptr);
+    }
+    if (const auto* flag = std::get_if<bool>(&storage)) {
+        return *flag ? "true" : "false";
+    }
+    const auto& string = std::get<ValueString>(storage);
+    return std::string(string.data(), string.size());
+}
+
+double as_double(const Value& value) {
+    if (const auto* integer = std::get_if<std::int64_t>(&value.storage())) {
+        return static_cast<double>(*integer);
+    }
+    return std::get<double>(value.storage());
+}
+
+// Compares two non-NULL values of compatible types, numbers across integer and double.
+int compare(const Value& left, const Value& right) {
+    if (left.type() != right.type()) {
+        const double a = as_double(left);
+        const double b = as_double(right);
+        return a < b ? -1 : (a > b ? 1 : 0);
+    }
+    return compare_values(left, right);
+}
+
+std::optional<bool> truth(const Value& value) {
+    if (value.is_null()) {
+        return std::nullopt;
+    }
+    return std::get<bool>(value.storage());
+}
+
+Value boolean(std::optional<bool> value) {
+    return value ? Value{*value} : Value::null(DataType::Boolean);
+}
+
+std::int64_t checked(std::int64_t a, std::int64_t b, const std::string& op) {
+    std::int64_t result = 0;
+    const bool overflow = op == "+" ? __builtin_add_overflow(a, b, &result)
+                        : op == "-" ? __builtin_sub_overflow(a, b, &result)
+                                    : __builtin_mul_overflow(a, b, &result);
+    if (overflow) {
+        throw std::overflow_error("integer overflow in " + std::to_string(a) + " " + op + " " + std::to_string(b));
+    }
+    return result;
+}
+
+Value arithmetic(const Bound& expr, const Value& left, const Value& right) {
+    if (left.is_null() || right.is_null()) {
+        return Value::null(expr.type);
+    }
+    if (expr.type == DataType::Int64) {
+        const auto a = std::get<std::int64_t>(left.storage());
+        const auto b = std::get<std::int64_t>(right.storage());
+        if (expr.op == "/" || expr.op == "%") {
+            if (b == 0) {
+                return Value::null(DataType::Int64);
+            }
+            if (a == std::numeric_limits<std::int64_t>::min() && b == -1) {
+                return expr.op == "/" ? throw std::overflow_error("integer overflow in division") : Value{std::int64_t{0}};
+            }
+            return Value{expr.op == "/" ? a / b : a % b};
+        }
+        return Value{checked(a, b, expr.op)};
+    }
+    const double a = as_double(left);
+    const double b = as_double(right);
+    if ((expr.op == "/" || expr.op == "%") && b == 0.0) {
+        return Value::null(DataType::Double);
+    }
+    if (expr.op == "+") {
+        return Value{a + b};
+    }
+    if (expr.op == "-") {
+        return Value{a - b};
+    }
+    if (expr.op == "*") {
+        return Value{a * b};
+    }
+    return Value{expr.op == "/" ? a / b : std::fmod(a, b)};
+}
+
+// SQL LIKE, where % matches any run of characters and _ any one, and the escape character makes the next one literal.
+bool like(std::string_view text, std::string_view pattern, std::optional<char> escape) {
+    std::size_t t = 0;
+    std::size_t p = 0;
+    std::size_t star_p = std::string_view::npos;
+    std::size_t star_t = 0;
+    while (t < text.size()) {
+        if (p < pattern.size()) {
+            char c = pattern[p];
+            if (escape && c == *escape && p + 1 < pattern.size()) {
+                if (pattern[p + 1] == text[t]) {
+                    p += 2;
+                    t++;
+                    continue;
+                }
+            } else if (c == '%') {
+                star_p = p++;
+                star_t = t;
+                continue;
+            } else if (c == '_' || c == text[t]) {
+                p++;
+                t++;
+                continue;
+            }
+        }
+        if (star_p == std::string_view::npos) {
+            return false;
+        }
+        p = star_p + 1;
+        t = ++star_t;
+    }
+    while (p < pattern.size() && pattern[p] == '%') {
+        p++;
+    }
+    return p == pattern.size();
+}
+
+class Binder {
+public:
+    Binder(const Scope& scope, const BindHook& hook) : scope_(scope), hook_(hook) {}
+
+    BoundPtr bind_expression(const Expr& expr) {
+        if (hook_) {
+            if (auto replaced = hook_(expr)) {
+                return replaced;
+            }
+        }
+        switch (expr.kind) {
+            case ExprKind::Literal:
+                return literal(expr);
+            case ExprKind::Column:
+                return column(expr);
+            case ExprKind::Rownum:
+                return make(Bound::Kind::Rownum, DataType::Int64, false);
+            case ExprKind::Unary:
+                return unary(expr);
+            case ExprKind::Binary:
+                return binary(expr);
+            case ExprKind::Function:
+                return function(expr);
+            case ExprKind::IsNull: {
+                auto bound = make(Bound::Kind::IsNull, DataType::Boolean, false);
+                bound->negated = expr.negated;
+                bound->args.push_back(bind_expression(*expr.args[0]));
+                return bound;
+            }
+            case ExprKind::Between:
+                return between(expr);
+            case ExprKind::InList:
+                return in_list(expr);
+            case ExprKind::Like:
+                return like_expression(expr);
+            case ExprKind::Case:
+                return case_expression(expr);
+            case ExprKind::InQuery:
+            case ExprKind::Exists:
+            case ExprKind::Quantified:
+            case ExprKind::Subquery:
+                fail(expr, "this subquery is only supported as a WHERE condition joined by AND, or as a single value");
+        }
+        fail(expr, "unsupported expression");
+    }
+
+private:
+    BoundPtr literal(const Expr& expr) {
+        auto bound = make(Bound::Kind::Literal, DataType::String, false);
+        std::visit([&](const auto& value) {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, std::monostate>) {
+                bound->untyped_null = true;
+                bound->nullable = true;
+                bound->literal = Value::null(DataType::String);
+            } else if constexpr (std::is_same_v<T, std::int64_t>) {
+                bound->type = DataType::Int64;
+                bound->literal = Value{value};
+            } else if constexpr (std::is_same_v<T, double>) {
+                bound->type = DataType::Double;
+                bound->literal = Value{value};
+            } else if constexpr (std::is_same_v<T, bool>) {
+                bound->type = DataType::Boolean;
+                bound->literal = Value{value};
+            } else {
+                bound->literal = Value{std::string_view{value}};
+            }
+        }, expr.literal);
+        return bound;
+    }
+
+    BoundPtr column(const Expr& expr) {
+        std::optional<std::size_t> found;
+        for (std::size_t i = 0; i < scope_.size(); i++) {
+            const auto& candidate = scope_[i];
+            if (lower(candidate.name) != lower(expr.name) ||
+                (!expr.table.empty() && lower(candidate.table) != lower(expr.table))) {
+                continue;
+            }
+            if (found) {
+                fail(expr, "column '" + expr.name + "' is ambiguous, so qualify it as table." + expr.name);
+            }
+            found = i;
+        }
+        if (!found) {
+            std::string names;
+            for (const auto& candidate : scope_) {
+                names += (names.empty() ? "" : ", ") + (candidate.table.empty() ? "" : candidate.table + ".") +
+                         candidate.name;
+            }
+            const std::string shown = expr.table.empty() ? expr.name : expr.table + "." + expr.name;
+            fail(expr, "unknown column '" + shown + "' (columns: " + (names.empty() ? "none" : names) + ")");
+        }
+        auto bound = make(Bound::Kind::Column, scope_[*found].type, scope_[*found].nullable);
+        bound->column = *found;
+        return bound;
+    }
+
+    BoundPtr unary(const Expr& expr) {
+        auto operand = bind_expression(*expr.args[0]);
+        if (expr.name == "NOT") {
+            require_boolean(expr, *operand);
+            auto bound = make(Bound::Kind::Not, DataType::Boolean, operand->nullable);
+            bound->args.push_back(std::move(operand));
+            return bound;
+        }
+        if (!operand->untyped_null && !numeric(operand->type)) {
+            fail(expr, "minus needs a number, not " + sql_type_name(operand->type));
+        }
+        auto bound = make(Bound::Kind::Negate, operand->untyped_null ? DataType::Int64 : operand->type, operand->nullable);
+        bound->args.push_back(std::move(operand));
+        return bound;
+    }
+
+    void require_boolean(const Expr& at, const Bound& operand) {
+        if (!operand.untyped_null && operand.type != DataType::Boolean) {
+            fail(at, "expected a condition, not a " + sql_type_name(operand.type) + " value");
+        }
+    }
+
+    BoundPtr binary(const Expr& expr) {
+        auto left = bind_expression(*expr.args[0]);
+        auto right = bind_expression(*expr.args[1]);
+        const bool nullable = left->nullable || right->nullable;
+        if (expr.name == "AND" || expr.name == "OR") {
+            require_boolean(*expr.args[0], *left);
+            require_boolean(*expr.args[1], *right);
+            auto bound = make(expr.name == "AND" ? Bound::Kind::And : Bound::Kind::Or, DataType::Boolean, nullable);
+            bound->args = {std::move(left), std::move(right)};
+            return bound;
+        }
+        if (expr.name == "||") {
+            auto bound = make(Bound::Kind::Concat, DataType::String, nullable);
+            bound->args = {std::move(left), std::move(right)};
+            return bound;
+        }
+        if (expr.name == "+" || expr.name == "-" || expr.name == "*" || expr.name == "/" || expr.name == "%") {
+            for (const auto* side : {left.get(), right.get()}) {
+                if (!side->untyped_null && !numeric(side->type)) {
+                    fail(expr, "'" + expr.name + "' needs numbers, not " + sql_type_name(side->type));
+                }
+            }
+            const bool real = (!left->untyped_null && left->type == DataType::Double) ||
+                              (!right->untyped_null && right->type == DataType::Double);
+            auto bound = make(Bound::Kind::Arithmetic, real ? DataType::Double : DataType::Int64,
+                              nullable || expr.name == "/" || expr.name == "%");
+            bound->op = expr.name;
+            bound->args = {std::move(left), std::move(right)};
+            return bound;
+        }
+        if (!comparable(*left, *right)) {
+            fail(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(right->type));
+        }
+        auto bound = make(Bound::Kind::Compare, DataType::Boolean, nullable);
+        bound->op = expr.name;
+        bound->args = {std::move(left), std::move(right)};
+        return bound;
+    }
+
+    BoundPtr between(const Expr& expr) {
+        auto bound = make(Bound::Kind::Between, DataType::Boolean, false);
+        bound->negated = expr.negated;
+        for (const auto& arg : expr.args) {
+            bound->args.push_back(bind_expression(*arg));
+        }
+        for (std::size_t i = 1; i < 3; i++) {
+            if (!comparable(*bound->args[0], *bound->args[i])) {
+                fail(expr, "cannot compare " + sql_type_name(bound->args[0]->type) + " with " +
+                               sql_type_name(bound->args[i]->type));
+            }
+        }
+        bound->nullable = bound->args[0]->nullable || bound->args[1]->nullable || bound->args[2]->nullable;
+        return bound;
+    }
+
+    BoundPtr in_list(const Expr& expr) {
+        auto bound = make(Bound::Kind::InList, DataType::Boolean, false);
+        bound->negated = expr.negated;
+        for (const auto& arg : expr.args) {
+            bound->args.push_back(bind_expression(*arg));
+            bound->nullable = bound->nullable || bound->args.back()->nullable;
+            if (!comparable(*bound->args[0], *bound->args.back())) {
+                fail(*arg, "cannot compare " + sql_type_name(bound->args[0]->type) + " with " +
+                               sql_type_name(bound->args.back()->type));
+            }
+        }
+        return bound;
+    }
+
+    BoundPtr like_expression(const Expr& expr) {
+        auto bound = make(Bound::Kind::Like, DataType::Boolean, false);
+        bound->negated = expr.negated;
+        for (const auto& arg : expr.args) {
+            bound->args.push_back(bind_expression(*arg));
+            if (!bound->args.back()->untyped_null && bound->args.back()->type != DataType::String) {
+                fail(*arg, "LIKE needs text, not " + sql_type_name(bound->args.back()->type));
+            }
+            bound->nullable = bound->nullable || bound->args.back()->nullable;
+        }
+        return bound;
+    }
+
+    BoundPtr case_expression(const Expr& expr) {
+        auto bound = make(Bound::Kind::Case, DataType::String, false);
+        const BoundPtr operand = expr.args.front() ? bind_expression(*expr.args.front()) : nullptr;
+        bound->args.push_back(operand);
+        std::vector<BoundPtr> results;
+        for (std::size_t i = 1; i + 1 < expr.args.size(); i += 2) {
+            auto when = bind_expression(*expr.args[i]);
+            if (operand) {
+                if (!comparable(*operand, *when)) {
+                    fail(*expr.args[i], "cannot compare " + sql_type_name(operand->type) + " with " +
+                                            sql_type_name(when->type));
+                }
+            } else {
+                require_boolean(*expr.args[i], *when);
+            }
+            auto then = bind_expression(*expr.args[i + 1]);
+            results.push_back(then);
+            bound->args.push_back(std::move(when));
+            bound->args.push_back(std::move(then));
+        }
+        const BoundPtr otherwise = expr.args.back() ? bind_expression(*expr.args.back()) : nullptr;
+        results.push_back(otherwise);
+        bound->args.push_back(otherwise);
+        bound->type = unify(expr, results, bound->untyped_null);
+        bound->nullable = !otherwise;
+        for (const auto& result : results) {
+            bound->nullable = bound->nullable || (result && result->nullable);
+        }
+        bound->untyped_null = false;
+        return bound;
+    }
+
+    BoundPtr function(const Expr& expr) {
+        if (is_aggregate_name(expr.name)) {
+            fail(expr, expr.name + " is an aggregate, which is not allowed here");
+        }
+        auto bound = make(Bound::Kind::Function, DataType::String, false);
+        bound->op = expr.name;
+        for (const auto& arg : expr.args) {
+            bound->args.push_back(bind_expression(*arg));
+            bound->nullable = bound->nullable || bound->args.back()->nullable;
+        }
+        const auto arity = [&](std::size_t low, std::size_t high) {
+            if (expr.star || expr.distinct || bound->args.size() < low || bound->args.size() > high) {
+                fail(expr, expr.name + " takes " + std::to_string(low) +
+                               (high > low ? " to " + std::to_string(high) : "") + " argument" + (high > 1 ? "s" : ""));
+            }
+        };
+        const auto argument_type = [&](std::size_t i, auto allowed, const char* what) {
+            const auto& arg = *bound->args[i];
+            if (!arg.untyped_null && !allowed(arg.type)) {
+                fail(*expr.args[i], expr.name + " needs " + what + ", not " + sql_type_name(arg.type));
+            }
+        };
+        if (expr.name == "ABS") {
+            arity(1, 1);
+            argument_type(0, numeric, "a number");
+            bound->type = bound->args[0]->untyped_null ? DataType::Int64 : bound->args[0]->type;
+        } else if (expr.name == "ROUND") {
+            arity(1, 2);
+            argument_type(0, numeric, "a number");
+            if (bound->args.size() == 2) {
+                argument_type(1, [](DataType type) { return type == DataType::Int64; }, "an integer");
+            }
+            bound->type = DataType::Double;
+        } else if (expr.name == "LOWER" || expr.name == "UPPER" || expr.name == "TRIM") {
+            arity(1, 1);
+            argument_type(0, [](DataType type) { return type == DataType::String; }, "text");
+        } else if (expr.name == "LENGTH") {
+            arity(1, 1);
+            argument_type(0, [](DataType type) { return type == DataType::String; }, "text");
+            bound->type = DataType::Int64;
+        } else if (expr.name == "COALESCE") {
+            arity(1, 64);
+            bool untyped = false;
+            bound->type = unify(expr, bound->args, untyped);
+            bound->nullable = true;
+            for (const auto& arg : bound->args) {
+                bound->nullable = bound->nullable && arg->nullable;
+            }
+        } else if (expr.name == "NULLIF") {
+            arity(2, 2);
+            if (!comparable(*bound->args[0], *bound->args[1])) {
+                fail(expr, "NULLIF cannot compare " + sql_type_name(bound->args[0]->type) + " with " +
+                               sql_type_name(bound->args[1]->type));
+            }
+            bound->type = bound->args[0]->type;
+            bound->nullable = true;
+        } else {
+            fail(expr, "unknown function " + expr.name +
+                           " (functions: ABS, ROUND, LOWER, UPPER, TRIM, LENGTH, COALESCE, NULLIF, and the aggregates)");
+        }
+        return bound;
+    }
+
+    const Scope& scope_;
+    const BindHook& hook_;
+};
+
+Value function(const Bound& expr, const Row& row, EvalContext& context) {
+    std::vector<Value> args;
+    for (const auto& arg : expr.args) {
+        args.push_back(evaluate(*arg, row, context));
+    }
+    if (expr.op == "COALESCE") {
+        for (const auto& arg : args) {
+            if (!arg.is_null()) {
+                return coerce(arg, expr.type, context.memory);
+            }
+        }
+        return Value::null(expr.type);
+    }
+    if (expr.op == "NULLIF") {
+        if (!args[0].is_null() && !args[1].is_null() && compare(args[0], args[1]) == 0) {
+            return Value::null(expr.type);
+        }
+        return coerce(args[0], expr.type, context.memory);
+    }
+    for (const auto& arg : args) {
+        if (arg.is_null()) {
+            return Value::null(expr.type);
+        }
+    }
+    if (expr.op == "ABS") {
+        if (expr.type == DataType::Int64) {
+            const auto value = std::get<std::int64_t>(args[0].storage());
+            if (value == std::numeric_limits<std::int64_t>::min()) {
+                throw std::overflow_error("integer overflow in ABS");
+            }
+            return Value{value < 0 ? -value : value};
+        }
+        return Value{std::fabs(as_double(args[0]))};
+    }
+    if (expr.op == "ROUND") {
+        const double scale = args.size() == 2 ? std::pow(10.0, static_cast<double>(std::get<std::int64_t>(args[1].storage())))
+                                              : 1.0;
+        return Value{std::round(as_double(args[0]) * scale) / scale};
+    }
+    std::string text = text_of(args[0]);
+    if (expr.op == "LENGTH") {
+        return Value{static_cast<std::int64_t>(text.size())};
+    }
+    if (expr.op == "TRIM") {
+        const auto begin = text.find_first_not_of(' ');
+        text = begin == std::string::npos ? "" : text.substr(begin, text.find_last_not_of(' ') - begin + 1);
+    } else {
+        for (char& c : text) {
+            c = static_cast<char>(expr.op == "LOWER" ? std::tolower(static_cast<unsigned char>(c))
+                                                     : std::toupper(static_cast<unsigned char>(c)));
+        }
+    }
+    return Value{text, context.memory};
+}
+
+}
+
+BoundPtr bind_expression(const Expr& expr, const Scope& scope, const BindHook& hook) {
+    return Binder{scope, hook}.bind_expression(expr);
+}
+
+BoundPtr bind_literal(Value value) {
+    auto bound = make(Bound::Kind::Literal, value.type(), value.is_null());
+    bound->literal = std::move(value);
+    return bound;
+}
+
+Value evaluate(const Bound& expr, const Row& row, EvalContext& context) {
+    switch (expr.kind) {
+        case Bound::Kind::Literal:
+            return expr.untyped_null ? Value::null(expr.type) : expr.literal->clone(context.memory);
+        case Bound::Kind::Column:
+            return row.value(expr.column).clone(context.memory);
+        case Bound::Kind::Rownum:
+            return Value{context.rownum};
+        case Bound::Kind::Not: {
+            const auto value = truth(evaluate(*expr.args[0], row, context));
+            return boolean(value ? std::optional<bool>{!*value} : std::nullopt);
+        }
+        case Bound::Kind::Negate: {
+            const Value value = evaluate(*expr.args[0], row, context);
+            if (value.is_null()) {
+                return Value::null(expr.type);
+            }
+            if (expr.type == DataType::Double) {
+                return Value{-as_double(value)};
+            }
+            return Value{checked(0, std::get<std::int64_t>(value.storage()), "-")};
+        }
+        case Bound::Kind::And:
+        case Bound::Kind::Or: {
+            const bool is_and = expr.kind == Bound::Kind::And;
+            const auto left = truth(evaluate(*expr.args[0], row, context));
+            if (left && *left != is_and) {
+                return Value{!is_and};
+            }
+            const auto right = truth(evaluate(*expr.args[1], row, context));
+            if (right && *right != is_and) {
+                return Value{!is_and};
+            }
+            return left && right ? Value{is_and} : Value::null(DataType::Boolean);
+        }
+        case Bound::Kind::Arithmetic:
+            return arithmetic(expr, evaluate(*expr.args[0], row, context), evaluate(*expr.args[1], row, context));
+        case Bound::Kind::Concat: {
+            const Value left = evaluate(*expr.args[0], row, context);
+            const Value right = evaluate(*expr.args[1], row, context);
+            if (left.is_null() || right.is_null()) {
+                return Value::null(DataType::String);
+            }
+            return Value{text_of(left) + text_of(right), context.memory};
+        }
+        case Bound::Kind::Compare: {
+            const Value left = evaluate(*expr.args[0], row, context);
+            const Value right = evaluate(*expr.args[1], row, context);
+            if (left.is_null() || right.is_null()) {
+                return Value::null(DataType::Boolean);
+            }
+            const int order = compare(left, right);
+            const std::string& op = expr.op;
+            return Value{op == "=" ? order == 0 : op == "<>" ? order != 0 : op == "<" ? order < 0
+                         : op == "<=" ? order <= 0 : op == ">" ? order > 0 : order >= 0};
+        }
+        case Bound::Kind::IsNull:
+            return Value{evaluate(*expr.args[0], row, context).is_null() != expr.negated};
+        case Bound::Kind::Between: {
+            const Value value = evaluate(*expr.args[0], row, context);
+            const Value low = evaluate(*expr.args[1], row, context);
+            const Value high = evaluate(*expr.args[2], row, context);
+            const std::optional<bool> above = value.is_null() || low.is_null() ? std::nullopt
+                                                                               : std::optional{compare(value, low) >= 0};
+            const std::optional<bool> below = value.is_null() || high.is_null() ? std::nullopt
+                                                                                : std::optional{compare(value, high) <= 0};
+            std::optional<bool> inside;
+            if ((above && !*above) || (below && !*below)) {
+                inside = false;
+            } else if (above && below) {
+                inside = true;
+            }
+            return boolean(inside && expr.negated ? std::optional{!*inside} : inside);
+        }
+        case Bound::Kind::InList: {
+            const Value value = evaluate(*expr.args[0], row, context);
+            if (value.is_null()) {
+                return Value::null(DataType::Boolean);
+            }
+            bool unknown = false;
+            for (std::size_t i = 1; i < expr.args.size(); i++) {
+                const Value item = evaluate(*expr.args[i], row, context);
+                if (item.is_null()) {
+                    unknown = true;
+                } else if (compare(value, item) == 0) {
+                    return Value{!expr.negated};
+                }
+            }
+            return unknown ? Value::null(DataType::Boolean) : Value{expr.negated};
+        }
+        case Bound::Kind::Like: {
+            const Value text = evaluate(*expr.args[0], row, context);
+            const Value pattern = evaluate(*expr.args[1], row, context);
+            std::optional<char> escape;
+            if (expr.args.size() == 3) {
+                const Value escape_value = evaluate(*expr.args[2], row, context);
+                const std::string escape_text = escape_value.is_null() ? "" : text_of(escape_value);
+                if (escape_text.size() != 1) {
+                    throw std::invalid_argument("LIKE ESCAPE needs exactly one character");
+                }
+                escape = escape_text[0];
+            }
+            if (text.is_null() || pattern.is_null()) {
+                return Value::null(DataType::Boolean);
+            }
+            return Value{like(text_of(text), text_of(pattern), escape) != expr.negated};
+        }
+        case Bound::Kind::Case: {
+            const Value operand = expr.args[0] ? evaluate(*expr.args[0], row, context) : Value::null(DataType::Boolean);
+            for (std::size_t i = 1; i + 2 < expr.args.size(); i += 2) {
+                const Value when = evaluate(*expr.args[i], row, context);
+                const bool hit = expr.args[0] ? !operand.is_null() && !when.is_null() && compare(operand, when) == 0
+                                              : is_true(when);
+                if (hit) {
+                    return coerce(evaluate(*expr.args[i + 1], row, context), expr.type, context.memory);
+                }
+            }
+            return expr.args.back() ? coerce(evaluate(*expr.args.back(), row, context), expr.type, context.memory)
+                                    : Value::null(expr.type);
+        }
+        case Bound::Kind::Function:
+            return function(expr, row, context);
+    }
+    throw std::logic_error("unknown bound expression");
+}
+
+bool is_true(const Value& value) {
+    return !value.is_null() && value.type() == DataType::Boolean && std::get<bool>(value.storage());
+}
+
+Value coerce(const Value& value, DataType type, MemoryBudget& memory) {
+    if (value.is_null()) {
+        return Value::null(type);
+    }
+    if (value.type() == type) {
+        return value.clone(memory);
+    }
+    if (type == DataType::Double && value.type() == DataType::Int64) {
+        return Value{static_cast<double>(std::get<std::int64_t>(value.storage()))};
+    }
+    throw std::invalid_argument("a " + sql_type_name(value.type()) + " value cannot be stored as " + sql_type_name(type));
+}
+
+bool assignable(DataType from, DataType to) noexcept {
+    return from == to || (from == DataType::Int64 && to == DataType::Double);
+}
+
+std::string canonical(const Expr& expr) {
+    switch (expr.kind) {
+        case ExprKind::Literal:
+            return std::visit([](const auto& value) -> std::string {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, std::monostate>) {
+                    return "NULL";
+                } else if constexpr (std::is_same_v<T, std::int64_t>) {
+                    return std::to_string(value);
+                } else if constexpr (std::is_same_v<T, double>) {
+                    return text_of(Value{value});
+                } else if constexpr (std::is_same_v<T, bool>) {
+                    return value ? "TRUE" : "FALSE";
+                } else {
+                    std::string quoted = "'";
+                    for (char c : value) {
+                        quoted += c == '\'' ? std::string{"''"} : std::string(1, c);
+                    }
+                    return quoted + "'";
+                }
+            }, expr.literal);
+        case ExprKind::Column:
+            return expr.table.empty() ? expr.name : expr.table + "." + expr.name;
+        case ExprKind::Rownum:
+            return "ROWNUM";
+        case ExprKind::Unary:
+            return expr.name == "NOT" ? "NOT " + canonical(*expr.args[0]) : "-" + canonical(*expr.args[0]);
+        case ExprKind::Binary:
+            return "(" + canonical(*expr.args[0]) + " " + expr.name + " " + canonical(*expr.args[1]) + ")";
+        case ExprKind::Function: {
+            std::string text = expr.name + "(" + (expr.distinct ? "DISTINCT " : "") + (expr.star ? "*" : "");
+            for (std::size_t i = 0; i < expr.args.size(); i++) {
+                text += (i ? ", " : "") + canonical(*expr.args[i]);
+            }
+            return text + ")";
+        }
+        case ExprKind::IsNull:
+            return canonical(*expr.args[0]) + (expr.negated ? " IS NOT NULL" : " IS NULL");
+        case ExprKind::Between:
+            return canonical(*expr.args[0]) + (expr.negated ? " NOT" : "") + " BETWEEN " + canonical(*expr.args[1]) +
+                   " AND " + canonical(*expr.args[2]);
+        case ExprKind::InList: {
+            std::string text = canonical(*expr.args[0]) + (expr.negated ? " NOT IN (" : " IN (");
+            for (std::size_t i = 1; i < expr.args.size(); i++) {
+                text += (i > 1 ? ", " : "") + canonical(*expr.args[i]);
+            }
+            return text + ")";
+        }
+        case ExprKind::Like:
+            return canonical(*expr.args[0]) + (expr.negated ? " NOT LIKE " : " LIKE ") + canonical(*expr.args[1]);
+        case ExprKind::Case:
+            return "CASE";
+        case ExprKind::InQuery:
+        case ExprKind::Exists:
+        case ExprKind::Quantified:
+        case ExprKind::Subquery:
+            return "(subquery)";
+    }
+    return "?";
+}
+
+std::string sql_type_name(DataType type) {
+    switch (type) {
+        case DataType::Int64:
+            return "INTEGER";
+        case DataType::Double:
+            return "DOUBLE";
+        case DataType::Boolean:
+            return "BOOLEAN";
+        case DataType::String:
+            return "TEXT";
+    }
+    return "?";
+}
+
+bool is_aggregate_name(const std::string& name) {
+    return name == "COUNT" || name == "SUM" || name == "MIN" || name == "MAX" || name == "AVG";
+}
+
+bool has_aggregate(const Expr& expr) {
+    if (expr.kind == ExprKind::Function && is_aggregate_name(expr.name)) {
+        return true;
+    }
+    for (const auto& arg : expr.args) {
+        if (arg && has_aggregate(*arg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}

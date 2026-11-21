@@ -5,6 +5,7 @@
 #include "witnessing.hpp"
 #include "rqe/data/column.hpp"
 #include "rqe/data/hash.hpp"
+#include "rqe/sql/shell.hpp"
 #include "rqe/data/data_type.hpp"
 #include "rqe/data/row.hpp"
 #include "rqe/data/schema.hpp"
@@ -131,6 +132,9 @@ void print_usage(std::ostream& output) {
            << "           OPERATION is --sort KEYS, --distinct [KEYS], --group KEYS --agg AGGREGATES,\n"
            << "           or --join FILE --join-schema SPEC [--on PAIRS] [--mode MODE] [--hash], and --in-stream\n"
            << "           moves distinct or grouping out of the sort.\n"
+           << "       Test.exe sql [--data DIR] [--memory BYTES] [-f SCRIPT]... [-c STATEMENT]... [--no-witness] [--hash]\n"
+           << "           opens a SQL shell over databases stored under DIR (default rqe-data), or runs the scripts\n"
+           << "           and statements given. Type .help in the shell for examples.\n"
            << "       Test.exe join-bench ROWS MEMORY_BYTES [KEYS] [MODE]\n"
            << "       Test.exe file-demo OUTPUT\n"
            << "       Test.exe file-sort INPUT OUTPUT\n"
@@ -996,6 +1000,52 @@ void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::Exe
 }
 
 // Argument and plan errors exit with 2 before anything runs, and failures while running exit with 1.
+// Opens the SQL shell, or runs the given scripts and statements, with the budget capped at MEMORY_SIZE like every command.
+int sql_command(int argc, char* argv[]) {
+    rqe::sql::ShellOptions options;
+    options.session.memory_bytes = MEMORY_SIZE;
+    try {
+        for (int i = 2; i < argc; i++) {
+            const std::string_view flag = argv[i];
+            const auto value = [&]() -> std::string {
+                if (i + 1 >= argc) {
+                    throw std::invalid_argument(std::string{flag} + " needs a value");
+                }
+                return argv[++i];
+            };
+            if (flag == "--data") {
+                options.session.data_root = value();
+            } else if (flag == "--memory") {
+                options.session.memory_bytes = parse_memory(value(), "--memory");
+            } else if (flag == "-f") {
+                options.scripts.push_back(value());
+            } else if (flag == "-c") {
+                options.commands.push_back(value());
+            } else if (flag == "--no-witness") {
+                options.session.witnessed = false;
+            } else if (flag == "--hash") {
+                options.session.hash_joins = true;
+            } else {
+                throw std::invalid_argument("unknown option '" + std::string{flag} + "'");
+            }
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "Invalid sql arguments: " << error.what() << "\nRun Test.exe --help for usage.\n";
+        return 2;
+    }
+#if defined(_WIN32)
+    options.interactive = options.commands.empty() && options.scripts.empty() && _isatty(_fileno(stdin));
+#else
+    options.interactive = options.commands.empty() && options.scripts.empty() && isatty(STDIN_FILENO);
+#endif
+    try {
+        return rqe::sql::run_shell(options, std::cin, std::cout, std::cerr);
+    } catch (const std::exception& error) {
+        std::cerr << "ERROR: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 int run_command(int argc, char* argv[]) {
     RunArguments arguments;
     std::unique_ptr<rqe::Plan> plan;
@@ -1342,6 +1392,9 @@ int main(int argc, char* argv[]) {
     const std::string_view mode = argc >= 2 ? argv[1] : "sort";
     if (mode == "run") {
         return run_command(argc, argv);
+    }
+    if (mode == "sql") {
+        return sql_command(argc, argv);
     }
     const bool query = is_query_mode(mode);
     const bool sweep = mode == "sort-sweep";

@@ -8,6 +8,7 @@ A C++20 query execution engine for memory-constrained relational processing. Pla
 - **Merge and hash joins:** Inner, outer, semi, and anti joins of sorted inputs by merging or of unsorted inputs by hashing, and intersection, union, and difference, with SQL NULL semantics.
 - **Runtime verification:** Input/output witnesses check each operator's result and fail the query on a mismatch.
 - **Your own data:** CSV input and output, typed conditions, projection, and a `run` command that chains them.
+- **SQL:** A shell with databases, tables loaded from CSV with inferred types, `INSERT`, `UPDATE`, `DELETE`, and queries planned onto the same operators.
 
 ## Quick Start
 
@@ -19,6 +20,7 @@ make test                                 # run every test suite
 ./build/Test.exe sort 100000 1048576      # sort 100,000 generated rows in 1 MiB
 ./build/Test.exe query-4                  # a three-way join over sample data
 make demo-run                             # group a CSV file by department
+make sql                                  # open the SQL shell
 ```
 
 `make` also links the driver as `./Test.exe`. Large sorts and sweeps run several times faster in a Release build, `make BUILD_DIR=out/release BUILD_TYPE=Release`. CMake also works directly:
@@ -45,6 +47,7 @@ ctest --test-dir build --output-on-failure
 | `Witness` | Complete | `make demo-witness`, `test-witness` | Input/output checks for every operator, see [Runtime Verification](#runtime-verification) |
 | Queries 1 to 6 | Complete | `make query-1` ... `query-6` | Each with its own test file, see [Example Queries](#example-queries) |
 | CSV input and output, `run` command | Complete | `make demo-run` | One operation per invocation |
+| SQL shell, catalog, and DML | Complete | `make sql`, `make demo-sql` | See [SQL](#sql) |
 | `HashJoin`: every join mode on unsorted inputs | Complete | `make demo-hash-joins`, `join-bench` | Rows in no particular order. Set operations use MergeJoin |
 | Adaptive sort, offset-value coding, cache-sized runs, read-ahead | Complete | See [Extra Credit](#extra-credit) | |
 | Merge sort across storage tiers | Not implemented | | |
@@ -78,14 +81,14 @@ Every feature above runs end to end, with these limits:
 - Offset-value codes stay inside Sort, and cache-sized runs gain only 4 to 10%.
 - Read-ahead hides merge reads, not spill writes, and gains nothing on a cached file system or the modeled HDD.
 - The hash join is slower than the merge join when many rows share each key, and a sort above a witnessed hash join needs at least 64 KiB.
-- Conditions have no arithmetic or functions.
+- The `run` command's conditions have no arithmetic or functions, which [SQL](#sql) provides.
 
 ### Not Yet Implemented
 
 - Merge sorting across memory, SSD, and HDD tiers
-- Arithmetic expressions in conditions and projections
-- A catalog with durable tables and `INSERT`, `UPDATE`, and `DELETE`
-- A SQL parser, planner, and optimizer producing these physical plans
+- A cost-based optimizer that reorders joins and chooses join methods
+- Non-equality joins, cross joins, and derived tables in `FROM`
+- Transactions, indexes, and concurrent access
 
 ## Running
 
@@ -170,6 +173,31 @@ PASS: sort
 
 In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument errors, including a flag given twice, exit with 2 before anything runs, and a failure while running, such as a malformed record, exits with 1 after the rows printed so far.
 
+### SQL
+
+`Test.exe sql` opens a shell, and `-f SCRIPT` or `-c STATEMENT` run scripts and statements instead. Databases are folders under `--data DIR` (default `rqe-data`), and each table is a CSV file with a schema file beside it, so tables can be read or edited by hand.
+
+```sql
+CREATE DATABASE school;
+USE school;
+CREATE TABLE students FROM 'students.csv';
+CREATE TABLE grades (id INTEGER NOT NULL, course INTEGER, grade TEXT);
+INSERT INTO grades VALUES (1, 764, 'A'), (2, 540, NULL);
+SELECT s.name, COUNT(*) AS taken FROM students s JOIN grades g ON s.id = g.id
+  WHERE g.grade IN ('A', 'B') GROUP BY s.name HAVING COUNT(*) > 1 ORDER BY taken DESC LIMIT 10;
+UPDATE grades SET grade = 'B' WHERE grade IS NULL;
+SELECT * FROM grades INTO 'grades_copy.csv';
+```
+
+- **Statements:** `CREATE` and `DROP DATABASE`, `USE`, `SHOW DATABASES`, `SHOW TABLES`, `DESCRIBE`, `CREATE TABLE` with `INTEGER`, `DOUBLE`, `TEXT`, or `BOOLEAN` columns and `NOT NULL`, `UNIQUE`, or `PRIMARY KEY`, `DROP TABLE`, `INSERT INTO ... VALUES` or `SELECT`, `UPDATE`, and `DELETE`.
+- **Queries:** `SELECT [DISTINCT]` with `*`, expressions, and `AS`, `INNER`, `LEFT`, `RIGHT`, and `FULL [OUTER] JOIN` on equalities, comma joins with equalities in `WHERE`, `GROUP BY` with `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, and `COUNT(DISTINCT ...)`, `HAVING`, `ORDER BY` with `ASC`, `DESC`, and `NULLS FIRST` or `LAST`, `LIMIT` and `OFFSET`, `UNION [ALL]`, `INTERSECT`, `EXCEPT`, and `INTO 'file.csv'`.
+- **Conditions and expressions:** Comparisons, `AND`, `OR`, `NOT` under three-valued logic, `IS [NOT] NULL`, `BETWEEN`, `IN` with a list or a subquery, `LIKE` with `%` and `_`, `EXISTS`, `ANY` and `ALL`, scalar subqueries, `CASE`, arithmetic, `||`, `ABS`, `ROUND`, `LOWER`, `UPPER`, `TRIM`, `LENGTH`, `COALESCE`, `NULLIF`, and `ROWNUM`.
+- **Plans:** Conditions on one table move below the joins. Joins sort both inputs for a merge join, or hash with `.join hash` or `--hash`. `IN` and `EXISTS` conditions joined by `AND` become semi and anti joins, and every sort, join, grouping, and filter runs between witnesses unless `.witness off` or `--no-witness`.
+- **Type inference:** `CREATE TABLE t FROM 'file'` reads a `.csv` or `.tsv` file with a header line. Each column's type comes from its first non-empty value: `true` or `false` in any case make it `BOOLEAN`, a whole number that fits 64 bits `INTEGER`, another number `DOUBLE`, and anything else `TEXT`. Inferred columns are nullable, and a later row that does not fit its column's type stops the load with its line number before the table exists. Explicit columns, `CREATE TABLE t (...) FROM 'file'`, override inference.
+- **Changes:** `INSERT`, `UPDATE`, and `DELETE` write the new table to a scratch file that replaces the old one only once types, `NOT NULL`, and `UNIQUE` hold, so a failed statement leaves the table as it was.
+- **Shell commands:** `.help` lists them with examples. `.mode table|csv|tsv` sets how results print, `.output FILE` sends them to a new CSV file, and `.import`, `.read`, `.timer`, `.witness`, `.join`, and `.memory` cover the rest.
+- **Limits:** Integer division truncates and division by zero gives `NULL`, as in SQLite. `LIKE` matches case. `ROWNUM` numbers rows before `ORDER BY`, as in Oracle. Set operations apply left to right. A query's `DISTINCT` aggregates must all be `DISTINCT` over one expression. Joins need at least one equality, and outer joins only equalities, in `ON`. Strings a condition makes while it decides one row are freed before the next and are not charged to the budget.
+
 ### Make Targets
 
 | Target | Purpose |
@@ -181,6 +209,7 @@ In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument er
 | `make test-sort` | Comparator, merge sort, loser tree, Sort, and the sort commands |
 | `make test-grouping` | Duplicate removal and grouping in Sort and InStream |
 | `make test-join` | MergeJoin and HashJoin joins, set operations, and their witnesses |
+| `make test-sql` | The SQL parser, the shell over scripts with exact expected output, and the `sql` command |
 | `make test-witness` | Witnesses, including rejection of tampered results |
 | `make test-boundaries` | Every operator over the boundary-input matrix |
 | `make test-queries`, `make test-query-1` ... `test-query-6` | The example queries' tests, together or one at a time |
@@ -196,6 +225,8 @@ In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument er
 | `make sort-read-ahead` | Time 300,000 rows in 2 MB with and without read-ahead on the modeled SSD, about 20 seconds in Release |
 | `make query-1` ... `make query-6`, `make queries-spill` | Each example query on its sample data. Every query on generated data under budgets where every sort spills |
 | `make demo-run` | Group the example employees CSV by department |
+| `make sql` | Open the SQL shell on databases kept in `rqe-data` |
+| `make demo-sql` | Run `examples/sql/company.sql`, which creates, queries, and changes tables from the example CSV files |
 | `make demo-joins` | Run all eight join modes over the example employees and departments |
 | `make demo-hash-joins` | Run the eight join modes again as hash joins, whose rows match the merge joins' in another order |
 | `make join-bench` | Time a hash join and a sort-merge join of 100,000 by 100,000 rows in 4 MB, in Release |
@@ -357,7 +388,7 @@ The boundary-input matrix (`make test-boundaries`) runs Sort, distinct and group
 
 The driver tests check every distribution and both key forms, in memory, spilling under 64 KiB, and across many runs under 1 MiB, against their reports: run sizes add up to the reported sums, written and resident rows add up to the input, and comparisons stay within 1.15 times log2(N!), 0.15 times for keys in order, and 1.25 times for unordered input many times the budget (10,000 rows under 32 KiB, 50,000 under 64 KiB). Sort tests also cover keys up to an eighth of the budget wide and rows so wide that few fit, and query tests run joins where every sort spills. Each extension's tests are listed in its section, and [adapter/README.md](adapter/README.md) shows witnesses catching broken operators in the test kit.
 
-Every test runs with `TMPDIR=/tmp`, because sorts at a few KiB charge each run for its path and the tests check how they spill and merge, and the driver tests point it at directories of their own under the build tree. The `make_targets` test runs every feature, query, and demo target except `sort-sweep-full`, requires its exact PASS lines or the rows in `tests/fixtures/make_targets/`, and checks that `make` links a working driver. It shares the build directory, so it runs alone.
+The SQL tests run scripts through the shell in process and compare their exact output, including the same queries at 64 KiB with hash joins, constraint failures that must leave tables unchanged, and error positions. Every test runs with `TMPDIR=/tmp`, because sorts at a few KiB charge each run for its path and the tests check how they spill and merge, and the driver tests point it at directories of their own under the build tree. The `make_targets` test runs every feature, query, and demo target except `sort-sweep-full`, requires its exact PASS lines or the rows in `tests/fixtures/make_targets/`, and checks that `make` links a working driver. It shares the build directory, so it runs alone.
 
 For a sanitizer build:
 
@@ -565,11 +596,12 @@ Tests, under `make test-join` and `make test-driver`:
 ## Project Layout
 
 ```text
-include/rqe/            Public interfaces: data, execution, operator, sort, grouping, storage, expression
+include/rqe/            Public interfaces: data, execution, operator, sort, grouping, storage, expression, sql
 include/MemHierarchy.h  Cache, memory, and device sizes
 src/                    Implementations
 examples/query_plans/   Example plan builders, their relations, and the run pipeline
 examples/data/          Example CSV files
+examples/sql/           Example SQL scripts
 tests/unit/             Component tests
 tests/plans/            One test file per example query
 tests/integration/      The boundary-input matrix over every operator

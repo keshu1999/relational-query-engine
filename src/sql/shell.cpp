@@ -1,0 +1,330 @@
+#include "rqe/sql/shell.hpp"
+#include "rqe/sql/parser.hpp"
+#include "rqe/storage/csv.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+
+namespace rqe::sql {
+
+namespace {
+
+constexpr const char* help_text =
+    "Statements end with ';' and may span lines. Examples:\n"
+    "  CREATE DATABASE school;  USE school;  SHOW DATABASES;  SHOW TABLES;  DESCRIBE students;\n"
+    "  CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT NOT NULL, gpa DOUBLE);\n"
+    "  CREATE TABLE grades FROM 'grades.csv';   -- column names from the header, types inferred\n"
+    "  INSERT INTO students VALUES (1, 'Ann', 3.5), (2, 'Bo', NULL);\n"
+    "  SELECT s.name, COUNT(*) AS courses FROM students s JOIN grades g ON s.id = g.id\n"
+    "    WHERE g.grade IN ('A', 'B') GROUP BY s.name HAVING COUNT(*) > 1 ORDER BY courses DESC LIMIT 10;\n"
+    "  UPDATE students SET gpa = gpa + 0.1 WHERE name LIKE 'A%';  DELETE FROM students WHERE gpa IS NULL;\n"
+    "  SELECT * FROM students INTO 'students_copy.csv';\n"
+    "Commands:\n"
+    "  .help                 show this text\n"
+    "  .databases, .tables   list databases, or tables in the current database\n"
+    "  .schema TABLE         show a table's columns\n"
+    "  .import FILE TABLE    create TABLE from a CSV or TSV file, inferring its types\n"
+    "  .read FILE            run the statements in FILE\n"
+    "  .mode table|csv|tsv   how results print\n"
+    "  .output FILE|stdout   send results to a new CSV file, or back to the terminal\n"
+    "  .timer on|off         show how long each statement took\n"
+    "  .witness on|off       verify each operator's result while it runs (default on)\n"
+    "  .join merge|hash      join by sorting both inputs, or by hashing (default merge)\n"
+    "  .memory BYTES         the memory budget for each statement\n"
+    "  .quit                 leave the shell\n";
+
+std::string trim(const std::string& text) {
+    const auto begin = text.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos) {
+        return "";
+    }
+    return text.substr(begin, text.find_last_not_of(" \t\r\n") - begin + 1);
+}
+
+std::vector<std::string> words(const std::string& text) {
+    std::vector<std::string> result;
+    std::istringstream stream{text};
+    for (std::string word; stream >> word;) {
+        result.push_back(word);
+    }
+    return result;
+}
+
+enum class Mode { Table, Csv, Tsv };
+
+class Shell {
+public:
+    Shell(const ShellOptions& options, std::ostream& out, std::ostream& err)
+        : session_(options.session), interactive_(options.interactive), out_(out), err_(err) {}
+
+    // Runs one source of input, returning false when an error should stop the shell.
+    bool run(std::istream& in) {
+        std::string buffer;
+        std::string line;
+        while (true) {
+            if (interactive_) {
+                out_ << (buffer.empty() ? prompt() : "   ...> ") << std::flush;
+            }
+            if (!std::getline(in, line)) {
+                break;
+            }
+            if (buffer.empty() && trim(line).starts_with(".")) {
+                if (!command(trim(line))) {
+                    return quit_ ? true : interactive_;
+                }
+                if (quit_) {
+                    return true;
+                }
+                continue;
+            }
+            buffer += line + "\n";
+            if (ends_statement(buffer)) {
+                const bool ok = statements(buffer);
+                buffer.clear();
+                if (!ok && !interactive_) {
+                    return false;
+                }
+            }
+        }
+        if (interactive_) {
+            out_ << '\n';
+        }
+        return trim(buffer).empty() || statements(buffer) || interactive_;
+    }
+
+    bool statements(const std::string& text) {
+        try {
+            for (const auto& statement : parse_statements(text)) {
+                const auto start = std::chrono::steady_clock::now();
+                StatementResult result = session_.execute(statement);
+                if (result.plan) {
+                    show(*result.plan, result.into);
+                } else {
+                    out_ << result.message << '\n';
+                }
+                if (timer_) {
+                    const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+                    out_ << "Time: " << elapsed.count() << " ms\n";
+                }
+            }
+            return true;
+        } catch (const std::exception& error) {
+            err_ << "Error: " << error.what() << '\n';
+            return false;
+        }
+    }
+
+    bool quit() const noexcept {
+        return quit_;
+    }
+
+private:
+    std::string prompt() const {
+        return session_.database().empty() ? "rqe> " : "rqe(" + session_.database() + ")> ";
+    }
+
+    void show(const Plan& plan, const std::string& into) {
+        ExecutionContext context = session_.make_context();
+        if (!into.empty()) {
+            const auto rows = write_csv(plan, into, context, CsvOptions{}, session_.buffer_bytes());
+            out_ << rows << " row" << (rows == 1 ? "" : "s") << " written to " << into << ".\n";
+            return;
+        }
+        if (file_) {
+            (void)write_csv(plan, *file_, context, CsvOptions{}, session_.buffer_bytes());
+            file_->flush();
+            return;
+        }
+        if (mode_ != Mode::Table) {
+            CsvOptions options;
+            options.delimiter = mode_ == Mode::Csv ? ',' : '\t';
+            (void)write_csv(plan, out_, context, options, session_.buffer_bytes());
+            return;
+        }
+        table(plan, context);
+    }
+
+    // Column widths come from the header and the first rows, and later rows only widen their own lines.
+    void table(const Plan& plan, ExecutionContext& context) {
+        const Schema& schema = plan.schema();
+        const std::size_t width = schema.column_count();
+        std::vector<std::size_t> widths(width);
+        for (std::size_t i = 0; i < width; i++) {
+            widths[i] = schema.column(i).name.size();
+        }
+        auto iterator = plan.make_iterator(context);
+        iterator->open();
+        std::vector<std::vector<std::string>> pending;
+        std::uint64_t count = 0;
+        Row row;
+        bool more = true;
+        const auto text_of = [&](const Row& source) {
+            std::vector<std::string> cells;
+            for (std::size_t i = 0; i < width; i++) {
+                cells.push_back(display_text(source.value(i)));
+            }
+            return cells;
+        };
+        try {
+            while (pending.size() < 200 && (more = iterator->next(row))) {
+                pending.push_back(text_of(row));
+                for (std::size_t i = 0; i < width; i++) {
+                    widths[i] = std::max(widths[i], pending.back()[i].size());
+                }
+            }
+            const auto print = [&](const std::vector<std::string>& cells) {
+                for (std::size_t i = 0; i < width; i++) {
+                    out_ << (i ? " | " : "") << cells[i] << std::string(widths[i] - std::min(widths[i], cells[i].size()), ' ');
+                }
+                out_ << '\n';
+                count++;
+            };
+            std::vector<std::string> header;
+            for (std::size_t i = 0; i < width; i++) {
+                header.push_back(schema.column(i).name);
+            }
+            print(header);
+            for (std::size_t i = 0; i < width; i++) {
+                out_ << (i ? "-+-" : "") << std::string(widths[i], '-');
+            }
+            out_ << '\n';
+            count = 0;
+            for (const auto& cells : pending) {
+                print(cells);
+            }
+            while (more && iterator->next(row)) {
+                print(text_of(row));
+            }
+        } catch (...) {
+            try {
+                iterator->close();
+            } catch (...) {
+            }
+            throw;
+        }
+        iterator->close();
+        out_ << "(" << count << " row" << (count == 1 ? "" : "s") << ")\n";
+    }
+
+    bool on_off(const std::vector<std::string>& args, bool& setting) {
+        if (args.size() != 2 || (args[1] != "on" && args[1] != "off")) {
+            err_ << "Error: " << args[0] << " takes on or off\n";
+            return false;
+        }
+        setting = args[1] == "on";
+        return true;
+    }
+
+    bool command(const std::string& line) {
+        const auto args = words(line);
+        const std::string& name = args[0];
+        try {
+            if (name == ".help") {
+                out_ << help_text;
+            } else if (name == ".quit" || name == ".exit") {
+                quit_ = true;
+            } else if (name == ".databases") {
+                return statements("SHOW DATABASES;");
+            } else if (name == ".tables") {
+                return statements("SHOW TABLES;");
+            } else if (name == ".schema" && args.size() == 2) {
+                return statements("DESCRIBE " + args[1] + ";");
+            } else if (name == ".import" && args.size() == 3) {
+                std::string quoted;
+                for (char c : args[1]) {
+                    quoted += c == '\'' ? std::string{"''"} : std::string(1, c);
+                }
+                return statements("CREATE TABLE " + args[2] + " FROM '" + quoted + "';");
+            } else if (name == ".read" && args.size() == 2) {
+                std::ifstream script{args[1]};
+                if (!script) {
+                    throw std::invalid_argument("cannot open " + args[1]);
+                }
+                const bool saved = interactive_;
+                interactive_ = false;
+                const bool ok = run(script);
+                interactive_ = saved;
+                return ok;
+            } else if (name == ".mode" && args.size() == 2 && (args[1] == "table" || args[1] == "csv" || args[1] == "tsv")) {
+                mode_ = args[1] == "table" ? Mode::Table : args[1] == "csv" ? Mode::Csv : Mode::Tsv;
+            } else if (name == ".output" && args.size() == 2) {
+                file_.reset();
+                if (args[1] != "stdout") {
+                    if (std::filesystem::exists(args[1])) {
+                        throw std::invalid_argument(args[1] + " already exists, and results never replace a file");
+                    }
+                    file_ = std::make_unique<std::ofstream>(args[1], std::ios::binary);
+                    if (!*file_) {
+                        file_.reset();
+                        throw std::invalid_argument("cannot create " + args[1]);
+                    }
+                }
+            } else if (name == ".timer") {
+                return on_off(args, timer_);
+            } else if (name == ".witness") {
+                return on_off(args, session_.options().witnessed);
+            } else if (name == ".join" && args.size() == 2 && (args[1] == "merge" || args[1] == "hash")) {
+                session_.options().hash_joins = args[1] == "hash";
+            } else if (name == ".memory" && args.size() == 2) {
+                const std::size_t bytes = std::stoull(args[1]);
+                if (bytes == 0) {
+                    throw std::invalid_argument(".memory needs a positive number of bytes");
+                }
+                session_.options().memory_bytes = bytes;
+            } else {
+                throw std::invalid_argument("unknown or malformed command '" + line + "', see .help");
+            }
+            return true;
+        } catch (const std::exception& error) {
+            err_ << "Error: " << error.what() << '\n';
+            return false;
+        }
+    }
+
+    Session session_;
+    bool interactive_;
+    std::ostream& out_;
+    std::ostream& err_;
+    Mode mode_ = Mode::Table;
+    bool timer_ = false;
+    bool quit_ = false;
+    std::unique_ptr<std::ofstream> file_;
+};
+
+}
+
+int run_shell(const ShellOptions& options, std::istream& in, std::ostream& out, std::ostream& err) {
+    Shell shell{options, out, err};
+    for (const auto& command : options.commands) {
+        std::istringstream text{command + (ends_statement(command) ? "\n" : ";\n")};
+        if (!shell.run(text)) {
+            return 1;
+        }
+    }
+    for (const auto& script : options.scripts) {
+        std::ifstream file{script};
+        if (!file) {
+            err << "Error: cannot open " << script << '\n';
+            return 1;
+        }
+        if (!shell.run(file)) {
+            return 1;
+        }
+    }
+    if (!options.commands.empty() || !options.scripts.empty()) {
+        return 0;
+    }
+    if (options.interactive) {
+        out << "Relational query engine SQL shell. Type .help for examples, .quit to leave.\n";
+    }
+    return shell.run(in) ? 0 : 1;
+}
+
+}

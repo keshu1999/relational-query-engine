@@ -1,0 +1,58 @@
+Database company dropped.
+Database company created.
+Using database company.
+Table employees created with 6 rows.
+Table departments created with 4 rows.
+column | type    | nullable | unique
+-------+---------+----------+-------
+id     | INTEGER | true     | false 
+name   | TEXT    | true     | false 
+dept   | TEXT    | true     | false 
+salary | DOUBLE  | true     | false 
+(4 rows)
+name | salary
+-----+-------
+Cy   | 120.5 
+Bo   | 110   
+Ann  | 90    
+(3 rows)
+name    | floor
+--------+------
+Ann     | 1    
+Bo      | 3    
+Cy      | 3    
+Di      | NULL 
+Ed, Jr. | 1    
+Flo     | 2    
+(6 rows)
+dept | people | mean_salary
+-----+--------+------------
+eng  | 2      | 115.25     
+hr   | 1      | 82         
+ops  | 2      | 90         
+NULL | 1      | 75         
+(4 rows)
+name
+----
+Bo  
+Cy  
+Flo 
+(3 rows)
+Table reviews created.
+3 rows inserted.
+name    | score | rating
+--------+-------+-------
+Cy      | 5     | strong
+Ann     | 4     | strong
+Ed, Jr. | 3     | steady
+(3 rows)
+2 rows updated.
+1 row deleted.
+id | name | dept | salary
+---+------+------+-------
+1  | Ann  | ops  | 100   
+2  | Bo   | eng  | 110   
+3  | Cy   | eng  | 120.5 
+4  | Di   | NULL | 75    
+6  | Flo  | hr   | 82    
+(5 rows)

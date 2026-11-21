@@ -39,6 +39,7 @@ add_library(rqe
     src/operator/hash_join.cpp
     src/operator/witness.cpp
     src/operator/project.cpp
+    src/operator/limit.cpp
     src/expression/condition.cpp
     src/expression/parse.cpp
     src/grouping/grouping.cpp
@@ -95,9 +96,24 @@ target_link_libraries(rqe_query_plans
     PRIVATE rqe_project_options rqe_project_warnings
 )
 
+add_library(rqe_sql
+    src/sql/lexer.cpp
+    src/sql/parser.cpp
+    src/sql/expression.cpp
+    src/sql/operators.cpp
+    src/sql/catalog.cpp
+    src/sql/planner.cpp
+    src/sql/session.cpp
+    src/sql/shell.cpp
+)
+target_link_libraries(rqe_sql
+    PUBLIC rqe_query_plans
+    PRIVATE rqe_project_options rqe_project_warnings
+)
+
 add_executable(rqe_driver Test.cpp)
 target_link_libraries(rqe_driver
-    PRIVATE rqe_query_plans rqe_project_options rqe_project_warnings
+    PRIVATE rqe_sql rqe_query_plans rqe_project_options rqe_project_warnings
 )
 set_target_properties(rqe_driver PROPERTIES OUTPUT_NAME Test SUFFIX ".exe")
 
@@ -145,6 +161,14 @@ add_custom_target(run-sort-sweep
 )
 
 # Average salary per department over the bundled example data.
+add_custom_target(run-demo-sql
+    COMMAND $<TARGET_FILE:rqe_driver> sql --data "${CMAKE_BINARY_DIR}/demo-sql-data" -f "${PROJECT_SOURCE_DIR}/examples/sql/company.sql"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
+
 add_custom_target(run-demo-run
     COMMAND $<TARGET_FILE:rqe_driver> run --input "${PROJECT_SOURCE_DIR}/examples/data/employees.csv"
             --schema "id:int64,name:string,dept:string?,salary:double?" --where "salary is not null"

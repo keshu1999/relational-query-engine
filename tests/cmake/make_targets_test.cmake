@@ -62,6 +62,7 @@ file(REMOVE "${demo_file}")
 expect_rows(demo-run)
 expect_rows(demo-joins)
 expect_rows(demo-set-ops)
+expect_rows(demo-sql)
 
 # Each block's lines after a "== MODE marker" heading, sorted, skipping make's progress lines and the directory lines GNU make prints.
 function(sorted_blocks text marker prefix)
