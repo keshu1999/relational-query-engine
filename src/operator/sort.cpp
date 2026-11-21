@@ -563,19 +563,35 @@ private:
     }
 
     // Sorts the batch and collapses tied keys, unless it is still sorted with nothing admitted since.
-    void sort_batch() {
+    // When fallible, a batch whose sort scratch no longer fits stays as it was and false returns, since the sort allocates before it moves a row.
+    bool sort_batch(bool fallible = false) {
         if (batch_sorted_) {
-            return;
+            return true;
         }
         // Before the first run, a newest row below the batch's first tells a grouping that input falls, so it spills from the top.
         if (reducer_ && runs_.empty() && rows_.size() > 1) {
             descending_arrival_ = comparator_.compare(rows_.back(), rows_.front()) < 0;
         }
-        sort_rows(rows_.size());
+        try {
+            sort_rows(rows_.size());
+        } catch (const std::bad_alloc&) {
+            if (!fallible) {
+                throw;
+            }
+            release_offsets();
+            return false;
+        }
         if (reducer_) {
             collapse_sorted_batch();
         }
         batch_sorted_ = true;
+        return true;
+    }
+
+    // Rows the batch could sort in the memory free now, as each needs a scratch slot, with room for the allocation's header.
+    [[nodiscard]] std::size_t sortable_rows() const noexcept {
+        const std::size_t free = free_bytes();
+        return free > allocation_slack_bytes ? (free - allocation_slack_bytes) / sizeof(Row) : 0;
     }
 
     // Absorbs each row into the earlier row it ties with, so Distinct keeps the first occurrence.
@@ -646,7 +662,9 @@ private:
             return false;
         }
         const std::size_t before = rows_.size();
-        sort_batch();
+        if (!sort_batch(true)) {
+            return false;
+        }
         return rows_.size() <= before - before / 4;
     }
 
@@ -666,11 +684,15 @@ private:
             release_offsets();
             return;
         }
-        if (reducer_ || count == rows_.size() || from_top) {
-            sort_batch();
+        if ((reducer_ || count == rows_.size() || from_top) && sort_batch(true)) {
             count = std::min(count, rows_.size());
             from_top = from_top || (reducer_ && count < rows_.size() && top_continues_chain(count));
         } else if (!batch_sorted_) {
+            // An operator below can keep memory after rows are admitted, leaving too little to sort the whole batch, so the prefix that fits spills.
+            if (reducer_ || count == rows_.size() || from_top) {
+                count = std::clamp<std::size_t>(sortable_rows(), 1, rows_.size());
+                from_top = false;
+            }
             sort_rows(count);
         }
         // Equal keys stay on one side of the cut, so the rows left in memory stay strictly below the run, as a descending chain needs.

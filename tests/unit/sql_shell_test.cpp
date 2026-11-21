@@ -167,14 +167,14 @@ void test_queries() {
         "name\nAnn\nDi\n"
         "name,course\nAnn,540\nAnn,764\nCy,764\n"
         "name,grade\nAnn,A\nAnn,D\nBo,\nCy,D\nDi,\n"
-        "name,course\nAnn,540\nAnn,764\nBo,\nCy,764\nDi,\n,999\n"
-        "year,COUNT(*),AVG(gpa)\njunior,2,3\nsenior,1,\n,1,3.9\n"
+        "name,course\n,999\nAnn,540\nAnn,764\nBo,\nCy,764\nDi,\n"
+        "year,COUNT(*),AVG(gpa)\n,1,3.9\njunior,2,3\nsenior,1,\n"
         "COUNT(*),COUNT(gpa),SUM(gpa),MIN(name),MAX(gpa)\n4,3,9.9,Ann,3.9\n"
         "COUNT(*),SUM(gpa)\n0,\n"
         "name\nAnn\nCy\n"
         "name\nBo\nDi\n"
         "name\nAnn\nCy\n"
-        "year\n\nsenior\njunior\n"
+        "year\nsenior\njunior\n\n"
         "id\n1\n2\n3\n4\n5\n"
         "id\n5\n3\n"
         "id\n1\n3\n"
@@ -184,8 +184,8 @@ void test_queries() {
         "name\nDi\n"
         "name\nCy\nDi\n"
         "ROWNUM,name\n1,Ann\n2,Bo\n"
-        "year,COUNT(DISTINCT name)\njunior,2\nsenior,1\n,1\n"
-        "name\nBo\nDi\nAnn\nCy\n"
+        "year,COUNT(DISTINCT name)\n,1\njunior,2\nsenior,1\n"
+        "name\nDi\nAnn\nCy\nBo\n"
         "name\nBo\nDi\n"
         "name\n";
     const std::string prefix = "Database d created.\nUsing database d.\nTable s created with 4 rows.\nTable e created with 4 rows.\n";
@@ -266,7 +266,7 @@ void test_small_budgets_and_conveniences() {
                                          "SELECT year AS y, COUNT(*) AS n FROM s GROUP BY y ORDER BY y;\n"
                                          "CREATE TABLE r (gpa DOUBLE); INSERT INTO r VALUES (1.0), (3.5);\n"
                                          "SELECT s.name FROM s JOIN r ON s.id = r.gpa;\n"),
-                   "Using database d.\nname\nDi\nCy\nBo\nAnn\ny,n\njunior,2\nsenior,1\n,1\nTable r created.\n2 rows inserted.\nname\nAnn\n",
+                   "Using database d.\nname\nDi\nCy\nBo\nAnn\ny,n\n,1\njunior,2\nsenior,1\nTable r created.\n2 rows inserted.\nname\nAnn\n",
                    "ORDER BY a qualified column, GROUP BY an alias, or an INTEGER and DOUBLE join failed");
 }
 
@@ -397,7 +397,7 @@ void test_mixed_keys_and_quantified() {
                        "SELECT * FROM i JOIN d ON i.b = d.e AND d.d = i.a;\n"
                        ".join hash\nSELECT i.a % 2, d.e FROM i FULL JOIN d ON i.a = d.d AND i.b = d.e ORDER BY 1 NULLS LAST, 2;\n"),
                    "Database x created.\nUsing database x.\nTable i created with 2 rows.\nTable d created with 2 rows.\n"
-                   "Table s created with 3 rows.\nTable t created with 3 rows.\ni.a / 2,a\n2,5\n3,7\na,b,d,e\n5,1,5,1\ni.a % 2,e\n1,1\n1,\n,3\n",
+                   "Table s created with 3 rows.\nTable t created with 3 rows.\ni.a / 2,a\n2,5\n3,7\na,b,d,e\n5,1,5,1\ni.a % 2,e\n1,\n1,1\n,3\n",
                    "an INTEGER and DOUBLE join changed a column's type or paired the wrong rows");
     // Every ANY and ALL form works anywhere, and IN with an expression on its left works joined by AND, with SQL's NULL rules.
     require_output(run(directory.path(), "USE x;\n.mode csv\n"
@@ -475,6 +475,48 @@ void test_chained_hash_joins() {
             ("a chain of hash joins failed or miscounted: " + outcome.err + outcome.out).c_str());
 }
 
+// A grouping Sort over a join must keep room to sort its batch, which the join below would otherwise take between rows.
+// Which budget exposes this depends on exact sizes, so a range of budgets runs, each needing the rows of a large budget.
+void test_grouping_over_join_budgets() {
+    rqe::test::TemporaryDirectory directory;
+    std::uint64_t state = 7;
+    const auto next = [&state](std::uint64_t bound) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (state >> 33) % bound;
+    };
+    const char* words[] = {"apple", "Apple", "banana", "cherry", "date", "fig", "grape", "kiwi", "lemon", "mango"};
+    const auto maybe = [&next](std::string value) { return next(100) < 12 ? std::string{} : value; };
+    std::string t1 = "id,b,s\n";
+    for (int i = 1; i <= 300; i++) {
+        const std::string b = maybe(std::to_string((static_cast<double>(next(800)) - 200) / 4));
+        t1 += std::to_string(i) + "," + b + "," + maybe(words[next(10)]) + "\n";
+    }
+    std::string t2 = "id,t1_id,c,s,d\n";
+    for (int i = 1; i <= 700; i++) {
+        const std::string t = maybe(std::to_string(next(330) + 1));
+        const std::string c = maybe(std::to_string(next(10)));
+        const std::string w = maybe(words[next(10)]);
+        t2 += std::to_string(i) + "," + t + "," + c + "," + w + "," + maybe(std::to_string((static_cast<double>(next(161)) - 80) / 8)) + "\n";
+    }
+    write(directory.path() / "t1.csv", t1);
+    write(directory.path() / "t2.csv", t2);
+    const std::string query = "USE d;\n.mode csv\nSELECT (p.id % 3), (r.c % 3), MAX(DISTINCT r.id), SUM(DISTINCT r.id) FROM t1 p, t2 r "
+                              "WHERE p.id = r.t1_id AND CASE WHEN r.s IS NULL THEN r.c ELSE p.id END NOT BETWEEN p.b AND COALESCE(r.d, 33.25) "
+                              "GROUP BY (p.id % 3), (r.c % 3) ORDER BY 1, 2;\n";
+    const auto loaded = run(directory.path(), "CREATE DATABASE d; USE d;\nCREATE TABLE t1 (id INTEGER, b DOUBLE, s TEXT) FROM " +
+                                                  quoted(directory.path() / "t1.csv") +
+                                                  ";\nCREATE TABLE t2 (id INTEGER, t1_id INTEGER, c INTEGER, s TEXT, d DOUBLE) FROM " +
+                                                  quoted(directory.path() / "t2.csv") + ";\n");
+    require(loaded.code == 0, ("the tables did not load: " + loaded.err).c_str());
+    const auto expected = run(directory.path(), query);
+    require(expected.code == 0 && expected.out.size() > 100, ("the query failed under a large budget: " + expected.err).c_str());
+    for (std::size_t memory = 208 * 1024; memory <= 288 * 1024; memory += 4096) {
+        const auto outcome = run(directory.path(), query, memory, false, false);
+        require(outcome.code == 0 && outcome.out == expected.out,
+                ("the grouping over a join failed or changed under " + std::to_string(memory) + " bytes: " + outcome.err).c_str());
+    }
+}
+
 void test_stats() {
     rqe::test::TemporaryDirectory directory;
     write(directory.path() / "t.csv", "k,v\n3,c\n1,a\n2,b\n");
@@ -546,6 +588,7 @@ int main() {
         {"aggregates, changes, and exports", test_aggregates_changes_and_exports},
         {"mixed keys and quantified comparisons", test_mixed_keys_and_quantified},
         {"chained hash joins", test_chained_hash_joins},
+        {"grouping over a join at every budget", test_grouping_over_join_budgets},
         {"stats", test_stats},
         {"stats format", test_stats_format},
     });

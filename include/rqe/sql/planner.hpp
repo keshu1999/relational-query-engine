@@ -37,7 +37,7 @@ struct PlannedQuery {
 
 // Builds a physical plan over the engine's operators, throwing invalid_argument with the position of the first unsupported or wrong part.
 // Joins and IN or EXISTS conditions need equality keys, and WHERE conditions on one table move below the joins.
-// NULLs sort last ascending and first descending, as in PostgreSQL.
+// ORDER BY puts NULLs first ascending and last descending, as in SQLite.
 [[nodiscard]] PlannedQuery plan_query(const Query& query, const PlannerContext& context);
 
 // Binds an expression whose subqueries run once now and become values, as UPDATE and DELETE need before they rewrite a table.

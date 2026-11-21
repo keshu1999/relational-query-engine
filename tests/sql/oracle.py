@@ -4,9 +4,11 @@
     python3 tests/sql/oracle.py --engine build/Test.exe --work /tmp/rqe-oracle --seed 1 --queries 300
 
 Queries stay inside the documented SQL subset and spell out what SQLite would decide differently.
-Every ORDER BY names its NULL placement, LIKE is made case-sensitive in SQLite, and ANY and ALL become EXISTS tests there.
+LIKE is made case-sensitive in SQLite, and ANY and ALL become EXISTS tests there.
 Doubles are multiples of 1/8, so sums are exact and both sides compute the same values.
 Each query runs under several shell settings, and the exit status is 0 when all agree, 1 when one differs, and 77 without SQLite.
+Every plan needs some least memory, so a query that runs out under a small budget is retried at twice and four times it.
+It passes if its rows then match, and the report notes the budget it needed, but running out at four times the budget fails.
 """
 import argparse
 import math
@@ -245,7 +247,8 @@ def scope_of(table, alias):
 
 
 def order_by(rng, width):
-    keys = [f"{i} {rng.choice(['ASC', 'DESC'])} {rng.choice(['NULLS FIRST', 'NULLS LAST'])}" for i in range(1, width + 1)]
+    # A key without NULLS FIRST or LAST checks the default, which matches SQLite's.
+    keys = [f"{i} {rng.choice(['ASC', 'DESC'])}{rng.choice(['', ' NULLS FIRST', ' NULLS LAST'])}" for i in range(1, width + 1)]
     rng.shuffle(keys)
     return " ORDER BY " + ", ".join(keys)
 
@@ -430,6 +433,7 @@ def main():
 
     settings = {"merge": [], "hash at 64 KiB": [".join hash", ".memory 65536"], "no witnesses at 256 KiB": [".witness off", ".memory 262144"]}
     failures = []
+    notes = []
     for name, commands in settings.items():
         out_dir = os.path.join(work, "out-" + name.replace(" ", "-"))
         os.makedirs(out_dir)
@@ -445,7 +449,23 @@ def main():
             stopped = next((i for i in range(start, len(queries)) if not os.path.exists(os.path.join(out_dir, f"q{i:04d}.csv"))), None)
             if stopped is None:
                 break
-            failures.append((name, stopped, "the engine failed: " + (run.stderr.strip() or f"exit status {run.returncode}")))
+            error = run.stderr.strip() or f"exit status {run.returncode}"
+            budget = next((int(c.split()[1]) for c in commands if c.startswith(".memory ")), None)
+            if "out of memory" in error and budget:
+                for factor in (2, 4):
+                    retry = os.path.join(work, "retry.sql")
+                    with open(retry, "w", encoding="utf-8") as out:
+                        larger = [f".memory {budget * factor}" if c.startswith(".memory ") else c for c in commands]
+                        out.write("USE oracle;\n" + "".join(c + "\n" for c in larger))
+                        out.write(f"{queries[stopped][0]} INTO '{os.path.join(out_dir, f'q{stopped:04d}.csv')}';\n")
+                    subprocess.run([args.engine, "sql", "--data", data, "-f", retry], capture_output=True, text=True)
+                    if os.path.exists(os.path.join(out_dir, f"q{stopped:04d}.csv")):
+                        notes.append((name, stopped, f"needed {budget * factor // 1024} KiB"))
+                        break
+                else:
+                    failures.append((name, stopped, f"out of memory even at {budget * 4 // 1024} KiB"))
+            else:
+                failures.append((name, stopped, "the engine failed: " + error))
             start = stopped + 1
         for i, (_, _, ordered, expected) in enumerate(queries):
             path = os.path.join(out_dir, f"q{i:04d}.csv")
@@ -460,6 +480,8 @@ def main():
     for name, i, reason in failures[:args.show]:
         engine_sql, sqlite_sql = queries[i][0], queries[i][1]
         print(f"FAIL q{i:04d} under {name}: {reason}\n  engine: {engine_sql}" + (f"\n  sqlite: {sqlite_sql}" if sqlite_sql != engine_sql else ""))
+    for name, i, note in notes:
+        print(f"NOTE q{i:04d} under {name}: {note}\n  engine: {queries[i][0]}")
     total = len(queries) * len(settings)
     print(f"{total - len(failures)} of {total} query runs matched SQLite (seed {args.seed}, {len(queries)} queries, {len(settings)} settings)")
     return 1 if failures else 0

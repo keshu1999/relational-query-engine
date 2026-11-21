@@ -27,10 +27,10 @@ Flo     | 2
 (6 rows)
 dept | people | mean_salary
 -----+--------+------------
+NULL | 1      | 75         
 eng  | 2      | 115.25     
 hr   | 1      | 82         
 ops  | 2      | 90         
-NULL | 1      | 75         
 (4 rows)
 name
 ----

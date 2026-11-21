@@ -1087,8 +1087,9 @@ private:
         return result;
     }
 
+    // NULL is the smallest value, as in SQLite, so it comes first ascending and last descending unless NULLS FIRST or LAST says otherwise.
     static KeyColumn order_column(std::size_t index, const OrderItem& item) {
-        const bool nulls_first = item.nulls_first.value_or(item.descending);
+        const bool nulls_first = item.nulls_first.value_or(!item.descending);
         return KeyColumn{index, item.descending ? SortDirection::Descending : SortDirection::Ascending,
                          nulls_first ? NullOrder::First : NullOrder::Last};
     }
