@@ -184,7 +184,7 @@ The two join inputs are sorted first, the grouping sort merges five joined rows 
 - **Filters:** Conditions on one table move below the joins.
 - **Joins:** Joins sort both inputs for a merge join, or hash with `.join hash` or `--hash`. An `INTEGER` key meeting a `DOUBLE` key is compared as `DOUBLE`.
 - **Subqueries:** `IN` with a column on its left and `EXISTS`, in conditions joined by `AND`, become semi and anti joins. Other subqueries run once and become values.
-- **Grouping and order:** Plain grouped aggregates and duplicate removal run inside Sort. For mixed aggregates, Sort orders all rows by the group keys and the DISTINCT argument. Repeated values in that argument become NULL before aggregation. Set operations use MergeJoin, `ORDER BY` uses Sort, and `LIMIT` stops after its rows.
+- **Grouping and order:** Plain grouped aggregates and duplicate removal run inside Sort. For mixed aggregates, Sort orders all rows by the group keys and the DISTINCT argument. Each DISTINCT aggregate uses each non-NULL argument value once per group. Plain aggregates see every row. Set operations use MergeJoin, `ORDER BY` uses Sort, and `LIMIT` stops after its rows.
 - **Verification:** Every sort, join, grouping, and filter runs between witnesses unless `.witness off` or `--no-witness`.
 - **Memory:** Each statement runs under the budget, and operators spill to temporary files rather than exceed it.
 

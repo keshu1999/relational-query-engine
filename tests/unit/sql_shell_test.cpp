@@ -1,12 +1,22 @@
+#include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/iterator.hpp"
+#include "rqe/operator/scan.hpp"
+#include "rqe/sql/operators.hpp"
+#include "rqe/sql/parser.hpp"
+#include "rqe/sql/session.hpp"
 #include "rqe/sql/shell.hpp"
 #include "rqe/sql/statistics.hpp"
+#include "common/execution_helpers.hpp"
 #include "common/file_helpers.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -408,23 +418,120 @@ void test_mixed_distinct_aggregates() {
                   "same expression", "distinct arguments on different columns were accepted");
 }
 
+void test_distinct_argument_mask() {
+    using rqe::DataType;
+    using rqe::Row;
+    using rqe::Value;
+    const auto null_group = Value::null(DataType::Int64);
+    const auto null_arg = Value::null(DataType::String);
+    constexpr std::size_t key_bytes = 4096;
+    const Value key{std::string(key_bytes, 'a')};
+    const auto row = [](Value group, int subgroup, Value argument, int id) {
+        return Row{{group, Value{subgroup}, argument, argument, Value{id}}};
+    };
+    const std::vector<Row> input{
+        row(null_group, 1, key, 0), row(null_group, 1, key, 1), row(null_group, 2, key, 2), row(Value{1}, 2, key, 3),
+        row(Value{1}, 2, Value{"z"}, 4), row(Value{1}, 2, Value{"z"}, 5), row(Value{1}, 2, null_arg, 6), row(Value{1}, 2, null_arg, 7)
+    };
+    auto expected = input;
+    expected[1].set_value(2, null_arg);
+    expected[5].set_value(2, null_arg);
+    const rqe::Schema schema{{{"g", DataType::Int64, true}, {"subgroup", DataType::Int64}, {"arg", DataType::String, true},
+                              {"plain", DataType::String, true}, {"id", DataType::Int64}}};
+    rqe::sql::DistinctArgumentPlan plan{std::make_unique<rqe::ScanPlan>(schema, input), 2};
+    rqe::ExecutionContext context;
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row output;
+    require(iterator->next(output), "mask produced no first row");
+    // Scan charges only its output, so dropping the row isolates the mask's retained key.
+    output = Row{};
+    require(context.memory().used_bytes() >= key_bytes, "mask did not charge the retained string payload");
+    iterator->close();
+    require(context.memory().used_bytes() == 0, "closing the mask early kept its key");
+
+    iterator->open();
+    for (const auto& wanted : expected) {
+        require(iterator->next(output), "mask dropped a row");
+        rqe::test::check_row(output, wanted);
+    }
+    require(!iterator->next(output), "mask added a row");
+    output = Row{};
+    iterator->close();
+    require(context.memory().used_bytes() == 0, "mask retained memory after complete iteration");
+}
+
+void test_distinct_argument_after_nulls() {
+    using rqe::DataType;
+    using rqe::Row;
+    using rqe::Value;
+    const auto null_arg = Value::null(DataType::String);
+    const Row missing{{Value{1}, null_arg, null_arg}};
+    const Row present{{Value{1}, Value{"a"}, Value{"a"}}};
+    const Row masked{{Value{1}, null_arg, Value{"a"}}};
+    const rqe::Schema schema{{{"g", DataType::Int64}, {"arg", DataType::String, true}, {"plain", DataType::String, true}}};
+    const std::vector<Row> input{missing, missing, present, present};
+    rqe::sql::DistinctArgumentPlan plan{std::make_unique<rqe::ScanPlan>(schema, input), 1};
+    rqe::ExecutionContext context;
+    rqe::test::check_rows(rqe::test::execute(plan, context), {missing, missing, present, masked});
+}
+
+void test_distinct_argument_allocation_failure() {
+    using rqe::DataType;
+    using rqe::Row;
+    using rqe::Value;
+    const rqe::Schema schema{{{"g", DataType::Int64}, {"arg", DataType::String}}};
+    const std::vector<Row> input{Row{{Value{1}, Value{std::string(4096, 'x')}}}};
+    rqe::sql::DistinctArgumentPlan plan{std::make_unique<rqe::ScanPlan>(schema, input), 1};
+    rqe::ExecutionOptions options;
+    options.memory_budget_bytes = 6144;
+    rqe::ExecutionContext context{options};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row output;
+    rqe::test::require_throws<std::bad_alloc>([&] { (void)iterator->next(output); }, "mask retained a second 4 KiB key under a 6 KiB budget");
+    require(context.stats().rows_scanned == 1, "scan ran out of memory before delivering the row to the mask");
+    iterator->close();
+    require(context.memory().used_bytes() == 0, "mask retained memory after allocation failure");
+}
+
 void test_mixed_distinct_spills() {
     rqe::test::TemporaryDirectory directory;
-    std::string csv = "a\n";
-    for (int i = 0; i < 3000; i++) {
-        csv += std::to_string(i % 3) + "\n";
+    std::string inputs = "a\n";
+    std::string keys = "a\n";
+    for (int i = 0; i < 3072; i++) {
+        inputs += std::to_string(i % 512) + "\n";
+        if (i < 512) {
+            keys += std::to_string(i) + "\n";
+        }
     }
-    write(directory.path() / "input.csv", csv);
+    write(directory.path() / "input.csv", inputs);
+    write(directory.path() / "keys.csv", keys);
     const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER NOT NULL) FROM " +
-                           quoted(directory.path() / "input.csv") + "; CREATE TABLE k (a INTEGER); INSERT INTO k VALUES (0),(1),(2);");
+                           quoted(directory.path() / "input.csv") + "; CREATE TABLE k (a INTEGER NOT NULL) FROM " +
+                           quoted(directory.path() / "keys.csv") + ";");
     require(setup.code == 0, setup.err.c_str());
+    const std::string query = "SELECT COUNT(*) AS n, COUNT(DISTINCT t.a) AS d, SUM(t.a) AS s FROM t JOIN k ON t.a=k.a;";
+    const auto statements = rqe::sql::parse_statements("USE d; " + query);
+    require(statements.size() == 2, "expected USE and one mixed aggregate query");
     for (const bool witnessed : {true, false}) {
-        const auto result = run(directory.path(), "USE d;\n.mode csv\n.stats on\nSELECT COUNT(*) AS n,COUNT(DISTINCT t.a) AS d,"
-                                "SUM(t.a) AS s FROM t JOIN k ON t.a=k.a;", 65536, true, witnessed);
-        require(result.code == 0 && result.out.starts_with("Using database d.\nn,d,s\n3000,3,3000\nStats\n") &&
-                result.out.find("3,000 rows, spilled ") != std::string::npos && result.out.find("Hash join 1") != std::string::npos,
-                ("mixed aggregation over a spilling sort and hash join: " + result.out + result.err).c_str());
+        rqe::sql::Session session{{.data_root = directory.path() / "data", .memory_bytes = 65536, .witnessed = witnessed, .hash_joins = true}};
+        session.execute(statements[0]);
+        const auto result = session.execute(statements[1]);
+        require(result.plan != nullptr, "mixed aggregation produced no plan");
+        // Fetch up to two rows so an extra global aggregate result is visible.
+        const auto rows = session.run_rows(*result.plan, 2);
+        require(rows.size() == 1, "mixed global aggregation should return one row");
+        rqe::test::check_row(rqe::Row{rows.front()}, rqe::Row{{rqe::Value{3072}, rqe::Value{512}, rqe::Value{784896}}});
+        const auto& stats = session.statement_stats().execution;
+        // The only sort orders the DISTINCT argument and the only hash join joins t to k.
+        require(stats.sort_metrics.size() == 1 && stats.sort_metrics.front().initial_run_count > 0, "mixed aggregate sort did not spill");
+        require(stats.hash_join_metrics.size() == 1 && stats.hash_join_metrics.front().spilled_partitions > 0, "mixed aggregate hash join did not spill");
     }
+    const auto shell = run(directory.path(), "USE d;\n.mode csv\n.join hash\n.memory 65536\n.stats on\n" + query);
+    require(shell.code == 0, shell.err.c_str());
+    require(shell.out.starts_with("Using database d.\nn,d,s\n3072,512,784896\nStats\n"), "shell did not print the mixed aggregate row followed by statistics");
+    require(shell.out.find("Hash join ") != std::string::npos, "shell did not report the selected hash join");
 }
 
 void test_mixed_keys_and_quantified() {
@@ -632,6 +739,9 @@ int main() {
         {"output files", test_output_files},
         {"aggregates, changes, and exports", test_aggregates_changes_and_exports},
         {"mixed DISTINCT aggregates", test_mixed_distinct_aggregates},
+        {"DISTINCT argument mask", test_distinct_argument_mask},
+        {"DISTINCT argument after NULLs", test_distinct_argument_after_nulls},
+        {"DISTINCT argument allocation failure", test_distinct_argument_allocation_failure},
         {"mixed DISTINCT spilling", test_mixed_distinct_spills},
         {"mixed keys and quantified comparisons", test_mixed_keys_and_quantified},
         {"chained hash joins", test_chained_hash_joins},
