@@ -121,7 +121,7 @@ SELECT name, CASE WHEN salary >= 100 THEN 'senior' ELSE 'staff' END AS level FRO
 ```
 
 - **Queries:** `SELECT [DISTINCT]` with `*`, expressions, and `AS`, `INNER`, `LEFT`, `RIGHT`, and `FULL [OUTER] JOIN` on equalities, and comma joins with equalities in `WHERE`.
-- **Grouping:** `GROUP BY` on expressions or select aliases, with `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, and `COUNT(DISTINCT ...)`, and `HAVING`.
+- **Grouping:** `GROUP BY` on expressions or select aliases, with `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, and `HAVING`. Aggregate arguments can use `DISTINCT`.
 - **Ordering:** `ORDER BY` a column, alias, position, or expression, with `ASC`, `DESC`, and `NULLS FIRST` or `LAST`, then `LIMIT` and `OFFSET`.
 - **Set operations:** `UNION [ALL]`, `INTERSECT`, and `EXCEPT`.
 - **Conditions:** Comparisons, `AND`, `OR`, and `NOT` under three-valued logic, `IS [NOT] NULL`, `BETWEEN`, `IN` with a list or a subquery, `LIKE` with `%` and `_`, `EXISTS`, `ANY` and `ALL` with every comparison, and scalar subqueries.
@@ -184,7 +184,7 @@ The two join inputs are sorted first, the grouping sort merges five joined rows 
 - **Filters:** Conditions on one table move below the joins.
 - **Joins:** Joins sort both inputs for a merge join, or hash with `.join hash` or `--hash`. An `INTEGER` key meeting a `DOUBLE` key is compared as `DOUBLE`.
 - **Subqueries:** `IN` with a column on its left and `EXISTS`, in conditions joined by `AND`, become semi and anti joins. Other subqueries run once and become values.
-- **Grouping and order:** `GROUP BY` and `DISTINCT` run inside Sort, set operations are MergeJoin's set modes, `ORDER BY` is a Sort, and `LIMIT` stops reading once it has its rows.
+- **Grouping and order:** Plain grouped aggregates and duplicate removal run inside Sort. For mixed aggregates, Sort orders all rows by the group keys and the DISTINCT argument. Repeated values in that argument become NULL before aggregation. Set operations use MergeJoin, `ORDER BY` uses Sort, and `LIMIT` stops after its rows.
 - **Verification:** Every sort, join, grouping, and filter runs between witnesses unless `.witness off` or `--no-witness`.
 - **Memory:** Each statement runs under the budget, and operators spill to temporary files rather than exceed it.
 
@@ -194,7 +194,7 @@ The two join inputs are sorted first, the grouping sort merges five joined rows 
 - **NULL matching:** NULL keys never match in a join. Grouping, `DISTINCT`, and set operations treat NULLs as equal, and `COUNT(column)` skips NULLs.
 - **Arithmetic:** Integer division truncates, and division by zero gives `NULL`, as in SQLite.
 - **Text:** `LIKE` matches case. `ROWNUM` numbers rows before `ORDER BY`, as in Oracle. Set operations apply left to right.
-- **Aggregates:** A query's `DISTINCT` aggregates must all be `DISTINCT` over one expression, without plain aggregates beside them.
+- **Aggregates:** Plain and `DISTINCT` aggregates can appear together. All `DISTINCT` calls in the same query block must use the same expression. For example, `COUNT(*), COUNT(DISTINCT a), SUM(a)` counts all rows, counts distinct non-NULL values of `a`, and sums every non-NULL `a`.
 - **Joins:** A join needs at least one equality in `ON`, and an outer join only equalities. Cross joins and subqueries in `FROM` are not supported.
 - **Correlated subqueries:** A subquery that refers to the outer query works as `EXISTS` in the `WHERE` condition of a `SELECT`, joined by `AND`, without `GROUP BY`, `HAVING`, aggregates, or `LIMIT`.
 - **Memory outside the budget:** An `IN` list built from a subquery holds up to 10,000 values outside the budget, and strings a condition makes while it decides one row are not charged either.

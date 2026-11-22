@@ -6,6 +6,7 @@
 #include "rqe/grouping/grouping.hpp"
 #include "rqe/sql/expression.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -25,6 +26,22 @@ private:
     std::unique_ptr<Plan> child_;
     Schema schema_;
     std::vector<BoundPtr> expressions_;
+};
+
+// Input is sorted by the leading group columns followed by the DISTINCT argument.
+// Repeated keys yield a typed NULL in the argument column while plain aggregates still receive every row.
+class DistinctArgumentPlan final : public Plan {
+public:
+    DistinctArgumentPlan(std::unique_ptr<Plan> child, std::size_t argument);
+
+    [[nodiscard]] const Schema& schema() const noexcept override;
+
+    [[nodiscard]] std::unique_ptr<Iterator> make_iterator(ExecutionContext& context) const override;
+
+private:
+    std::unique_ptr<Plan> child_;
+    std::size_t argument_;
+    Schema schema_;
 };
 
 // Aggregates its whole input into one row, as SQL does without GROUP BY, so an empty input still gives COUNT 0 and NULL for the rest.

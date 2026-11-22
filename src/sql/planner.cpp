@@ -878,16 +878,29 @@ private:
                                  expressions.back()->nullable);
         }
         const std::size_t groups = core.group_by.size();
-        const bool distinct = std::any_of(calls.begin(), calls.end(), [](const Expr* call) { return call->distinct; });
+        const auto first_distinct = std::find_if(calls.begin(), calls.end(), [](const Expr* call) { return call->distinct; });
+        const bool distinct = first_distinct != calls.end();
+        const bool mixed = distinct && std::any_of(calls.begin(), calls.end(), [](const Expr* call) { return !call->distinct; });
+        const auto append_argument = [&](const Expr& argument) {
+            const std::size_t column = columns.size();
+            expressions.push_back(bind_expression(argument, *shared_scope, plain));
+            columns.emplace_back("v" + std::to_string(column), expressions.back()->type, expressions.back()->nullable);
+            return column;
+        };
         std::string distinct_argument;
+        if (distinct) {
+            const Expr& call = **first_distinct;
+            if (call.args.size() != 1) {
+                fail_at(call, call.name + " takes one argument");
+            }
+            distinct_argument = canonical(*call.args[0]);
+            append_argument(*call.args[0]);
+        }
         std::vector<Aggregate> aggregates;
         for (const auto* call : calls) {
             if (call->star) {
                 if (call->name != "COUNT") {
                     fail_at(*call, call->name + "(*) is not supported, only COUNT(*)");
-                }
-                if (distinct) {
-                    fail_at(*call, "COUNT(*) cannot be combined with DISTINCT aggregates, which must all be DISTINCT over one expression");
                 }
                 aggregates.push_back(Aggregate::count_rows("a" + std::to_string(aggregates.size())));
                 continue;
@@ -895,20 +908,10 @@ private:
             if (call->args.size() != 1) {
                 fail_at(*call, call->name + " takes one argument");
             }
-            if (distinct) {
-                const std::string argument = canonical(*call->args[0]);
-                if (!call->distinct || (!distinct_argument.empty() && argument != distinct_argument)) {
-                    fail_at(*call, "DISTINCT aggregates must all be DISTINCT and over the same expression");
-                }
-                distinct_argument = argument;
+            if (call->distinct && canonical(*call->args[0]) != distinct_argument) {
+                fail_at(*call, "DISTINCT aggregates must use the same expression");
             }
-            std::size_t column = columns.size();
-            if (!distinct || column == groups) {
-                expressions.push_back(bind_expression(*call->args[0], *shared_scope, plain));
-                columns.emplace_back("v" + std::to_string(column), expressions.back()->type, expressions.back()->nullable);
-            } else {
-                column = groups;
-            }
+            const std::size_t column = call->distinct ? groups : append_argument(*call->args[0]);
             const DataType type = columns[column].type;
             if ((call->name == "SUM" || call->name == "AVG") && !numeric(type)) {
                 fail_at(*call, call->name + " needs numbers, not " + sql_type_name(type));
@@ -932,7 +935,12 @@ private:
         if (distinct) {
             SortKey all = key;
             all.emplace_back(groups);
-            plan = witnessed_in_sort(std::move(plan), context_.options, all, Grouping::distinct());
+            if (mixed) {
+                plan = witnessed_sort(std::move(plan), context_.options, all);
+                plan = std::make_unique<DistinctArgumentPlan>(std::move(plan), groups);
+            } else {
+                plan = witnessed_in_sort(std::move(plan), context_.options, all, Grouping::distinct());
+            }
         }
         if (groups > 0) {
             plan = distinct ? witnessed_in_stream(std::move(plan), context_.options, key, Grouping::aggregate(aggregates))

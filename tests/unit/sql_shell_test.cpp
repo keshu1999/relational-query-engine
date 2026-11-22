@@ -380,11 +380,51 @@ void test_aggregates_changes_and_exports() {
                    "Using database d.\nTable nope does not exist.\nDatabase nope does not exist.\n", "dropping a missing table reported it dropped");
     require_error(run(directory.path(), "USE d; SELECT * FROM o INTO " + quoted(saved) + ";"), "already exists, and results never replace a file",
                   "INTO over an existing file was not refused clearly");
-    require_error(run(directory.path(), "USE d; SELECT COUNT(*), COUNT(DISTINCT status) FROM o;"),
-                  "COUNT(*) cannot be combined with DISTINCT aggregates", "mixing COUNT(*) with DISTINCT was not explained");
+    require_output(run(directory.path(), "USE d;\n.mode csv\nSELECT COUNT(*) AS n, COUNT(DISTINCT status) AS s FROM o;"),
+                   "Using database d.\nn,s\n3,1\n", "global DISTINCT lost duplicate rows");
     // A double literal never matches an integer one, so a / 2 is not the grouped a / 2.0.
     require_error(run(directory.path(), "USE d; SELECT priority / 2 FROM o GROUP BY priority / 2.0;"), "must appear in GROUP BY",
                   "an integer expression matched a grouped double expression");
+}
+
+void test_mixed_distinct_aggregates() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (g TEXT, a INTEGER, v INTEGER NOT NULL);"
+                                             "INSERT INTO t VALUES ('x',10,1),('x',10,2),('x',20,3),('x',NULL,4),"
+                                             "('y',20,5),('yy',20,9),('z',NULL,6),(NULL,20,7),(NULL,20,8);");
+    require(setup.code == 0, setup.err.c_str());
+    require_output(run(directory.path(), start + "SELECT g,COUNT(DISTINCT a) AS d,COUNT(*) AS n,SUM(a) AS s,SUM(v) AS v,"
+                       "SUM(DISTINCT a) AS ds,AVG(DISTINCT a) AS av FROM t GROUP BY g ORDER BY g;"),
+                   "Using database d.\ng,d,n,s,v,ds,av\n,1,2,40,15,20,20\nx,2,4,40,10,30,15\ny,1,1,20,5,20,20\nyy,1,1,20,9,20,20\nz,0,1,,6,,\n",
+                   "mixed aggregates lost a group, an argument, or a duplicate");
+    require_output(run(directory.path(), start + "SELECT g,COUNT(*) AS n FROM t GROUP BY g HAVING COUNT(DISTINCT a+0)>0 "
+                       "ORDER BY SUM(DISTINCT a+0) DESC, g;"),
+                   "Using database d.\ng,n\nx,4\n,2\ny,1\nyy,1\n", "mixed HAVING or ORDER BY used the wrong argument");
+    require_output(run(directory.path(), start + "SELECT COUNT(*) AS n,COUNT(DISTINCT a) AS d,SUM(DISTINCT a) AS s "
+                       "FROM t WHERE v<0; SELECT g,COUNT(*),COUNT(DISTINCT a) FROM t WHERE v<0 GROUP BY g;"),
+                   "Using database d.\nn,d,s\n0,0,\ng,COUNT(*),COUNT(DISTINCT a)\n", "empty mixed aggregation produced the wrong rows");
+    require_error(run(directory.path(), start + "SELECT COUNT(*),COUNT(DISTINCT v),COUNT(DISTINCT a) FROM t;"),
+                  "same expression", "distinct arguments on different columns were accepted");
+}
+
+void test_mixed_distinct_spills() {
+    rqe::test::TemporaryDirectory directory;
+    std::string csv = "a\n";
+    for (int i = 0; i < 3000; i++) {
+        csv += std::to_string(i % 3) + "\n";
+    }
+    write(directory.path() / "input.csv", csv);
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER NOT NULL) FROM " +
+                           quoted(directory.path() / "input.csv") + "; CREATE TABLE k (a INTEGER); INSERT INTO k VALUES (0),(1),(2);");
+    require(setup.code == 0, setup.err.c_str());
+    for (const bool witnessed : {true, false}) {
+        const auto result = run(directory.path(), "USE d;\n.mode csv\n.stats on\nSELECT COUNT(*) AS n,COUNT(DISTINCT t.a) AS d,"
+                                "SUM(t.a) AS s FROM t JOIN k ON t.a=k.a;", 65536, true, witnessed);
+        require(result.code == 0 && result.out.starts_with("Using database d.\nn,d,s\n3000,3,3000\nStats\n") &&
+                result.out.find("3,000 rows, spilled ") != std::string::npos && result.out.find("Hash join 1") != std::string::npos,
+                ("mixed aggregation over a spilling sort and hash join: " + result.out + result.err).c_str());
+    }
 }
 
 void test_mixed_keys_and_quantified() {
@@ -591,6 +631,8 @@ int main() {
         {"errors", test_errors},
         {"output files", test_output_files},
         {"aggregates, changes, and exports", test_aggregates_changes_and_exports},
+        {"mixed DISTINCT aggregates", test_mixed_distinct_aggregates},
+        {"mixed DISTINCT spilling", test_mixed_distinct_spills},
         {"mixed keys and quantified comparisons", test_mixed_keys_and_quantified},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},

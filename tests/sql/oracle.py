@@ -229,7 +229,7 @@ class Generator:
     def aggregate(self, scope, distinct_over=None, numeric=False):
         rng = self.rng
         if distinct_over:
-            return both(rng.choice(["COUNT", "SUM", "MAX", "MIN"]), "(DISTINCT ", distinct_over, ")")
+            return both(rng.choice(["COUNT", "SUM", "MAX", "MIN", "AVG"]), "(DISTINCT ", distinct_over, ")")
         kind = rng.choice(["int", "dbl"] if numeric else ["int", "dbl", "text"])
         if not self.column(scope, kind):
             kind = "int"
@@ -316,6 +316,9 @@ def make_query(gen):
         if rng.random() < 0.25:
             over = gen.column(scope, "int")
             aggregates = [gen.aggregate(scope, over) for _ in range(rng.randint(1, 2))]
+            if rng.random() < 0.5:
+                aggregates.append(gen.aggregate(scope))
+                rng.shuffle(aggregates)
             having = ""
         else:
             aggregates = [gen.aggregate(scope) for _ in range(rng.randint(1, 3))]
@@ -328,6 +331,9 @@ def make_query(gen):
         width = len(items)
     elif shape == "global":
         items = [gen.aggregate(scope) for _ in range(rng.randint(1, 3))]
+        if rng.random() < 0.3:
+            items.append(gen.aggregate(scope, gen.column(scope, "int")))
+            rng.shuffle(items)
         query = both("SELECT ", *sum(([i, ", "] for i in items), [])[:-1], " FROM ", source, where)
         width = len(items)
     else:

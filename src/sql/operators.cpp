@@ -66,6 +66,75 @@ private:
     bool is_open_ = false;
 };
 
+class DistinctArgumentIterator final : public Iterator {
+public:
+    DistinctArgumentIterator(std::unique_ptr<Iterator> child, std::size_t argument, MemoryBudget& budget)
+        : child_(std::move(child)), argument_(argument), budget_(budget), previous_(BudgetAllocator<Value>{budget}) {}
+
+    void open() override {
+        child_->open();
+    }
+
+    bool next(Row& output) override {
+        Row row;
+        if (!child_->next(row)) {
+            return false;
+        }
+        if (same_key(row)) {
+            row.set_value(argument_, Value::null(row.value(argument_).type()));
+        } else {
+            previous_.clear();
+            previous_.reserve(argument_ + 1);
+            for (std::size_t i = 0; i <= argument_; i++) {
+                previous_.push_back(row.value(i).clone(budget_));
+            }
+        }
+        output = std::move(row);
+        return true;
+    }
+
+    void close() override {
+        RowStorage{previous_.get_allocator()}.swap(previous_);
+        child_->close();
+    }
+
+    std::size_t release_memory(std::size_t bytes) override {
+        return child_->release_memory(bytes);
+    }
+
+private:
+    bool same_key(const Row& row) const {
+        if (previous_.empty()) {
+            return false;
+        }
+        for (std::size_t i = 0; i <= argument_; i++) {
+            const auto& a = previous_[i];
+            const auto& b = row.value(i);
+            if (a.is_null() != b.is_null() || (!a.is_null() && compare_values(a, b) != 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::unique_ptr<Iterator> child_;
+    std::size_t argument_;
+    MemoryBudget& budget_;
+    RowStorage previous_;
+};
+
+Schema masked_schema(const Schema& input, std::size_t argument) {
+    if (argument >= input.column_count()) {
+        throw std::invalid_argument("DISTINCT argument column is out of range");
+    }
+    std::vector<Column> columns;
+    for (std::size_t i = 0; i < input.column_count(); i++) {
+        columns.push_back(input.column(i));
+    }
+    columns[argument].nullable = true;
+    return Schema{std::move(columns)};
+}
+
 struct Accumulator {
     std::int64_t count = 0;
     std::int64_t integer_sum = 0;
@@ -220,6 +289,18 @@ const Schema& ComputePlan::schema() const noexcept {
 
 std::unique_ptr<Iterator> ComputePlan::make_iterator(ExecutionContext& context) const {
     return std::make_unique<ComputeIterator>(child_->make_iterator(context), schema_, expressions_, context);
+}
+
+DistinctArgumentPlan::DistinctArgumentPlan(std::unique_ptr<Plan> child, std::size_t argument)
+    : child_(child ? std::move(child) : throw std::invalid_argument("DistinctArgumentPlan requires a child")),
+      argument_(argument), schema_(masked_schema(child_->schema(), argument_)) {}
+
+const Schema& DistinctArgumentPlan::schema() const noexcept {
+    return schema_;
+}
+
+std::unique_ptr<Iterator> DistinctArgumentPlan::make_iterator(ExecutionContext& context) const {
+    return std::make_unique<DistinctArgumentIterator>(child_->make_iterator(context), argument_, context.memory());
 }
 
 GlobalAggregatePlan::GlobalAggregatePlan(std::unique_ptr<Plan> child, std::vector<Aggregate> aggregates)
