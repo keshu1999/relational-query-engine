@@ -1,5 +1,6 @@
 #include "rqe/storage/run_file.hpp"
 #include "rqe/storage/row_codec.hpp"
+#include "rqe/grouping/group_reducer.hpp"
 #include "common/file_helpers.hpp"
 #include "common/test_helpers.hpp"
 
@@ -10,6 +11,8 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <utility>
 #include <new>
 #include <span>
 #include <stdexcept>
@@ -161,6 +164,7 @@ void test_empty_wire_fixture() {
     expected[4] = 2;
     require(read_bytes(run.path()) == expected, "empty run differs from independent wire fixture");
     require(info.row_count == 0 && info.encoded_bytes == 0 && info.file_bytes == 37, "empty run totals wrong");
+    require(RunFileSize{schema}.bytes() == fs::file_size(run.path()), "empty envelope size differs from disk");
     require(context.stats().bytes_written == 37, "writer did not count physical bytes");
     RunReader reader{run.path(), schema, context, 3};
     Row output{{Value{99}}};
@@ -183,8 +187,11 @@ void test_round_trip_across_buffers_and_metrics() {
         Row{{Value{-7}, Value{std::string(4096, 'x')}, Value{true}, Value{2.0}}},
     };
     std::uint64_t encoded_bytes = 0;
+    RunFileSize prediction{schema};
     for (const auto& row : rows) {
-        encoded_bytes += RowCodec::encoded_size(row, schema);
+        const auto size = RowCodec::encoded_size(row, schema);
+        encoded_bytes += size;
+        prediction.add_record(size);
     }
     for (std::size_t buffer : {1, 7, 64, 1024}) {
         auto run = TempRunFile::create(directory.path());
@@ -194,6 +201,7 @@ void test_round_trip_across_buffers_and_metrics() {
             writer.append(row);
         }
         const auto info = writer.finish();
+        require(prediction.bytes() == fs::file_size(run.path()), "predicted run size differs from disk");
         require(info.row_count == rows.size() && info.encoded_bytes == encoded_bytes, "writer totals wrong");
         require(info.file_bytes == fs::file_size(run.path()) && context.stats().bytes_written == info.file_bytes,
                 "physical file/byte counts differ");
@@ -213,6 +221,63 @@ void test_round_trip_across_buffers_and_metrics() {
         require(context.stats().bytes_read == info.file_bytes, "physical read bytes wrong");
         output = Row{};
         require(context.memory().used_bytes() == 0, "completed read leaked memory");
+    }
+}
+
+void test_sizing_limits() {
+    RunFileSize size{integer_schema()};
+    const std::uint64_t max_length = (std::uint64_t{1} << 56) - 1;
+    require_throws<std::length_error>([&] { size.add_record(max_length + 1); }, "record length overlapped the offset byte");
+    require_throws<std::length_error>([&] { size.add_record(0); }, "sized a footer marker as a row");
+    require_throws<std::invalid_argument>([&] { size.add_run(RunFileInfo{}); }, "missing envelope underflowed");
+    size.add_record(max_length);
+    require(size.bytes() == 39 + max_length + 16, "largest representable record size was miscounted");
+    RunFileSize full{integer_schema()};
+    full.add_run(RunFileInfo{.file_bytes = std::numeric_limits<std::uint64_t>::max()});
+    require_throws<std::overflow_error>([&] { full.add_record(23); }, "record sum overflowed");
+    require_throws<std::overflow_error>([&] { full.add_run(RunFileInfo{.file_bytes = 78}); }, "merge sum overflowed");
+    require(full.bytes() == std::numeric_limits<std::uint64_t>::max(), "failed prediction changed byte count");
+}
+
+void test_intermediate_file_size_bounds() {
+    TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+    const Schema schema{{{"k", DataType::Int64}, {"n", DataType::Int64, true},
+                         {"lo", DataType::String, true}, {"hi", DataType::String, true}}};
+    const Row left{{Value{1}, Value::null(DataType::Int64), Value{std::string(1024, 'a')}, Value::null(DataType::String)}};
+    const Row right{{Value{1}, Value{9}, Value::null(DataType::String), Value{std::string(1024, 'z')}}};
+    for (const auto& grouping : {Grouping::aggregate({Aggregate::count_rows("rows"), Aggregate::count(1, "count"),
+                                                      Aggregate::sum(1, "sum"), Aggregate::average(1, "avg"),
+                                                      Aggregate::min(2, "min"), Aggregate::max(3, "max")}),
+                                 Grouping::distinct(), Grouping::distinct("multiplicity")}) {
+        GroupReducer reducer{schema, SortKey{KeyColumn{0}}, grouping};
+        const auto& partial_schema = reducer.intermediate_schema();
+        const auto write = [&](const Row& a, const Row* b = nullptr) {
+            auto run = TempRunFile::create(directory.path());
+            RunWriter writer{run, partial_schema, context, 64};
+            writer.append(a, 0);
+            if (b) {
+                writer.append(*b, 1);
+            }
+            const auto info = writer.finish();
+            require(info.file_bytes == fs::file_size(run.path()), "finished partial size differs from disk");
+            return info;
+        };
+        auto a = reducer.initialize(left, context.memory());
+        auto b = reducer.initialize(right, context.memory());
+        const auto input_a = write(a);
+        const auto input_b = write(b);
+        RunFileSize bound{partial_schema};
+        bound.add_run(input_a);
+        bound.add_run(input_b);
+        require(bound.bytes() == write(a, &b).file_bytes, "plain merge did not replace two envelopes with one");
+        reducer.combine(a, std::move(b));
+        const auto combined = write(a);
+        require(combined.file_bytes <= bound.bytes(), "combined partial exceeded reserved input-record bound");
+        if (grouping.mode == Grouping::Mode::Aggregate) {
+            require(combined.encoded_bytes > std::max(input_a.encoded_bytes, input_b.encoded_bytes),
+                    "extrema fixture did not grow beyond the largest input partial");
+        }
     }
 }
 
@@ -477,6 +542,8 @@ int main() {
     return rqe::test::run_tests({
         {"empty wire fixture and lifecycle", test_empty_wire_fixture},
         {"round trip across buffers and metrics", test_round_trip_across_buffers_and_metrics},
+        {"checked v2 size limits", test_sizing_limits},
+        {"intermediate file size bounds", test_intermediate_file_size_bounds},
         {"zero-column row is not footer", test_zero_column_row_is_not_footer},
         {"key offset wire format", test_key_offset_wire_format},
         {"key offsets round trip", test_key_offsets_round_trip},

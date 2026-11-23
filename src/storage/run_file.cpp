@@ -33,8 +33,9 @@ constexpr std::byte version{2};
 constexpr int offset_shift = 56;
 constexpr std::uint64_t length_mask = (std::uint64_t{1} << offset_shift) - 1;
 constexpr std::size_t unknown_offset = static_cast<std::size_t>(-1);
-constexpr std::uint64_t footer_bytes = 24;
-constexpr std::uint64_t checksum_bytes = 8;
+constexpr std::size_t word_bytes = 8;
+constexpr std::uint64_t footer_bytes = 3 * word_bytes;
+constexpr std::uint64_t checksum_bytes = word_bytes;
 constexpr std::uint64_t minimum_row_bytes = 13;
 // Covers the budget's header on each allocation, with margin.
 constexpr std::size_t allocation_header_bound = 64;
@@ -61,6 +62,15 @@ std::uint64_t checked_add(std::uint64_t value, std::uint64_t amount) {
         throw std::overflow_error("Run file: counter overflow");
     }
     return value + amount;
+}
+
+void check_record_length(std::uint64_t length) {
+    if (length > length_mask) {
+        throw std::length_error("Run file: row too large");
+    }
+    if (length < minimum_row_bytes) {
+        throw std::length_error("Run file: row too short");
+    }
 }
 
 std::uint64_t checksum(std::span<const std::byte> bytes) {
@@ -184,7 +194,7 @@ public:
     }
 
     void write_integer(std::uint64_t value) {
-        std::array<std::byte, 8> bytes{};
+        std::array<std::byte, word_bytes> bytes{};
         for (auto& byte : bytes) {
             byte = static_cast<std::byte>(value & 0xff);
             value >>= 8;
@@ -193,7 +203,7 @@ public:
     }
 
     std::uint64_t read_integer(ReadAheadInput* input = nullptr) {
-        std::array<std::byte, 8> bytes{};
+        std::array<std::byte, word_bytes> bytes{};
         read(bytes, input);
         std::uint64_t value = 0;
         for (int i = 0; i < 8; i++) {
@@ -338,7 +348,6 @@ private:
 
 // The encoded row of the last record lying whole in bytes, which begin at a record boundary, or an empty span when none does.
 std::span<const std::byte> last_whole_record(std::span<const std::byte> bytes) noexcept {
-    constexpr std::size_t word_bytes = 8;
     std::span<const std::byte> last;
     while (bytes.size() >= word_bytes + checksum_bytes) {
         std::uint64_t word = 0;
@@ -663,6 +672,23 @@ void read_header(BufferedFile& file, const Schema& schema, ReadAheadInput* input
 
 }
 
+RunFileSize::RunFileSize(const Schema& schema)
+    : envelope_(checked_add(magic.size() + sizeof(version) + word_bytes + footer_bytes,
+                            checked_add(schema.column_count(), schema.column_count()))),
+      bytes_(envelope_) {}
+
+void RunFileSize::add_record(std::uint64_t encoded_bytes) {
+    check_record_length(encoded_bytes);
+    bytes_ = checked_add(bytes_, word_bytes + encoded_bytes + checksum_bytes);
+}
+
+void RunFileSize::add_run(const RunFileInfo& finished) {
+    if (finished.file_bytes < envelope_) {
+        throw std::invalid_argument("Run size is smaller than its envelope");
+    }
+    bytes_ = checked_add(bytes_, finished.file_bytes - envelope_);
+}
+
 struct ReadAhead::Impl : ReadAheadState {
     using ReadAheadState::ReadAheadState;
 };
@@ -701,9 +727,7 @@ void RunWriter::append(const Row& row, std::size_t offset) {
     }
     try {
         auto encoded = RowCodec::encode(row, impl_->schema, impl_->context.memory());
-        if (encoded.size() > length_mask) {
-            throw std::length_error("Run file: row too large");
-        }
+        check_record_length(encoded.size());
         const std::uint64_t offset_code = offset < 255 ? offset + 1 : 0;
         const auto rows = checked_add(impl_->info.row_count, 1);
         const auto bytes = checked_add(impl_->info.encoded_bytes, encoded.size());

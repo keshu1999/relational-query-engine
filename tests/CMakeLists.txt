@@ -200,6 +200,10 @@ add_executable(rqe_temp_run_file_test unit/temp_run_file_test.cpp)
 target_link_libraries(rqe_temp_run_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME temp_run_file COMMAND rqe_temp_run_file_test)
 
+add_executable(rqe_disk_quota_test unit/disk_quota_test.cpp)
+target_link_libraries(rqe_disk_quota_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME disk_quota COMMAND rqe_disk_quota_test)
+
 add_executable(rqe_run_file_test unit/run_file_test.cpp)
 target_link_libraries(rqe_run_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME run_file COMMAND rqe_run_file_test)
@@ -307,7 +311,7 @@ set_tests_properties(
     value column schema row row_comparator merge_sort loser_tree sort_metrics scan sort_operator filter_operator witness_operator generated_scan
     condition parse project_operator
     execution_helpers execution_context execution_context_explicit_options
-    project_execution_options project_options_placeholder memory_budget budget_allocator row_codec temp_run_file run_file file_scan result_writer
+    project_execution_options project_options_placeholder memory_budget budget_allocator row_codec temp_run_file disk_quota run_file file_scan result_writer
     group_reducer in_stream_operator sort_grouping witness_grouping merge_join_operator hash_join_operator witness_join witness_hash_join
     PROPERTIES LABELS "unit"
 )
@@ -318,7 +322,7 @@ set_tests_properties(witness_grouping PROPERTIES LABELS "unit;grouping;witness")
 set_tests_properties(sort_grouping PROPERTIES LABELS "unit;sort;grouping")
 set_tests_properties(merge_join_operator hash_join_operator PROPERTIES LABELS "unit;join")
 set_tests_properties(witness_join witness_hash_join PROPERTIES LABELS "unit;join;witness")
-set_tests_properties(row_codec temp_run_file run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
+set_tests_properties(row_codec temp_run_file disk_quota run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
 set_tests_properties(read_ahead PROPERTIES LABELS "unit;storage;sort")
 set_tests_properties(sql_parser sql_shell sql_line_editor PROPERTIES LABELS "unit;sql")
 set_tests_properties(limit_operator PROPERTIES LABELS "unit")

@@ -20,6 +20,22 @@ struct RunFileInfo {
     std::uint64_t file_bytes = 0;
 };
 
+// Complete v2 file bytes, including its header and footer.
+// Supply validated RowCodec sizes for individual rows.
+class RunFileSize {
+public:
+    explicit RunFileSize(const Schema& schema);
+    void add_record(std::uint64_t encoded_bytes);
+    // Adds only the record region of a finished run of the same schema.
+    // Exact for concatenation or plain merging, an upper bound when GroupReducer combines partials.
+    void add_run(const RunFileInfo& finished);
+    [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
+
+private:
+    std::uint64_t envelope_;
+    std::uint64_t bytes_;
+};
+
 // Writes into an empty temporary file whose owner and context outlive the writer, and which nothing else mutates.
 // Buffers, encoded rows and bookkeeping are charged to the context budget.
 class RunWriter {
