@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 
 namespace rqe {
 
@@ -26,9 +27,13 @@ class RunFileSize {
 public:
     explicit RunFileSize(const Schema& schema);
     void add_record(std::uint64_t encoded_bytes);
+    [[nodiscard]] static std::uint64_t for_rows(const Schema& schema, std::span<const Row> rows);
     // Adds only the record region of a finished run of the same schema.
     // Exact for concatenation or plain merging, an upper bound when GroupReducer combines partials.
     void add_run(const RunFileInfo& finished);
+    // Checks v2 framing and aggregate length limits for this column count.
+    // TierRun::merge_size also checks each finished input's column types and nullability.
+    void validate_totals(const RunFileInfo& finished) const;
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
 
 private:
@@ -59,6 +64,9 @@ public:
     [[nodiscard]] RunFileInfo finish();
 
 private:
+    friend class TierRunWriter;
+    RunWriter(const TempRunFile& file, const Schema& schema, const RunIO& io, std::size_t buffer_bytes);
+    void append_checked(const Row& row, std::size_t offset, RunFileSize* size, std::uint64_t ceiling);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -142,6 +150,8 @@ public:
     [[nodiscard]] const RunFileInfo& info() const noexcept;
 
 private:
+    friend struct TierRunReader;
+    RunReader(const std::filesystem::path& path, const Schema& schema, const RunIO& io, std::size_t buffer_bytes);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

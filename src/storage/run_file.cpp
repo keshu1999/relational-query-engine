@@ -121,9 +121,9 @@ struct ReadAheadInput {
 class BufferedFile {
 public:
     // The owner's bookkeeping estimate is charged with the buffer and released with it when the file closes.
-    BufferedFile(const std::filesystem::path& path, ExecutionContext& context,
+    BufferedFile(const std::filesystem::path& path, const RunIO& io,
                  std::size_t buffer_bytes, bool writing, std::size_t metadata_bytes)
-        : path_(path), context_(context), buffer_(BudgetAllocator<std::byte>{context.memory()}),
+        : path_(path), io_(io), buffer_(BudgetAllocator<std::byte>{io.context.memory()}),
           writing_(writing) {
         if (buffer_bytes == 0 || path.empty() ||
             path.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos) {
@@ -142,7 +142,7 @@ public:
             throw std::invalid_argument("RunWriter requires an empty temporary file");
         }
         // Reserve memory before opening the file.
-        metadata_ = context.memory().reserve(metadata_bytes);
+        metadata_ = io.context.memory().reserve(metadata_bytes);
         buffer_.resize(buffer_bytes);
         errno = 0;
 #ifdef _WIN32
@@ -215,7 +215,7 @@ public:
     std::uint64_t remaining() const noexcept { return size_ - position_; }
     std::uint64_t size() const noexcept { return size_; }
     std::uint64_t transferred() const noexcept { return transferred_; }
-    ExecutionContext& context() const noexcept { return context_; }
+    ExecutionContext& context() const noexcept { return io_.context; }
     // The buffered bytes not yet read, which begin at a record boundary between a reader's records.
     std::span<const std::byte> buffered() const noexcept { return {buffer_.data() + begin_, end_ - begin_}; }
     bool more_to_transfer() const noexcept { return transferred_ < size_; }
@@ -232,10 +232,15 @@ public:
         if (remaining() != 0) {
             throw std::invalid_argument("Run file: trailing bytes");
         }
+        auto* tier_device = io_.transfers ? io_.device : nullptr;
+        const auto start = tier_device ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         errno = 0;
         const int extra = std::fgetc(stream_);
         if (extra != EOF) {
-            context_.stats().bytes_read = checked_add(context_.stats().bytes_read, 1);
+            record_read(1);
+            if (tier_device) {
+                tier_device->finish(start, 1);
+            }
             throw std::invalid_argument("Run file changed while reading");
         }
         if (std::ferror(stream_)) {
@@ -282,6 +287,14 @@ private:
         metadata_.reset();
     }
 
+    void record_read(std::size_t count) {
+        context().stats().bytes_read = checked_add(context().stats().bytes_read, count);
+        if (io_.transfers && count > 0) {
+            io_.transfers->bytes_read = checked_add(io_.transfers->bytes_read, count);
+            ++io_.transfers->read_blocks;
+        }
+    }
+
     void flush() {
         std::size_t offset = 0;
         const auto start = std::chrono::steady_clock::now();
@@ -290,14 +303,23 @@ private:
             const auto count = std::fwrite(buffer_.data() + offset, 1, end_ - offset, stream_);
             const int error = errno;
             transferred_ = checked_add(transferred_, count);
-            context_.stats().bytes_written = checked_add(context_.stats().bytes_written, count);
+            context().stats().bytes_written = checked_add(context().stats().bytes_written, count);
+            if (io_.transfers && count > 0) {
+                io_.transfers->bytes_written = checked_add(io_.transfers->bytes_written, count);
+                if (offset == 0) {
+                    ++io_.transfers->written_blocks;
+                }
+            }
             if (count == 0 || std::ferror(stream_)) {
+                if (io_.transfers && io_.device && offset + count > 0) {
+                    io_.device->finish(start, offset + count);
+                }
                 io_error("Cannot write run file", error);
             }
             offset += count;
         }
-        if (auto* device = context_.device()) {
-            device->finish(start, end_);
+        if (io_.device && (end_ || !io_.transfers)) {
+            io_.device->finish(start, end_);
         }
         end_ = 0;
     }
@@ -312,12 +334,12 @@ private:
         errno = 0;
         end_ = std::fread(buffer_.data(), 1, count, stream_);
         const int error = errno;
-        if (auto* device = context_.device()) {
-            device->finish(start, end_);
-        }
         begin_ = 0;
         transferred_ = checked_add(transferred_, end_);
-        context_.stats().bytes_read = checked_add(context_.stats().bytes_read, end_);
+        record_read(end_);
+        if (io_.device && (end_ || !io_.transfers)) {
+            io_.device->finish(start, end_);
+        }
         if (std::ferror(stream_)) {
             io_error("Cannot read run file", error);
         }
@@ -334,7 +356,7 @@ private:
     void note_demand(ReadAheadInput& input) noexcept;
 
     std::filesystem::path path_;
-    ExecutionContext& context_;
+    const RunIO& io_;
     MemoryReservation metadata_;
     EncodedRow buffer_;
     std::FILE* stream_ = nullptr;
@@ -606,7 +628,7 @@ void BufferedFile::take_prefetched(ReadAheadInput& input) {
     end_ = request.result;
     begin_ = 0;
     transferred_ = checked_add(transferred_, end_);
-    context_.stats().bytes_read = checked_add(context_.stats().bytes_read, end_);
+    record_read(end_);
     if (request.failed) {
         io_error("Cannot read run file", request.error);
     }
@@ -682,11 +704,31 @@ void RunFileSize::add_record(std::uint64_t encoded_bytes) {
     bytes_ = checked_add(bytes_, word_bytes + encoded_bytes + checksum_bytes);
 }
 
-void RunFileSize::add_run(const RunFileInfo& finished) {
-    if (finished.file_bytes < envelope_) {
-        throw std::invalid_argument("Run size is smaller than its envelope");
+std::uint64_t RunFileSize::for_rows(const Schema& schema, std::span<const Row> rows) {
+    RunFileSize result{schema};
+    for (const auto& row : rows) {
+        result.add_record(RowCodec::encoded_size(row, schema));
     }
+    return result.bytes();
+}
+
+void RunFileSize::add_run(const RunFileInfo& finished) {
+    validate_totals(finished);
     bytes_ = checked_add(bytes_, finished.file_bytes - envelope_);
+}
+
+void RunFileSize::validate_totals(const RunFileInfo& finished) const {
+    const auto rows = finished.row_count;
+    const auto payload = finished.encoded_bytes;
+    constexpr auto framing = word_bytes + checksum_bytes;
+    if (rows > std::numeric_limits<std::uint64_t>::max() / framing) {
+        throw std::overflow_error("Run file: record framing overflow");
+    }
+    const auto region = checked_add(rows * framing, payload);
+    if (finished.file_bytes != checked_add(envelope_, region) || (!rows && payload) ||
+        (rows && (payload / rows < envelope_ - footer_bytes || (payload - 1) / rows >= length_mask))) {
+        throw std::invalid_argument("Run file: inconsistent finished record totals");
+    }
 }
 
 struct ReadAhead::Impl : ReadAheadState {
@@ -694,9 +736,9 @@ struct ReadAhead::Impl : ReadAheadState {
 };
 
 struct RunWriter::Impl {
-    Impl(const TempRunFile& run, const Schema& supplied_schema, ExecutionContext& ctx, std::size_t size)
-        : schema(checked_schema(supplied_schema)), context(ctx),
-          file(run.path(), ctx, size, true, RunWriter::metadata_bytes(supplied_schema, run.path().native().size())) {
+    Impl(const TempRunFile& run, const Schema& supplied_schema, const RunIO& io, std::size_t size)
+        : schema(checked_schema(supplied_schema)), context(io.context),
+          file(run.path(), io, size, true, RunWriter::metadata_bytes(supplied_schema, run.path().native().size())) {
         write_header(file, schema);
     }
     Schema schema;
@@ -713,7 +755,10 @@ std::size_t RunWriter::metadata_bytes(const Schema& schema, std::size_t path_len
 
 RunWriter::RunWriter(const TempRunFile& file, const Schema& schema,
                      ExecutionContext& context, std::size_t buffer_bytes)
-    : impl_(std::make_unique<Impl>(file, schema, context, buffer_bytes)) {}
+    : RunWriter(file, schema, context.run_io(), buffer_bytes) {}
+
+RunWriter::RunWriter(const TempRunFile& file, const Schema& schema, const RunIO& io, std::size_t buffer_bytes)
+    : impl_(std::make_unique<Impl>(file, schema, io, buffer_bytes)) {}
 
 RunWriter::~RunWriter() = default;
 
@@ -722,12 +767,23 @@ void RunWriter::append(const Row& row) {
 }
 
 void RunWriter::append(const Row& row, std::size_t offset) {
+    append_checked(row, offset, nullptr, 0);
+}
+
+void RunWriter::append_checked(const Row& row, std::size_t offset, RunFileSize* size, std::uint64_t ceiling) {
     if (impl_->failed || impl_->finished) {
         throw std::logic_error("RunWriter is no longer writable");
     }
     try {
         auto encoded = RowCodec::encode(row, impl_->schema, impl_->context.memory());
-        check_record_length(encoded.size());
+        if (size) {
+            size->add_record(encoded.size());
+            if (size->bytes() > ceiling) {
+                throw std::length_error("Record and footer exceed disk reservation");
+            }
+        } else {
+            check_record_length(encoded.size());
+        }
         const std::uint64_t offset_code = offset < 255 ? offset + 1 : 0;
         const auto rows = checked_add(impl_->info.row_count, 1);
         const auto bytes = checked_add(impl_->info.encoded_bytes, encoded.size());
@@ -765,10 +821,10 @@ RunFileInfo RunWriter::finish() {
 }
 
 struct RunReader::Impl {
-    Impl(const std::filesystem::path& path, const Schema& supplied_schema, ExecutionContext& ctx, std::size_t size,
+    Impl(const std::filesystem::path& path, const Schema& supplied_schema, const RunIO& io, std::size_t size,
          ReadAheadState* read_ahead = nullptr, std::size_t index = 0)
         : schema(checked_schema(supplied_schema)),
-          file(path, ctx, size, false, RunReader::metadata_bytes(supplied_schema, path.native().size())) {
+          file(path, io, size, false, RunReader::metadata_bytes(supplied_schema, path.native().size())) {
         if (read_ahead) {
             input = read_ahead->attach(file, index);
         }
@@ -816,11 +872,14 @@ std::size_t RunReader::metadata_bytes(const Schema& schema, std::size_t path_len
 
 RunReader::RunReader(const std::filesystem::path& path, const Schema& schema,
                      ExecutionContext& context, std::size_t buffer_bytes)
-    : impl_(std::make_unique<Impl>(path, schema, context, buffer_bytes)) {}
+    : RunReader(path, schema, context.run_io(), buffer_bytes) {}
+
+RunReader::RunReader(const std::filesystem::path& path, const Schema& schema, const RunIO& io, std::size_t buffer_bytes)
+    : impl_(std::make_unique<Impl>(path, schema, io, buffer_bytes)) {}
 
 RunReader::RunReader(const std::filesystem::path& path, const Schema& schema,
                      ExecutionContext& context, ReadAhead& read_ahead, std::size_t index)
-    : impl_(std::make_unique<Impl>(path, schema, context, read_ahead.impl_->buffer_bytes,
+    : impl_(std::make_unique<Impl>(path, schema, context.run_io(), read_ahead.impl_->buffer_bytes,
                                    read_ahead.impl_.get(), index)) {}
 
 RunReader::~RunReader() = default;

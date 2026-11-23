@@ -1,6 +1,7 @@
 #include "rqe/project/execution_options.hpp"
 
 #include <stdexcept>
+#include <utility>
 
 namespace rqe::project {
 
@@ -11,6 +12,16 @@ std::size_t ssd_page_bytes() noexcept {
 #else
     return config::default_page_bytes;
 #endif
+}
+
+StorageTierOptions make_storage_tiers(std::filesystem::path ssd, std::filesystem::path hdd, bool model) {
+#if (HDD_PAGE_SIZE + 0) > 0
+    constexpr auto hdd_page_bytes = HDD_PAGE_SIZE;
+#else
+    constexpr auto hdd_page_bytes = config::default_page_bytes;
+#endif
+    return {{std::move(ssd), SSD_SIZE, ssd_page_bytes(), model ? SSD_LATENCY : 0.0, model ? SSD_BANDWIDTH : 0.0},
+            {std::move(hdd), HDD_SIZE, hdd_page_bytes, model ? HDD_LATENCY : 0.0, model ? HDD_BANDWIDTH : 0.0}};
 }
 
 ExecutionOptions make_execution_options(std::size_t memory_budget_bytes) {

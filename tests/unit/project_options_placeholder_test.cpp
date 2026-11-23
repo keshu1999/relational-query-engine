@@ -11,6 +11,9 @@ using rqe::test::require;
 void test_placeholder_page_keeps_default() {
     require(rqe::project::ssd_page_bytes() == rqe::config::default_page_bytes,
             "a placeholder page size did not fall back to the default page");
+    const auto tiers = rqe::project::make_storage_tiers("ssd", "hdd");
+    require(tiers.ssd.page_bytes == rqe::config::default_page_bytes && tiers.hdd.page_bytes == rqe::config::default_page_bytes,
+            "placeholder tier pages did not fall back to a usable buffer size");
     const auto options = rqe::project::make_execution_options();
     require(options.page_bytes == rqe::config::default_page_bytes && options.cache_bytes == CACHE_SIZE,
             "options from a header with placeholder pages lost their sizes");

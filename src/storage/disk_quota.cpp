@@ -94,13 +94,16 @@ const TempRunFile& DiskQuota::Reservation::create_file(const std::filesystem::pa
     return *entry_->file;
 }
 
-void DiskQuota::Reservation::finish() {
+void DiskQuota::Reservation::finish(std::optional<std::uint64_t> expected_bytes) {
     if (!quota_ || !entry_->file || entry_->finished) {
         throw std::logic_error("Disk reservation has no unfinished file");
     }
     const auto bytes = std::filesystem::file_size(entry_->file->path());
     if (bytes > entry_->bytes) {
         throw std::length_error("Run exceeds its disk reservation");
+    }
+    if (expected_bytes && *expected_bytes != bytes) {
+        throw std::invalid_argument("Closed run size differs from writer totals");
     }
     quota_->reserved_ -= entry_->bytes;
     quota_->live_ += bytes;

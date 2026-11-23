@@ -233,9 +233,10 @@ void test_sizing_limits() {
     size.add_record(max_length);
     require(size.bytes() == 39 + max_length + 16, "largest representable record size was miscounted");
     RunFileSize full{integer_schema()};
-    full.add_run(RunFileInfo{.file_bytes = std::numeric_limits<std::uint64_t>::max()});
+    const auto maximum = std::numeric_limits<std::uint64_t>::max();
+    full.add_run(RunFileInfo{256, maximum - 39 - 256 * 16, maximum});
     require_throws<std::overflow_error>([&] { full.add_record(23); }, "record sum overflowed");
-    require_throws<std::overflow_error>([&] { full.add_run(RunFileInfo{.file_bytes = 78}); }, "merge sum overflowed");
+    require_throws<std::overflow_error>([&] { full.add_run(RunFileInfo{1, 23, 78}); }, "merge sum overflowed");
     require(full.bytes() == std::numeric_limits<std::uint64_t>::max(), "failed prediction changed byte count");
 }
 

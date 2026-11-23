@@ -50,6 +50,7 @@ add_library(rqe
     src/sort/key_comparator.cpp
     src/sort/sort_metrics.cpp
     src/storage/row_codec.cpp
+    src/storage/tier_run.cpp
     src/storage/disk_quota.cpp
     src/storage/temp_run_file.cpp
     src/storage/run_file.cpp

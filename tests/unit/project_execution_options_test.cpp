@@ -19,6 +19,12 @@ void test_default_budget() {
 }
 
 void test_hierarchy_sizes() {
+    const auto profiles = rqe::project::make_storage_tiers("ssd", "hdd", true);
+    require(profiles.ssd.page_bytes == SSD_PAGE_SIZE && profiles.hdd.page_bytes == HDD_PAGE_SIZE &&
+            profiles.ssd.capacity_bytes == SSD_SIZE && profiles.hdd.capacity_bytes == HDD_SIZE &&
+            profiles.ssd.latency_seconds == SSD_LATENCY && profiles.hdd.latency_seconds == HDD_LATENCY &&
+            profiles.ssd.bandwidth_bytes_per_second == SSD_BANDWIDTH && profiles.hdd.bandwidth_bytes_per_second == HDD_BANDWIDTH,
+            "tier profiles differ from MemHierarchy.h");
     const auto options = make_execution_options();
     require(options.cache_bytes == CACHE_SIZE && options.page_bytes == SSD_PAGE_SIZE,
             "project options must take the cache and page sizes from MemHierarchy.h");

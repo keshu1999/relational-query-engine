@@ -24,8 +24,14 @@ void ModeledDevice::finish(std::chrono::steady_clock::time_point start, std::siz
         const std::lock_guard lock(mutex_);
         done = std::max(start, free_at_) + duration;
         free_at_ = done;
+        transfers_ += bytes != 0;
     }
     std::this_thread::sleep_until(done);
+}
+
+std::uint64_t ModeledDevice::transfers() const {
+    const std::lock_guard lock(mutex_);
+    return transfers_;
 }
 
 }

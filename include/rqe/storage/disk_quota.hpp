@@ -43,7 +43,7 @@ public:
         // Close the writer before finish() or remove().
         const TempRunFile& create_file(const std::filesystem::path& directory);
         // Read the closed file's length, return unused bytes and transfer the charge to live files.
-        void finish();
+        void finish(std::optional<std::uint64_t> expected_bytes = std::nullopt);
         // Cancels an unused reservation or deletes its file.
         // Failure preserves the charge and path for retry.
         void remove();
@@ -72,6 +72,7 @@ public:
     // Retry failed destructor cleanups before tearing down the execution.
     // A still-present file keeps its charge and its filesystem_error reports the path.
     void retry_cleanup();
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
 
 private:
     void remove(Entries::iterator entry);

@@ -542,6 +542,7 @@ struct WitnessState::JoinFacts {
             return;
         }
         ExecutionOptions options = context.options();
+        options.storage_tiers.reset();
         options.device_latency_seconds = 0;
         options.device_bandwidth_bytes_per_second = 0;
         io = std::make_unique<ExecutionContext>(std::move(options), context.memory());

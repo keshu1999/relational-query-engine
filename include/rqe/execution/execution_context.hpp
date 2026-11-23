@@ -5,13 +5,17 @@
 #include "rqe/execution/execution_stats.hpp"
 #include "rqe/execution/memory_budget.hpp"
 #include "rqe/storage/modeled_device.hpp"
+#include "rqe/storage/run_io.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace rqe {
+
+class StorageTiers;
 
 struct ExecutionOptions {
     std::size_t memory_budget_bytes = config::default_memory_budget_bytes;
@@ -31,6 +35,7 @@ struct ExecutionOptions {
     // Largest I/O buffer of a sort's run files and a merge join's spilled key groups, one storage page.
     // A page below an operator's smallest buffer leaves that smallest buffer.
     std::size_t page_bytes = config::default_page_bytes;
+    std::optional<StorageTierOptions> storage_tiers = std::nullopt;
 };
 
 class ExecutionContext {
@@ -41,6 +46,7 @@ public:
     // The options' memory budget is replaced by the shared budget's limit.
     ExecutionContext(ExecutionOptions options, MemoryBudget& shared);
 
+    ~ExecutionContext();
     ExecutionContext(const ExecutionContext&) = delete;
     ExecutionContext& operator = (const ExecutionContext&) = delete;
     ExecutionContext(ExecutionContext&&) = delete;
@@ -54,11 +60,19 @@ public:
     // The device that run file transfers wait for, or nullptr when the options model none.
     [[nodiscard]] ModeledDevice* device() const noexcept;
 
+    [[nodiscard]] const RunIO& run_io() const noexcept { return run_io_; }
+    // Resolves the configured directories on first use.
+    [[nodiscard]] StorageTiers& storage_tiers();
+    // Call after releasing this execution's run handles and readers to report outstanding files and cleanup failures.
+    void check_storage_cleanup();
+
 private:
     ExecutionOptions options_;
     MemoryBudget memory_;
     ExecutionStats stats_{};
     std::unique_ptr<ModeledDevice> device_;
+    RunIO run_io_{*this, device_.get(), nullptr};
+    std::unique_ptr<StorageTiers> tiers_;
 };
 
 }

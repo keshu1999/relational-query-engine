@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 
 namespace rqe {
@@ -22,10 +23,14 @@ public:
     // Returns once a transfer of bytes that began at start would have finished, after the transfers already queued.
     void finish(std::chrono::steady_clock::time_point start, std::size_t bytes);
 
+    // Nonempty transfers submitted to this device queue, including any still in service.
+    [[nodiscard]] std::uint64_t transfers() const;
+
 private:
     std::chrono::duration<double> latency_;
     double bandwidth_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
+    std::uint64_t transfers_ = 0;
     std::chrono::steady_clock::time_point free_at_{};
 };
 
