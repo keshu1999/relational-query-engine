@@ -141,6 +141,7 @@ At the interactive prompt, a statement or dot-command error prints a message and
 | Command | Purpose |
 |---|---|
 | `.help` | List the commands, with examples |
+| `.clear` | Clear the screen on supported interactive terminals and return to the current database prompt; no-op otherwise |
 | `.databases`, `.tables`, `.schema TABLE` | List databases, or the current database's tables, or one table's columns |
 | `.import FILE TABLE` | Create a table from a CSV or TSV file, inferring its types |
 | `.read FILE` | Run the statements in a file |
@@ -173,7 +174,7 @@ Stats
   Sort 4       3 rows, in memory, at least 3 comparisons by log2(N!)
 ```
 
-The two join inputs are sorted first, the grouping sort merges five joined rows into three groups, and the last sort is the `ORDER BY`. On a terminal the labels are cyan, an in-memory step is green, and a spill is yellow, and `NO_COLOR` turns colors off.
+The two join inputs are sorted first, the grouping sort merges five joined rows into three groups, and the last sort is the `ORDER BY`. On a terminal the prompt is green and elapsed time is magenta in both `.timer` and `.stats`. Other statistics labels are cyan, an in-memory step is green, and a spill is yellow. `NO_COLOR` turns colors off.
 
 - **Sorts:** Each sort shows its rows, any merged by grouping or duplicate removal as `5 -> 3`, and whether it stayed in memory. A spilled sort also shows its runs, average run size, intermediate merges, final fan-in, and blocks read ahead.
 - **Hash joins:** Each hash join shows its probe and build rows, partitions, and any spilled partitions and later passes.

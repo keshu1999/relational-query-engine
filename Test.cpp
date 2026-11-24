@@ -58,10 +58,9 @@
 
 namespace {
 
-// Reports use ANSI colors only on a terminal, and NO_COLOR or TERM=dumb turns them off.
-bool use_color(int descriptor) {
+bool supports_terminal_controls(int descriptor) {
     const char* term = std::getenv("TERM");
-    if (std::getenv("NO_COLOR") != nullptr || (term != nullptr && std::string_view{term} == "dumb")) {
+    if (term != nullptr && std::string_view{term} == "dumb") {
         return false;
     }
 #if defined(_WIN32)
@@ -69,6 +68,10 @@ bool use_color(int descriptor) {
 #else
     return isatty(descriptor) != 0;
 #endif
+}
+
+bool use_color(int descriptor) {
+    return std::getenv("NO_COLOR") == nullptr && supports_terminal_controls(descriptor);
 }
 
 std::string paint(std::string_view text, std::string_view color, bool enabled) {
@@ -1043,7 +1046,11 @@ int sql_command(int argc, char* argv[]) {
 #endif
     options.color = use_color(1);
     if (options.interactive) {
-        options.read_line = rqe::sql::terminal_line_reader();
+#if !defined(_WIN32)
+        // ANSI screen clearing is supported on compatible Unix terminals.
+        options.can_clear_screen = supports_terminal_controls(1);
+#endif
+        options.read_line = rqe::sql::terminal_line_reader(options.color);
     }
     try {
         return rqe::sql::run_shell(options, std::cin, std::cout, std::cerr);

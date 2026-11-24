@@ -30,6 +30,7 @@ constexpr const char* help_text =
     "  SELECT * FROM students INTO 'students_copy.csv';\n"
     "Commands:\n"
     "  .help                 show this text\n"
+    "  .clear                clear screen on supported interactive terminals\n"
     "  .databases, .tables   list databases, or tables in the current database\n"
     "  .schema TABLE         show a table's columns\n"
     "  .import FILE TABLE    create TABLE from a CSV or TSV file, inferring its types\n"
@@ -88,7 +89,7 @@ class Shell {
 public:
     Shell(const ShellOptions& options, std::ostream& out, std::ostream& err)
         : session_(options.session), interactive_(options.interactive), out_(out), err_(err), stats_(options.stats),
-          color_(options.color), read_line_(options.read_line) {}
+          color_(options.color), read_line_(options.read_line), can_clear_screen_(options.can_clear_screen) {}
 
     // Runs one source of input, returning false when an error should stop the shell.
     bool run(std::istream& in) {
@@ -109,7 +110,7 @@ public:
                 line = std::move(typed->text);
             } else {
                 if (interactive_) {
-                    out_ << shown << std::flush;
+                    out_ << format_prompt(shown, color_) << std::flush;
                 }
                 if (!std::getline(in, line)) {
                     break;
@@ -156,7 +157,8 @@ public:
                 }
                 const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
                 if (timer_) {
-                    out_ << "Time: " << elapsed.count() << " ms\n";
+                    out_ << (color_ ? "\x1b[35m" : "") << "Time: " << elapsed.count() << " ms"
+                         << (color_ ? "\x1b[0m" : "") << '\n';
                 }
                 if (stats_ && report.stats.plans > 0) {
                     report.budget_bytes = session_.options().memory_bytes;
@@ -289,6 +291,10 @@ private:
             const std::string& name = args.at(0);
             if (name == ".help") {
                 out_ << help_text;
+            } else if (name == ".clear" && args.size() == 1) {
+                if (interactive_ && can_clear_screen_) {
+                    out_ << "\x1b[2J\x1b[H" << std::flush;
+                }
             } else if (name == ".quit" || name == ".exit") {
                 quit_ = true;
             } else if (name == ".databases") {
@@ -362,6 +368,7 @@ private:
     bool stats_ = false;
     bool color_ = false;
     LineReader read_line_;
+    bool can_clear_screen_;
     bool quit_ = false;
     std::unique_ptr<std::ofstream> file_;
     // Results saved to a .tsv file are separated by tabs, as loading one expects, and other files by commas.

@@ -122,6 +122,10 @@ void test_render() {
     require(editor.render(10) == "\rp> efghij\x1B[0K\r\x1B[9C", "a long line did not scroll to keep the cursor in view");
     type(editor, "\x01");
     require(editor.render(10) == "\rp> abcdef\x1B[0K\r\x1B[3C", "a long line did not scroll back to its start");
+    editor.start("p> ", true);
+    type(editor, "abcdefghij" + left);
+    require(editor.render(10) == "\r\x1b[32mp> \x1b[0mdefghi\x1B[0K\r\x1B[9C",
+            "prompt color changed the visible text or cursor position");
 }
 
 }
