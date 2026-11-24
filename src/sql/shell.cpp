@@ -116,8 +116,8 @@ public:
                 }
             }
             if (buffer.empty() && trim(line).starts_with(".")) {
-                if (!command(trim(line))) {
-                    return quit_ ? true : interactive_;
+                if (!command(trim(line)) && !interactive_) {
+                    return false;
                 }
                 if (quit_) {
                     return true;

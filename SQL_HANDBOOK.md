@@ -136,7 +136,7 @@ echo "USE company; SELECT COUNT(*) FROM employees;" | ./build/Test.exe sql --dat
 make demo-sql                                 # runs examples/sql/company.sql on a fresh data folder
 ```
 
-With `-c`, `-f`, or input from a pipe, the statements run in order and the first error stops them with exit status 1. Argument errors exit with 2 before anything runs.
+At the interactive prompt, a statement or dot-command error prints a message and returns you to the prompt. An error in a `.read` file stops that file and returns you to the prompt. With `-c`, `-f`, or input from a pipe, the statements run in order and the first error stops them with exit status 1. Argument errors exit with 2 before anything runs.
 
 | Command | Purpose |
 |---|---|
