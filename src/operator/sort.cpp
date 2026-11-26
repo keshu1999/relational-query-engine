@@ -387,8 +387,9 @@ public:
             if constexpr (std::is_same_v<Run, TierSortRun>) {
                 tier_paths_resolved_ = false;
                 const auto& options = *context_.options().storage_tiers;
-                path_length_ = std::max(options.ssd.capacity_bytes ? options.ssd.directory.native().size() : 0,
-                                        options.hdd.directory.native().size()) + 64;
+                // Resolved as the legacy estimate is, since a symlinked root such as /var on macOS lengthens every path.
+                path_length_ = std::max(options.ssd.capacity_bytes ? resolved_directory_length(options.ssd.directory) : 0,
+                                        resolved_directory_length(options.hdd.directory)) + 64;
             } else {
                 path_length_ = resolved_directory_length(context_.options().temporary_directory) + 64;
             }

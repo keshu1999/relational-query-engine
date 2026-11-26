@@ -320,6 +320,20 @@ void test_scope_and_failures() {
         rows.drain(*b);
         b->close();
     });
+    // A scope that succeeds while a run is still held reports it, so a leaked handle cannot pass silently.
+    // The context comes first, so a failing check unwinds the iterator before the context it uses.
+    ExecutionContext leaked{roots.options(200000, 200000)};
+    std::unique_ptr<Iterator> kept;
+    require_throws_with<std::logic_error>([&] {
+        leaked.run_with_checked_storage([&] {
+            kept = rows.open(leaked);
+            require(kept->release_memory(512) > 0, "leak fixture did not spill a tail");
+        });
+    }, "still has live writers, runs or readers", "a successful scope ignored a run it still held");
+    kept->close();
+    kept.reset();
+    leaked.check_storage_cleanup();
+    require(!disk_bytes(roots.ssd) && !disk_bytes(roots.hdd), "the held run leaked after it closed");
 }
 #if defined(__unix__) || defined(__APPLE__)
 void test_writer_close_error() {
