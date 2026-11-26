@@ -101,6 +101,11 @@ add_executable(rqe_sort_test unit/sort_test.cpp)
 target_link_libraries(rqe_sort_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME sort_operator COMMAND rqe_sort_test)
 
+add_executable(rqe_tier_sort_test integration/tier_sort_test.cpp)
+target_link_libraries(rqe_tier_sort_test PRIVATE rqe_test_support rqe_query_plans rqe_project_options rqe_project_warnings ${CMAKE_DL_LIBS})
+add_test(NAME tier_sort COMMAND rqe_tier_sort_test)
+set_tests_properties(tier_sort PROPERTIES LABELS "integration;sort;storage")
+
 add_executable(rqe_filter_test unit/filter_test.cpp)
 target_link_libraries(rqe_filter_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME filter_operator COMMAND rqe_filter_test)

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -65,6 +66,9 @@ public:
     [[nodiscard]] StorageTiers& storage_tiers();
     // Call after releasing this execution's run handles and readers to report outstanding files and cleanup failures.
     void check_storage_cleanup();
+    // The execution owner closes all participating roots inside work, including on early exit.
+    // Check both ledgers after that scope unwinds and preserve any execution failure.
+    void run_with_checked_storage(const std::function<void()>& work);
 
 private:
     ExecutionOptions options_;

@@ -53,6 +53,10 @@ public:
     [[nodiscard]] const TierTransfers& transfers() const noexcept { return transfers_; }
     [[nodiscard]] const ModeledDevice* device() const noexcept { return device_.get(); }
     [[nodiscard]] std::size_t page_bytes() const noexcept { return page_bytes_; }
+    // Bounds used by Sort for a live file, an open writer, and the additional pin for an open reader.
+    [[nodiscard]] static std::size_t retained_bytes(const Schema& schema, std::size_t path_length) noexcept;
+    [[nodiscard]] static std::size_t writer_bytes(const Schema& schema, std::size_t path_length) noexcept;
+    [[nodiscard]] static std::size_t reader_pin_bytes() noexcept;
     // A null result means this tier cannot reserve the requested bytes.
     [[nodiscard]] std::unique_ptr<TierRunWriter> try_write(const Schema& schema, std::uint64_t ceiling,
                                                            std::size_t buffer_bytes);

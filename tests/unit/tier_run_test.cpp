@@ -139,6 +139,36 @@ void test_ceiling_and_publication() {
     ctx.check_storage_cleanup();
 }
 
+void test_finite_publication_overlap() {
+    Roots roots;
+    for (const std::uint64_t cap : {272u, 273u}) {
+        auto opts = roots.options();
+        opts.storage_tiers->ssd.capacity_bytes = cap;
+        ExecutionContext ctx{opts};
+        auto& tier = ctx.storage_tiers().ssd();
+        auto first = write_one(tier, ints, one);
+        auto second = write_one(tier, ints, one);
+        const auto& q = tier.quota();
+        require(q.live_bytes() == 156 && !q.reserved_bytes(), "wrong overlapping input charge");
+        auto output = tier.try_write(ints, 117, 8);
+        if (cap == 272) {
+            require(!output && q.live_bytes() == 156 && !q.reserved_bytes(), "overbooked output beside live inputs");
+        } else {
+            require(output && q.live_bytes() == 156 && q.reserved_bytes() == 117, "lost reservation beside live inputs");
+            output->append(one);
+            output->append(one);
+            auto published = output->finish();
+            swap(published, first);
+            require(q.live_bytes() == 273 && q.reserved_bytes() == 0 && q.peak_bytes() == cap, "publication retired an input");
+            published.remove();
+            require(q.live_bytes() == 195 && fs::file_size(first.path()) == 117, "retired the wrong run after publication");
+        }
+        second.remove();
+        first.remove();
+        ctx.check_storage_cleanup();
+    }
+}
+
 void test_reads_and_tier_counters() {
     Roots roots;
     auto opts = roots.options();
@@ -378,6 +408,7 @@ int main() {
         {"canonical roots and opt-in", test_roots},
         {"pre-write ceiling and publication", test_ceiling_and_publication},
         {"pinned reads, schema and per-tier transfers", test_reads_and_tier_counters},
+        {"finite publication overlap", test_finite_publication_overlap},
         {"checked teardown and retry", test_reader_pins_and_cleanup_failures},
         {"malformed size metadata", test_malformed_totals},
         {"multiway grouped file bounds", test_multiway_group_bounds},

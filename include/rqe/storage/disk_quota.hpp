@@ -69,6 +69,11 @@ public:
     [[nodiscard]] std::uint64_t live_bytes() const noexcept { return live_; }
     [[nodiscard]] std::uint64_t peak_bytes() const noexcept { return peak_; }
 
+    // A list node holds two links and the allocation header beside the entry.
+    [[nodiscard]] static constexpr std::size_t entry_memory_bound() noexcept {
+        return sizeof(Entry) + 2 * sizeof(void*) + allocation_slack_bytes;
+    }
+
     // Retry failed destructor cleanups before tearing down the execution.
     // A still-present file keeps its charge and its filesystem_error reports the path.
     void retry_cleanup();

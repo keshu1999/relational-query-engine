@@ -599,7 +599,7 @@ SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool w
     std::uint64_t emitted = 0;
     std::optional<std::int64_t> previous_key;
     std::int64_t previous_seq = 0;
-    for_each_row(*plan, context, [&](const rqe::Row& row) {
+    const auto visit = [&](const rqe::Row& row) {
         const auto& key = row.value(0);
         const auto current_key = key.is_null() ? std::nullopt
                                                : std::optional{std::get<std::int64_t>(key.storage())};
@@ -615,7 +615,8 @@ SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool w
         previous_key = current_key;
         previous_seq = seq;
         emitted++;
-    });
+    };
+    context.run_with_checked_storage([&] { for_each_row(*plan, context, visit); });
     if (emitted != rows) {
         throw std::runtime_error("Sort output has the wrong number of rows");
     }

@@ -9,6 +9,7 @@
 #include "rqe/storage/row_codec.hpp"
 #include "rqe/storage/run_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
+#include "rqe/storage/tier_run.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -17,8 +18,10 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -40,22 +43,73 @@ std::size_t descriptor_fan_in_limit() {
     return open_run_file_limit();
 }
 
-// Opens a merge input's reader, sharing the merge's read-ahead when it has one.
-void open_reader(std::optional<RunReader>& reader, const std::filesystem::path& path, const Schema& schema,
+// Separate descriptors keep the legacy run-list footprint and its memory boundaries intact.
+struct TierSortRun {
+    explicit TierSortRun(TierRun run) : file(std::move(run)), info(file.info()) {}
+    TierRun file;
+    RunFileInfo info;
+    RunLink link = RunLink::None;
+    std::uint8_t link_offset = unknown_key_offset;
+};
+
+template <class Run>
+using RunList = std::vector<Run, BudgetAllocator<Run>>;
+
+template <class Run>
+using ReaderHandle = std::conditional_t<std::is_same_v<Run, TierSortRun>, std::shared_ptr<RunReader>, std::optional<RunReader>>;
+
+void open_reader(std::optional<RunReader>& reader, const RunDescriptor& run, const Schema& schema,
                  ExecutionContext& context, std::size_t buffer_bytes, ReadAhead* read_ahead, std::size_t index) {
     if (read_ahead) {
-        reader.emplace(path, schema, context, *read_ahead, index);
+        reader.emplace(run.file.path(), schema, context, *read_ahead, index);
     } else {
-        reader.emplace(path, schema, context, buffer_bytes);
+        reader.emplace(run.file.path(), schema, context, buffer_bytes);
     }
 }
 
+void open_reader(std::shared_ptr<RunReader>& reader, const TierSortRun& run, const Schema& schema,
+                 ExecutionContext&, std::size_t buffer_bytes, ReadAhead*, std::size_t) {
+    reader = run.file.open_reader(schema, buffer_bytes);
+}
+
+template <class Run, class Offset>
+std::optional<Run> write_batch(ExecutionContext& context, const Schema& schema, std::span<const Row> rows,
+                               std::size_t buffer, bool required, Offset offset) {
+    if constexpr (std::is_same_v<Run, TierSortRun>) {
+        auto& tiers = context.storage_tiers();
+        const auto bytes = RunFileSize::for_rows(schema, rows);
+        for (auto* tier : {&tiers.ssd(), &tiers.hdd()}) {
+            if (auto writer = tier->try_write(schema, bytes, buffer)) {
+                for (std::size_t i = 0; i < rows.size(); ++i) {
+                    writer->append(rows[i], offset(i));
+                }
+                return TierSortRun{writer->finish()};
+            }
+        }
+        if (required) {
+            throw std::length_error("Sort run requires " + std::to_string(bytes) + " disk bytes; SSD available " +
+                                    std::to_string(tiers.ssd().quota().available_bytes()) + ", HDD available " +
+                                    std::to_string(tiers.hdd().quota().available_bytes()));
+        }
+        return std::nullopt;
+    } else {
+        auto file = TempRunFile::create(context.options().temporary_directory);
+        auto charge = context.memory().reserve(path_charge_bytes(file.path().native().size()));
+        RunWriter writer(file, schema, context, buffer);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            writer.append(rows[i], offset(i));
+        }
+        return RunDescriptor{std::move(file), writer.finish(), std::move(charge)};
+    }
+}
+
+template <class Run>
 class RunReaderSource final : public MergeSource {
 public:
-    RunReaderSource(const std::filesystem::path& path, const Schema& schema, ExecutionContext& context,
+    RunReaderSource(const Run& run, const Schema& schema, ExecutionContext& context,
                     std::size_t buffer_bytes, ReadAhead* read_ahead = nullptr, std::size_t index = 0)
         : read_ahead_(read_ahead) {
-        open_reader(reader_, path, schema, context, buffer_bytes, read_ahead, index);
+        open_reader(reader_, run, schema, context, buffer_bytes, read_ahead, index);
     }
 
     bool next(Row& output) override { return finished(reader_->next(output)); }
@@ -71,10 +125,8 @@ private:
     }
 
     ReadAhead* read_ahead_ = nullptr;
-    std::optional<RunReader> reader_;
+    ReaderHandle<Run> reader_;
 };
-
-using RunList = std::vector<RunDescriptor, BudgetAllocator<RunDescriptor>>;
 
 // Strings this long exceed the small-string buffer of every standard library tested, so they hold a separate allocation.
 constexpr std::size_t inline_string_limit = 32;
@@ -92,11 +144,12 @@ std::size_t freed_bytes_lower_bound(const Row& row) {
 }
 
 // Sorted rows a sort still holds, followed by the runs that releasing memory moved their last rows into, newest first.
+template <class Run>
 class HeldRows {
 public:
     HeldRows(BudgetedRows& rows, const Schema& schema, ExecutionContext& context)
         : rows_(rows), end_(rows.size()), schema_(schema), context_(context),
-          tail_(BudgetAllocator<RunDescriptor>{context.memory()}) {}
+          tail_(BudgetAllocator<Run>{context.memory()}) {}
 
     bool next(Row& output) {
         std::size_t offset = 0;
@@ -112,7 +165,7 @@ public:
         }
         while (!tail_.empty()) {
             if (!reader_) {
-                reader_.emplace(tail_.back().file.path(), schema_, context_, buffer_bytes_);
+                open_reader(reader_, tail_.back(), schema_, context_, buffer_bytes_, nullptr, 0);
             }
             if (reader_->next(output, offset)) {
                 return true;
@@ -141,32 +194,30 @@ public:
     // The memory a new tail run keeps for as long as the sort holds it: its path charge and any growth of the run list.
     [[nodiscard]] std::size_t next_run_cost(std::size_t path_length) const noexcept {
         const std::size_t growth = tail_.size() < tail_.capacity() ? 0 : next_capacity() - tail_.capacity();
-        return path_charge_bytes(path_length) + growth * sizeof(RunDescriptor);
+        const auto retained = std::is_same_v<Run, TierSortRun> ? StorageTier::retained_bytes(schema_, path_length)
+                                                               : path_charge_bytes(path_length);
+        return retained + growth * sizeof(Run);
     }
 
     // Writes the last count rows still in memory to a run read after the rest, then frees them.
     // The run list grows only after the run is complete, so a failure at any step leaves the rows and the memory as they were.
-    RunMetrics spill_tail(std::size_t count, std::size_t buffer_bytes) {
-        auto file = TempRunFile::create(context_.options().temporary_directory);
-        auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
-        std::optional<RunFileInfo> info;
-        {
-            RunWriter writer(file, schema_, context_, buffer_bytes);
-            for (std::size_t i = end_ - count; i < end_; i++) {
-                writer.append(rows_[i], i == 0 ? 0 : RowComparator::unknown_offset);
-            }
-            info = writer.finish();
+    std::optional<RunMetrics> spill_tail(std::size_t count, std::size_t buffer_bytes) {
+        const auto first = end_ - count;
+        auto run = write_batch<Run>(context_, schema_, std::span{rows_}.subspan(first, count), buffer_bytes, false,
+                                    [first](std::size_t i) { return first + i == 0 ? 0 : RowComparator::unknown_offset; });
+        if (!run) {
+            return std::nullopt;
         }
         if (tail_.size() == tail_.capacity()) {
             tail_.reserve(next_capacity());
         }
-        tail_.push_back(RunDescriptor{std::move(file), *info, std::move(charge)});
+        tail_.push_back(std::move(*run));
         for (std::size_t i = end_ - count; i < end_; i++) {
             rows_[i] = Row{};
         }
         end_ -= count;
         buffer_bytes_ = buffer_bytes;
-        return {tail_.back().info.row_count, tail_.back().info.encoded_bytes};
+        return RunMetrics{tail_.back().info.row_count, tail_.back().info.encoded_bytes};
     }
 
 private:
@@ -179,29 +230,31 @@ private:
     std::size_t end_;
     const Schema& schema_;
     ExecutionContext& context_;
-    RunList tail_;
-    std::optional<RunReader> reader_;
+    RunList<Run> tail_;
+    ReaderHandle<Run> reader_;
     std::size_t buffer_bytes_ = minimum_buffer_bytes;
 };
 
 // Feeds the held rows into the final merge after every run, since they hold each key's latest rows.
+template <class Run>
 class HeldRowsSource final : public MergeSource {
 public:
-    explicit HeldRowsSource(HeldRows& rows) : rows_(rows) {}
+    explicit HeldRowsSource(HeldRows<Run>& rows) : rows_(rows) {}
 
     bool next(Row& output) override { return rows_.next(output); }
     bool next_coded(Row& output, std::size_t& offset) override { return rows_.next_coded(output, offset); }
 
 private:
-    HeldRows& rows_;
+    HeldRows<Run>& rows_;
 };
 
 // Runs already in key order, read one after another as a single merge input, with the rows still in memory before or after them.
 // A chain is the runs from first on, read in reverse when its keys fall, so it allocates nothing beyond its one reader.
 // Where one part ends and the next begins, the next part's first row takes the offset of the comparison that joined them.
+template <class Run>
 class ChainSource final : public MergeSource {
 public:
-    ChainSource(const RunList& runs, std::size_t first, std::size_t count, bool falling, HeldRows* front, HeldRows* back,
+    ChainSource(const RunList<Run>& runs, std::size_t first, std::size_t count, bool falling, HeldRows<Run>* front, HeldRows<Run>* back,
                 std::size_t held_offset, const Schema& schema, ExecutionContext& context, std::size_t buffer_bytes,
                 ReadAhead* read_ahead = nullptr, std::size_t index = 0)
         : runs_(runs), first_(first), count_(count), falling_(falling), front_(front), back_(back),
@@ -225,7 +278,7 @@ public:
         while (position_ < count_) {
             if (!reader_) {
                 const std::size_t index = run_index(position_);
-                open_reader(reader_, runs_[index].file.path(), schema_, context_, buffer_bytes_, read_ahead_, index_);
+                open_reader(reader_, runs_[index], schema_, context_, buffer_bytes_, read_ahead_, index_);
                 if (position_ > 0) {
                     joint_offset_ = key_offset(runs_[std::max(index, run_index(position_ - 1))].link_offset);
                 }
@@ -268,12 +321,12 @@ private:
         started_ = true;
     }
 
-    const RunList& runs_;
+    const RunList<Run>& runs_;
     std::size_t first_;
     std::size_t count_;
     bool falling_;
-    HeldRows* front_;
-    HeldRows* back_;
+    HeldRows<Run>* front_;
+    HeldRows<Run>* back_;
     std::size_t held_offset_;
     std::size_t joint_offset_ = RowComparator::unknown_offset;
     bool at_joint_ = false;
@@ -285,10 +338,11 @@ private:
     ReadAhead* read_ahead_;
     std::size_t index_;
     std::size_t position_ = 0;
-    std::optional<RunReader> reader_;
+    ReaderHandle<Run> reader_;
 };
 
 // With a reducer, stored, spilled and merged rows are intermediate rows, finalized on output.
+template <class Run>
 class SortIterator final : public Iterator {
 public:
     SortIterator(std::unique_ptr<Iterator> child, std::shared_ptr<const GroupReducer> reducer,
@@ -301,7 +355,7 @@ public:
           context_(context),
           rows_(BudgetAllocator<Row>{context.memory()}),
           offsets_(BudgetAllocator<std::uint8_t>{context.memory()}),
-          runs_(BudgetAllocator<RunDescriptor>{context.memory()}) {}
+          runs_(BudgetAllocator<Run>{context.memory()}) {}
 
     void open() override {
         if (is_open_) {
@@ -330,9 +384,16 @@ public:
             io_buffer_bytes_ = io_buffer_bytes;
             const std::size_t headroom_bytes = large_budget ? 16384 : std::max<std::size_t>(limit / 8, 1);
             // Estimated until the first run file exists, with room for its name and resolved symlinks.
-            path_length_ = resolved_directory_length(context_.options().temporary_directory) + 64;
+            if constexpr (std::is_same_v<Run, TierSortRun>) {
+                tier_paths_resolved_ = false;
+                const auto& options = *context_.options().storage_tiers;
+                path_length_ = std::max(options.ssd.capacity_bytes ? options.ssd.directory.native().size() : 0,
+                                        options.hdd.directory.native().size()) + 64;
+            } else {
+                path_length_ = resolved_directory_length(context_.options().temporary_directory) + 64;
+            }
             // Reaching this many runs (descriptors worth an eighth of the budget) merges some early.
-            run_limit_ = std::max<std::size_t>(4, limit / 8 / (sizeof(RunDescriptor) + path_charge_bytes(path_length_)));
+            run_limit_ = std::max<std::size_t>(4, limit / 8 / (sizeof(Run) + path_charge_bytes(path_length_)));
 
             Row row;
             bool has_next = pull(row);
@@ -400,7 +461,7 @@ public:
                 sort_batch();
                 release_offsets();
                 metrics_.in_memory_rows = rows_.size();
-                held_ = std::make_unique<HeldRows>(rows_, schema_, context_);
+                held_ = std::make_unique<HeldRows<Run>>(rows_, schema_, context_);
             } else {
                 finish_run_formation(io_buffer_bytes, headroom_bytes);
                 start_merge(io_buffer_bytes, headroom_bytes);
@@ -463,6 +524,10 @@ public:
         if (!is_open_ || failed_ || !held_) {
             return 0;
         }
+        if (!bytes || !held_->memory_rows()) {
+            return 0;
+        }
+        resolve_tier_paths();
         const std::size_t entry = context_.memory().remaining_bytes();
         const auto net = [&] {
             const std::size_t now = context_.memory().remaining_bytes();
@@ -475,16 +540,25 @@ public:
                 break;
             }
             const std::size_t before = context_.memory().remaining_bytes();
-            const std::size_t needed = RunWriter::metadata_bytes(schema_, path_length_) + path_charge_bytes(path_length_) +
+            const std::size_t needed = new_run_bytes() +
                                        staging_bytes(largest_encoded_) + allocation_slack_bytes;
             std::size_t buffer = io_buffer_bytes_;
             while (buffer > minimum_buffer_bytes && before < buffer + needed) {
                 buffer /= 2;
             }
             try {
-                const RunMetrics run = held_->spill_tail(count, buffer);
-                live_metrics().record_initial_run(run);
-                live_metrics().in_memory_rows -= count;
+                auto& metrics = live_metrics();
+                // Prepare the bounded statistics slot before a tail can be published and its rows freed.
+                auto& detail = metrics.initial_runs;
+                if (detail.size() == detail.capacity() && detail.size() < SortMetrics::listed_entries_limit) {
+                    detail.reserve(std::min(SortMetrics::listed_entries_limit, 2 * detail.size() + 1));
+                }
+                const auto run = held_->spill_tail(count, buffer);
+                if (!run) {
+                    break;
+                }
+                metrics.record_initial_run(*run);
+                metrics.in_memory_rows -= count;
             } catch (const std::bad_alloc&) {
                 break;
             }
@@ -683,6 +757,7 @@ private:
             release_offsets();
             return;
         }
+        resolve_tier_paths();
         if ((reducer_ || count == rows_.size() || from_top) && sort_batch(true)) {
             count = std::min(count, rows_.size());
             from_top = from_top || (reducer_ && count < rows_.size() && top_continues_chain(count));
@@ -703,7 +778,7 @@ private:
         // Grow the run list before sizing the writer buffer from what remains, after chaining gives way if the growth would not fit.
         if (runs_.size() == runs_.capacity()) {
             const std::size_t capacity = std::max(std::min<std::size_t>(16, run_limit_ + 1), 2 * runs_.capacity());
-            make_room(capacity * sizeof(RunDescriptor) + allocation_slack_bytes);
+            make_room(capacity * sizeof(Run) + allocation_slack_bytes);
             runs_.reserve(capacity);
         }
 
@@ -730,17 +805,12 @@ private:
             release_offsets();
         }
 
-        auto file = TempRunFile::create(context_.options().temporary_directory);
-        path_length_ = file.path().native().size();
-        auto charge = context_.memory().reserve(path_charge_bytes(path_length_));
-        RunWriter writer(file, schema_, context_, buffer);
-
-        // A run starts at offset 0, and its other rows keep the offsets the sort found.
-        for (std::size_t i = begin; i < begin + count; i++) {
-            writer.append(rows_[i], coded(i == begin ? 0 : row_offset(i)));
+        auto run = write_batch<Run>(context_, schema_, std::span{rows_}.subspan(begin, count), buffer, true,
+                                    [&](std::size_t i) { return coded(i == 0 ? 0 : row_offset(begin + i)); });
+        if constexpr (std::is_same_v<Run, RunDescriptor>) {
+            path_length_ = run->file.path().native().size();
         }
-
-        runs_.emplace_back(std::move(file), writer.finish(), std::move(charge));
+        runs_.push_back(std::move(*run));
         runs_.back().link = link;
         runs_.back().link_offset = key_offset_code(coded(link_offset));
         if (track_chains_) {
@@ -817,7 +887,23 @@ private:
                merge_inputs();
     }
 
+    void resolve_tier_paths() {
+        if constexpr (std::is_same_v<Run, TierSortRun>) {
+            if (!tier_paths_resolved_) {
+                auto& tiers = context_.storage_tiers();
+                const auto ssd_length = context_.options().storage_tiers->ssd.capacity_bytes ? tiers.ssd().root().native().size() : 0;
+                path_length_ = std::max(ssd_length, tiers.hdd().root().native().size()) + 64;
+                const auto retained = sizeof(Run) + StorageTier::retained_bytes(schema_, path_length_);
+                run_limit_ = std::max<std::size_t>(4, context_.memory().limit_bytes() / 8 / retained);
+                tier_paths_resolved_ = true;
+            }
+        }
+    }
+
     [[nodiscard]] std::size_t new_run_bytes() const noexcept {
+        if constexpr (std::is_same_v<Run, TierSortRun>) {
+            return StorageTier::writer_bytes(schema_, path_length_);
+        }
         return RunWriter::metadata_bytes(schema_, path_length_) + path_charge_bytes(path_length_);
     }
 
@@ -895,7 +981,8 @@ private:
         const std::size_t row_bound = decoded_row_bound(largest_encoded_);
         const std::size_t per_reader = buffer_bytes + allocation_slack_bytes + row_bound +
                                        LoserTree::bookkeeping_bytes(1) +
-                                       RunReader::metadata_bytes(schema_, path_length_);
+                                       RunReader::metadata_bytes(schema_, path_length_) +
+                                       (std::is_same_v<Run, TierSortRun> ? StorageTier::reader_pin_bytes() : 0);
         const std::size_t grouping_rows = reducer_ ? (with_writer ? 1 : 3) : 0;
         const std::size_t resident_slot = !with_writer && !rows_.empty() ? LoserTree::bookkeeping_bytes(1) : 0;
         // Intermediate merges run inside open(), when nothing above the sort allocates, so they need only a small cushion.
@@ -948,11 +1035,19 @@ private:
     }
 
     void merge_window(std::size_t begin, std::size_t width, std::size_t io_buffer_bytes) {
+        if constexpr (std::is_same_v<Run, TierSortRun>) {
+            throw std::runtime_error("Tiered Sort requires an intermediate merge");
+        } else {
+            merge_legacy_window(begin, width, io_buffer_bytes);
+        }
+    }
+
+    void merge_legacy_window(std::size_t begin, std::size_t width, std::size_t io_buffer_bytes) {
         // A window inside one chain merges into a run with the same ends, so the chain survives.
         // Otherwise the merged run's ends are unknown, and the chains around it are cut.
         const bool one_chain = width > 1 && std::all_of(runs_.begin() + static_cast<std::ptrdiff_t>(begin + 1),
                                                         runs_.begin() + static_cast<std::ptrdiff_t>(begin + width),
-                                                        [](const RunDescriptor& run) { return run.link != RunLink::None; });
+                                                        [](const Run& run) { return run.link != RunLink::None; });
         auto file = TempRunFile::create(context_.options().temporary_directory);
         auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
         RunWriter writer(file, schema_, context_, io_buffer_bytes);
@@ -963,14 +1058,14 @@ private:
             std::vector<std::unique_ptr<MergeSource>> sources;
             if (one_chain) {
                 const bool falling = runs_[begin + 1].link == RunLink::Before;
-                sources.push_back(std::make_unique<ChainSource>(runs_, begin, width, falling, nullptr, nullptr,
+                sources.push_back(std::make_unique<ChainSource<Run>>(runs_, begin, width, falling, nullptr, nullptr,
                                                                 RowComparator::unknown_offset, schema_, context_,
                                                                 buffer, read_ahead.get(), 0));
             } else {
                 sources.reserve(width);
                 for (std::size_t i = begin; i < begin + width; i++) {
-                    sources.push_back(std::make_unique<RunReaderSource>(
-                        runs_[i].file.path(), schema_, context_, buffer, read_ahead.get(), i - begin));
+                    sources.push_back(std::make_unique<RunReaderSource<Run>>(
+                        runs_[i], schema_, context_, buffer, read_ahead.get(), i - begin));
                 }
             }
             // The merge's offsets follow its rows into the new run, which starts at 0, and a group keeps its first row's offset.
@@ -1087,9 +1182,9 @@ private:
         read_ahead_ = plan_read_ahead(file_inputs(), buffer);
         metrics_.merge_buffer_bytes = buffer;
         if (!rows_.empty()) {
-            held_ = std::make_unique<HeldRows>(rows_, schema_, context_);
+            held_ = std::make_unique<HeldRows<Run>>(rows_, schema_, context_);
         }
-        HeldRows* resident = place == ResidentPlace::Apart ? nullptr : held_.get();
+        HeldRows<Run>* resident = place == ResidentPlace::Apart ? nullptr : held_.get();
         const bool resident_first = place == ResidentPlace::Before;
         // Chains go in order of their first run, which is also the order of their tied rows.
         std::vector<std::unique_ptr<MergeSource>> sources;
@@ -1102,13 +1197,13 @@ private:
             const bool newest = end == runs_.size();
             const std::size_t index = sources.size();
             if (end - begin == 1 && !(newest && resident)) {
-                sources.push_back(std::make_unique<RunReaderSource>(runs_[begin].file.path(), schema_, context_, buffer,
+                sources.push_back(std::make_unique<RunReaderSource<Run>>(runs_[begin], schema_, context_, buffer,
                                                                     read_ahead_.get(), index));
             } else {
                 const bool falling = end - begin > 1 && runs_[begin + 1].link == RunLink::Before;
-                HeldRows* front = newest && resident && resident_first ? resident : nullptr;
-                HeldRows* back = newest && resident && !resident_first ? resident : nullptr;
-                sources.push_back(std::make_unique<ChainSource>(runs_, begin, end - begin, falling, front, back,
+                HeldRows<Run>* front = newest && resident && resident_first ? resident : nullptr;
+                HeldRows<Run>* back = newest && resident && !resident_first ? resident : nullptr;
+                sources.push_back(std::make_unique<ChainSource<Run>>(runs_, begin, end - begin, falling, front, back,
                                                                 coded(held_offset), schema_,
                                                                 context_, buffer, read_ahead_.get(), index));
             }
@@ -1116,7 +1211,7 @@ private:
             begin = end;
         }
         if (held_ && !resident) {
-            sources.push_back(std::make_unique<HeldRowsSource>(*held_));
+            sources.push_back(std::make_unique<HeldRowsSource<Run>>(*held_));
         }
         metrics_.final_fan_in = sources.size();
         merge_ = std::make_unique<LoserTree>(std::move(sources), comparator_, context_.memory(), coding_);
@@ -1138,7 +1233,7 @@ private:
     // It then lowers buffer_bytes to the smaller size, unless reading ahead is off or the smaller buffers would fall below the floor.
     [[nodiscard]] std::unique_ptr<ReadAhead> plan_read_ahead(std::size_t inputs, std::size_t& buffer_bytes) {
         const std::size_t spares = std::min(inputs, read_ahead_spares);
-        if (!context_.options().read_ahead || inputs == 0 ||
+        if (std::is_same_v<Run, TierSortRun> || !context_.options().read_ahead || inputs == 0 ||
             ReadAhead::split_buffer_bytes(inputs, buffer_bytes, spares) < read_ahead_floor_bytes) {
             return nullptr;
         }
@@ -1218,7 +1313,7 @@ private:
 
     // Swapping rather than clear() returns the list's capacity to the budget.
     void release_runs() noexcept {
-        RunList empty{runs_.get_allocator()};
+        RunList<Run> empty{runs_.get_allocator()};
         runs_.swap(empty);
         forget_newest();
     }
@@ -1333,7 +1428,7 @@ private:
 
     // Inputs the final merge needs for the runs alone, counting each chain as one.
     [[nodiscard]] std::size_t merge_inputs() const noexcept {
-        return static_cast<std::size_t>(std::count_if(runs_.begin(), runs_.end(), [](const RunDescriptor& run) {
+        return static_cast<std::size_t>(std::count_if(runs_.begin(), runs_.end(), [](const Run& run) {
             return run.link == RunLink::None;
         }));
     }
@@ -1356,8 +1451,8 @@ private:
     // The batch's key offsets while it is sorted, or a sorted prefix's while it spills, and what they charge.
     KeyOffsets offsets_;
     std::size_t offsets_bytes_ = 0;
-    RunList runs_;
-    std::unique_ptr<HeldRows> held_;
+    RunList<Run> runs_;
+    std::unique_ptr<HeldRows<Run>> held_;
     // The final merge's read-ahead, which outlives the readers inside the merge.
     std::unique_ptr<ReadAhead> read_ahead_;
     std::unique_ptr<LoserTree> merge_;
@@ -1368,6 +1463,7 @@ private:
     std::size_t batch_largest_encoded_ = 0;
     std::size_t largest_encoded_ = 0;
     std::size_t path_length_ = 0;
+    bool tier_paths_resolved_ = false;
     // The newest run's first and last rows and its chain's direction, so the next run can tell whether it continues the chain.
     std::optional<Row> newest_first_;
     std::optional<Row> newest_last_;
@@ -1422,11 +1518,12 @@ std::unique_ptr<Iterator> SortPlan::make_iterator(ExecutionContext& context) con
     if (!child) {
         throw std::logic_error("Sort child plan returned a null iterator");
     }
-    if (reducer_) {
-        return std::make_unique<SortIterator>(std::move(child), reducer_, reducer_->intermediate_schema(),
-                                              reducer_->intermediate_key(), context);
+    const Schema& schema = reducer_ ? reducer_->intermediate_schema() : child_->schema();
+    const SortKey& key = reducer_ ? reducer_->intermediate_key() : key_;
+    if (context.options().storage_tiers) {
+        return std::make_unique<SortIterator<TierSortRun>>(std::move(child), reducer_, schema, key, context);
     }
-    return std::make_unique<SortIterator>(std::move(child), nullptr, child_->schema(), key_, context);
+    return std::make_unique<SortIterator<RunDescriptor>>(std::move(child), reducer_, schema, key, context);
 }
 
 }

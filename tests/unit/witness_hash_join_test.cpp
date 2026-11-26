@@ -136,6 +136,23 @@ void test_correct_joins_pass() {
     }
 }
 
+// A spilling unordered witness uses diagnostic scratch even when primary Sort quotas cannot hold a single run.
+void test_tier_scope() {
+    rqe::test::TemporaryDirectory directory;
+    const auto fixture = large();
+    ExecutionOptions options{32768, directory.path(), 42, false};
+    options.storage_tiers = StorageTierOptions{{directory.path() / "unused-ssd", 1}, {directory.path() / "unused-hdd", 1}};
+    ExecutionContext checked{options}, plain{options};
+    const auto mode = MergeJoinMode::LeftSemi;
+    auto expected = rqe::test::rendered(*join(fixture, mode, nullptr), plain);
+    auto actual = rqe::test::rendered(*witnessed(fixture, mode), checked);
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    require(actual == expected && !actual.empty(), "witness scratch changed tier-enabled join results");
+    checked.check_storage_cleanup();
+    require(std::filesystem::is_empty(directory.path()), "diagnostic scratch leaked");
+}
+
 void test_corruptions_are_detected() {
     using Action = TamperPlan::Action;
     const auto unmatched_left = [](const Row& row) { return row.value(2).is_null(); };
@@ -303,6 +320,7 @@ void test_validation() {
 int main() {
     return rqe::test::run_tests({
         {"correct joins pass", test_correct_joins_pass},
+        {"tier quota scope", test_tier_scope},
         {"corruptions are detected", test_corruptions_are_detected},
         {"spilled corruptions are detected", test_spilled_corruptions_are_detected},
         {"re-pairing within a group is detected", test_repairing_within_a_group_is_detected},

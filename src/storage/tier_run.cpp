@@ -157,6 +157,21 @@ StorageTier::StorageTier(ExecutionContext& context, const TierOptions& options, 
     }
 }
 
+std::size_t StorageTier::retained_bytes(const Schema& schema, std::size_t path_length) noexcept {
+    // The shared allocation includes its control block and allocator, and the wire layout has a separate allocation.
+    return DiskQuota::entry_memory_bound() + path_charge_bytes(path_length) + sizeof(TierRunState) +
+           schema.column_count() * sizeof(WireColumn) + 3 * allocation_slack_bytes;
+}
+
+std::size_t StorageTier::writer_bytes(const Schema& schema, std::size_t path_length) noexcept {
+    return retained_bytes(schema, path_length) + sizeof(TierRunWriter) + allocation_slack_bytes +
+           RunWriter::metadata_bytes(schema, path_length);
+}
+
+std::size_t StorageTier::reader_pin_bytes() noexcept {
+    return sizeof(TierRunReader) + 2 * allocation_slack_bytes;
+}
+
 std::unique_ptr<TierRunWriter> StorageTier::try_write(const Schema& schema, std::uint64_t ceiling, std::size_t buffer_bytes) {
     if (!buffer_bytes || ceiling < RunFileSize{schema}.bytes()) {
         throw std::invalid_argument("Tier writer requires a buffer and space for its header and footer");
