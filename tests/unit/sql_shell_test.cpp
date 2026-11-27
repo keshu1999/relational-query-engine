@@ -305,6 +305,49 @@ void test_shell_commands() {
                   "a malformed .memory was accepted");
 }
 
+void test_clear_screen() {
+    rqe::test::TemporaryDirectory directory;
+    require_output(run(directory.path(), "CREATE DATABASE d;"), "Database d created.\n", "database setup failed");
+    const auto script = directory.path() / "clear.sql";
+    write(script, ".clear\nSELECT 42 AS answer;\n");
+    for (const bool terminal : {true, false}) {
+        rqe::sql::ShellOptions options;
+        options.session.data_root = directory.path() / "data";
+        options.interactive = true;
+        options.can_clear_screen = terminal;
+        std::istringstream in{"USE d;\n.mode csv\n.clear\n.read " + quoted(script) + "\n.quit\n"};
+        std::ostringstream out, err;
+        require(rqe::sql::run_shell(options, in, out, err) == 0 && err.str().empty(), ".clear command failed");
+        const std::string clear = "\x1b[2J\x1b[H";
+        require(out.str().ends_with("rqe(d)> " + (terminal ? clear : "") + "rqe(d)> answer\n42\nrqe(d)> "),
+                ".clear did not preserve the prompt and CSV mode or emitted terminal controls in script output");
+    }
+}
+
+void test_interactive_command_errors() {
+    rqe::test::TemporaryDirectory directory;
+    const auto script = directory.path() / "bad.sql";
+    write(script, ".memory invalid\nSELECT 'script continued';\n");
+    const std::string commands = ".tables\n.mode csv\n.read " + quoted(script) +
+                                 "\nSELECT 42 AS answer;\n.quit\n";
+
+    rqe::sql::ShellOptions options;
+    options.session.data_root = directory.path() / "data";
+    options.interactive = true;
+    std::istringstream in{commands};
+    std::ostringstream out, err;
+    require(rqe::sql::run_shell(options, in, out, err) == 0, "interactive .quit returned an error");
+    require(err.str().find("no database selected") != std::string::npos &&
+            err.str().find(".memory needs a positive number") != std::string::npos,
+            "the shell did not report both command errors");
+    require(out.str().find("answer\n42\n") != std::string::npos, "command error ended the interactive session");
+    require(out.str().find("script continued") == std::string::npos, ".read continued past a failing command");
+
+    const auto batch = run(directory.path(), commands);
+    require_error(batch, "no database selected", "batch input continued past .tables");
+    require(batch.out.empty(), "batch input executed commands after the error");
+}
+
 void test_expressions_and_null_logic() {
     rqe::test::TemporaryDirectory directory;
     require_output(run(directory.path(), ".mode csv\n"
@@ -719,6 +762,8 @@ void test_stats_format() {
                      "  Hash join 1  10 probe and 4 build rows, 8 partitions, 2 spilled with 6 rows, 1 later pass, deepest 1\n",
             ("the plain measurements were laid out wrongly:\n" + plain).c_str());
     const std::string colored = rqe::sql::format_stats(report, true);
+    require(colored.find("\x1b[35mTime         \x1b[0m\x1b[35m1.5 ms\x1b[0m") != std::string::npos,
+            "the timing label or value lacked its terminal color");
     require(colored.find("\x1b[36mRows         \x1b[0m") != std::string::npos && colored.find("\x1b[33mspilled 2 runs\x1b[0m") != std::string::npos &&
                 colored.find("\x1b[32m(50%)\x1b[0m") != std::string::npos,
             "the colored measurements lacked their colors");
@@ -734,6 +779,8 @@ int main() {
         {"loading and appending", test_loading_and_appending},
         {"small budgets and conveniences", test_small_budgets_and_conveniences},
         {"shell commands", test_shell_commands},
+        {"clear screen", test_clear_screen},
+        {"interactive command errors", test_interactive_command_errors},
         {"expressions and NULL logic", test_expressions_and_null_logic},
         {"errors", test_errors},
         {"output files", test_output_files},

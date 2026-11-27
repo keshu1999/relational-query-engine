@@ -23,6 +23,8 @@ struct ShellOptions {
     bool color = false;
     // Reads interactive lines with editing and history, and without it the shell prints its prompt and reads plain lines.
     LineReader read_line;
+    // The output terminal supports screen clearing and cursor positioning.
+    bool can_clear_screen = false;
 };
 
 // Reads statements ending in ';' and dot-commands such as .help and .tables, runs them, and prints messages and results.

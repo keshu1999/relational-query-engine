@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <iostream>
 #include <memory>
+#include <utility>
 
 #if !defined(_WIN32)
 #include <sys/ioctl.h>
@@ -50,8 +51,16 @@ std::size_t advance(const std::string& text, std::size_t begin, std::size_t coun
 
 }
 
-void LineEditor::start(std::string prompt) {
-    prompt_ = std::move(prompt);
+std::string format_prompt(std::string prompt, bool color) {
+    if (color) {
+        return "\x1b[32m" + prompt + "\x1b[0m";
+    }
+    return prompt;
+}
+
+void LineEditor::start(std::string prompt, bool color) {
+    prompt_width_ = columns_of(prompt, 0, prompt.size());
+    prompt_ = format_prompt(std::move(prompt), color);
     text_.clear();
     cursor_ = 0;
     pending_.clear();
@@ -241,8 +250,7 @@ void LineEditor::remember(const std::string& line) {
 }
 
 std::string LineEditor::render(std::size_t columns) const {
-    const std::size_t prompt_width = columns_of(prompt_, 0, prompt_.size());
-    const std::size_t room = columns > prompt_width + 1 ? columns - prompt_width - 1 : 1;
+    const std::size_t room = columns > prompt_width_ + 1 ? columns - prompt_width_ - 1 : 1;
     const std::size_t before = columns_of(text_, 0, cursor_);
     const std::size_t total = columns_of(text_, 0, text_.size());
     // The visible part starts late enough to show the cursor and ends where the terminal does.
@@ -251,7 +259,7 @@ std::string LineEditor::render(std::size_t columns) const {
     const std::size_t begin = advance(text_, 0, first);
     const std::size_t end = advance(text_, begin, shown);
     std::string out = "\r" + prompt_ + text_.substr(begin, end - begin) + "\x1B[0K\r";
-    const std::size_t column = prompt_width + before - first;
+    const std::size_t column = prompt_width_ + before - first;
     if (column > 0) {
         out += "\x1B[" + std::to_string(column) + "C";
     }
@@ -260,7 +268,7 @@ std::string LineEditor::render(std::size_t columns) const {
 
 #if defined(_WIN32)
 
-LineReader terminal_line_reader() {
+LineReader terminal_line_reader(bool) {
     return {};
 }
 
@@ -324,20 +332,20 @@ std::size_t terminal_columns() {
 
 }
 
-LineReader terminal_line_reader() {
+LineReader terminal_line_reader(bool color) {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         return {};
     }
     auto editor = std::make_shared<LineEditor>();
-    return [editor](const std::string& prompt) -> std::optional<TypedLine> {
+    return [editor, color](const std::string& prompt) -> std::optional<TypedLine> {
         std::cout.flush();
         const RawMode raw;
         if (!raw.active()) {
-            std::cout << prompt << std::flush;
+            std::cout << format_prompt(prompt, color) << std::flush;
             std::string line;
             return std::getline(std::cin, line) ? std::optional<TypedLine>{TypedLine{line, false}} : std::nullopt;
         }
-        editor->start(prompt);
+        editor->start(prompt, color);
         put(editor->render(terminal_columns()));
         while (true) {
             unsigned char byte = 0;

@@ -16,6 +16,7 @@ constexpr std::string_view dim = "\x1b[2m";
 constexpr std::string_view green = "\x1b[32m";
 constexpr std::string_view yellow = "\x1b[33m";
 constexpr std::string_view cyan = "\x1b[36m";
+constexpr std::string_view magenta = "\x1b[35m";
 constexpr std::string_view reset = "\x1b[0m";
 
 // A whole number with a comma between each group of three digits.
@@ -63,10 +64,10 @@ public:
     }
 
     // One line with its label padded to a common width, so every value starts in the same column.
-    void line(std::string_view label, const std::string& value) {
+    void line(std::string_view label, const std::string& value, std::string_view label_color = cyan) {
         std::string padded{label};
         padded.resize(std::max<std::size_t>(padded.size() + 1, 13), ' ');
-        text_ += "  " + paint(padded, cyan) + value + "\n";
+        text_ += "  " + paint(padded, label_color) + value + "\n";
     }
 
     void title(std::string_view text) {
@@ -145,7 +146,7 @@ std::string format_stats(const StatsReport& report, bool color) {
     const ExecutionStats& stats = report.stats.execution;
     Writer out{color};
     out.title("Stats");
-    out.line("Time", out.paint(fixed(report.milliseconds, 1) + " ms", bold));
+    out.line("Time", out.paint(fixed(report.milliseconds, 1) + " ms", magenta), magenta);
     std::string rows = grouped(stats.rows_scanned) + " scanned";
     if (report.rows_returned) {
         rows += ", " + grouped(*report.rows_returned) + " returned";
