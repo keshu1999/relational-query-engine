@@ -223,6 +223,114 @@ void test_grouped_runs() {
     });
 }
 
+struct MergeOutcome {
+    std::uint64_t merges = 0, ssd_written = 0, hdd_written = 0;
+    std::string error;
+};
+
+// Sorts with intermediate merges, checking every row, each tier's peak against its capacity, and that no file stays behind.
+MergeOutcome merge_sort(const Roots& roots, const Input& input, std::uint64_t ssd, std::uint64_t hdd) {
+    MergeOutcome outcome;
+    ExecutionContext c{roots.options(ssd, hdd, 16384)};
+    try {
+        c.run_with_checked_storage([&] {
+            auto it = input.open(c);
+            input.drain(*it);
+            outcome.merges = c.stats().sort_metrics.back().intermediate_merge_count;
+            it->close();
+        });
+    } catch (const std::length_error& error) {
+        outcome.error = error.what();
+    }
+    auto& tiers = c.storage_tiers();
+    outcome.ssd_written = tiers.ssd().transfers().bytes_written;
+    outcome.hdd_written = tiers.hdd().transfers().bytes_written;
+    require(tiers.ssd().quota().peak_bytes() <= ssd && tiers.hdd().quota().peak_bytes() <= hdd, "a tier went over its capacity");
+    require(!disk_bytes(roots.ssd) && !disk_bytes(roots.hdd) && !disk_bytes(roots.legacy), "intermediate merges leaked files");
+    return outcome;
+}
+
+// Intermediate merges reserve their output beside their live inputs, on SSD while it fits and on HDD after.
+void test_intermediate_merges() {
+    Roots roots;
+    const Input input{3000};
+    const auto ample = merge_sort(roots, input, 4000000, 4000000);
+    require(ample.error.empty() && ample.merges > 0 && ample.ssd_written > 0 && !ample.hdd_written,
+            "ample tiers did not merge on SSD alone");
+    // Presorted input forms chains, which a window inside one chain must keep, and falling input reads them in reverse.
+    for (const Shape shape : {Shape::Rising, Shape::Falling}) {
+        const auto chained = merge_sort(roots, Input{3000, shape}, 4000000, 4000000);
+        require(chained.error.empty(), ("a presorted tiered sort failed: " + chained.error).c_str());
+    }
+    std::uint64_t ssd_peak = 0;
+    {
+        ExecutionContext c{roots.options(4000000, 4000000, 16384)};
+        c.run_with_checked_storage([&] {
+            auto it = input.open(c);
+            input.drain(*it);
+            it->close();
+        });
+        ssd_peak = c.storage_tiers().ssd().quota().peak_bytes();
+    }
+    const auto mixed = merge_sort(roots, input, ssd_peak / 2, 4000000);
+    require(mixed.error.empty() && mixed.merges > 0 && mixed.ssd_written > 0 && mixed.hdd_written > 0,
+            "an SSD too small for every run did not merge across both tiers");
+    // On HDD alone every capacity either sorts correctly or names the quota that stopped it, and some stop at a merge.
+    bool sorted = false, stopped = false;
+    for (const std::uint64_t cap : {ssd_peak, ssd_peak - 1, ssd_peak / 2, ssd_peak / 4, ssd_peak / 8}) {
+        const auto outcome = merge_sort(roots, input, 0, cap);
+        require(!outcome.ssd_written, "a disabled SSD was written");
+        if (outcome.error.empty()) {
+            sorted = true;
+        } else {
+            require(outcome.error.find("Sort intermediate merge requires") != std::string::npos ||
+                        outcome.error.find("Sort run requires") != std::string::npos,
+                    ("a full HDD failed for another reason: " + outcome.error).c_str());
+            stopped = stopped || outcome.error.find("Sort intermediate merge requires") != std::string::npos;
+        }
+    }
+    require(sorted && stopped, "the HDD sweep never sorted or never ran out of room for a merge");
+}
+
+// Grouped partials combine across intermediate merges on the tiers and still give each group's count and extremes.
+void test_grouped_merges() {
+    Roots roots;
+    const Schema fields{{{"g", DataType::Int64}, {"text", DataType::String, true}}};
+    const auto grouping = Grouping::aggregate({Aggregate::count_rows("n"), Aggregate::min(1, "lo"), Aggregate::max(1, "hi")});
+    struct Expected { std::int64_t count = 0; std::optional<std::string> lo, hi; };
+    std::vector<Row> rows;
+    std::map<int, Expected> groups;
+    for (int i = 0; i < 6000; ++i) {
+        const int g = (i * 71) % 1500;
+        auto& e = groups[g];
+        ++e.count;
+        auto value = Value::null(DataType::String);
+        if (i % 7) {
+            const std::string label = std::to_string(i % 41) + std::string(i % 23, 'a');
+            value = Value{label};
+            if (!e.lo || label < *e.lo) e.lo = label;
+            if (!e.hi || label > *e.hi) e.hi = label;
+        }
+        rows.push_back(Row{{Value{g}, std::move(value)}});
+    }
+    SortPlan plan{std::make_unique<ScanPlan>(fields, std::move(rows)), key, grouping};
+    ExecutionContext c{roots.options(4000000, 4000000, 16384)};
+    c.run_with_checked_storage([&] {
+        auto it = plan.make_iterator(c);
+        it->open();
+        require(c.stats().sort_metrics.back().intermediate_merge_count > 0, "grouped fixture did not merge before its final merge");
+        Row out;
+        for (const auto& [g, e] : groups) {
+            require(it->next(out), "missing group");
+            check_row(out, Row{{Value{g}, Value{e.count}, e.lo ? Value{*e.lo} : Value::null(DataType::String),
+                                e.hi ? Value{*e.hi} : Value::null(DataType::String)}});
+        }
+        require(!it->next(out), "extra output group");
+        it->close();
+    });
+    require(!disk_bytes(roots.ssd) && !disk_bytes(roots.hdd) && !disk_bytes(roots.legacy), "grouped merges leaked files");
+}
+
 void test_pressure() {
     Roots roots;
     Input input{120};
@@ -291,11 +399,14 @@ void test_scope_and_failures() {
         full.run_with_checked_storage([&] { (void)large.open(full); });
     }, "SSD available 1, HDD available 1", "required spill ignored finite quotas");
     require(full.stats().sort_metrics.empty() && !full.stats().bytes_written, "refused spill wrote bytes or published metrics");
-    ExecutionContext guarded{roots.options(2000000,2000000,16384)};
-    require_throws_with<std::runtime_error>([&] {
-        guarded.run_with_checked_storage([&] { (void)large.open(guarded); });
-    }, "requires an intermediate merge", "tiered sort silently used legacy intermediate storage");
-    require(!disk_bytes(roots.legacy) && !disk_bytes(roots.ssd) && !disk_bytes(roots.hdd), "failed sort leaked files");
+    ExecutionContext merged{roots.options(2000000,2000000,16384)};
+    merged.run_with_checked_storage([&] {
+        auto it = large.open(merged);
+        large.drain(*it);
+        require(merged.stats().sort_metrics.back().intermediate_merge_count > 0, "tiered sort did not merge runs before its final merge");
+        it->close();
+    });
+    require(!disk_bytes(roots.legacy) && !disk_bytes(roots.ssd) && !disk_bytes(roots.hdd), "merged sort leaked files");
 
     Input rows{60};
     std::uint64_t one_tail = 0;
@@ -422,6 +533,8 @@ int main() {
     return rqe::test::run_tests({
         {"initial placement, stable rows and chains", test_placement},
         {"grouped initial runs", test_grouped_runs},
+        {"intermediate merges across tiers", test_intermediate_merges},
+        {"grouped intermediate merges", test_grouped_merges},
         {"pressure tails, refusal and net RAM", test_pressure},
         {"execution scope and failure cleanup", test_scope_and_failures},
         {"failed tail preparation", test_failed_tail_preparation},

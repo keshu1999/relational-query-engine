@@ -1037,21 +1037,60 @@ private:
 
     void merge_window(std::size_t begin, std::size_t width, std::size_t io_buffer_bytes) {
         if constexpr (std::is_same_v<Run, TierSortRun>) {
-            throw std::runtime_error("Tiered Sort requires an intermediate merge");
+            merge_tier_window(begin, width, io_buffer_bytes);
         } else {
-            merge_legacy_window(begin, width, io_buffer_bytes);
+            const bool one_chain = chain_window(begin, width);
+            auto file = TempRunFile::create(context_.options().temporary_directory);
+            auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
+            RunWriter writer(file, schema_, context_, io_buffer_bytes);
+            merge_rows(writer, begin, width, io_buffer_bytes, one_chain);
+            install_merged(RunDescriptor{std::move(file), writer.finish(), std::move(charge)}, begin, width, one_chain);
         }
     }
 
-    void merge_legacy_window(std::size_t begin, std::size_t width, std::size_t io_buffer_bytes) {
-        // A window inside one chain merges into a run with the same ends, so the chain survives.
-        // Otherwise the merged run's ends are unknown, and the chains around it are cut.
-        const bool one_chain = width > 1 && std::all_of(runs_.begin() + static_cast<std::ptrdiff_t>(begin + 1),
-                                                        runs_.begin() + static_cast<std::ptrdiff_t>(begin + width),
-                                                        [](const Run& run) { return run.link != RunLink::None; });
-        auto file = TempRunFile::create(context_.options().temporary_directory);
-        auto charge = context_.memory().reserve(path_charge_bytes(file.path().native().size()));
-        RunWriter writer(file, schema_, context_, io_buffer_bytes);
+    // A window inside one chain merges into a run with the same ends, so the chain survives.
+    // Otherwise the merged run's ends are unknown, and the chains around it are cut.
+    [[nodiscard]] bool chain_window(std::size_t begin, std::size_t width) const {
+        return width > 1 && std::all_of(runs_.begin() + static_cast<std::ptrdiff_t>(begin + 1),
+                                        runs_.begin() + static_cast<std::ptrdiff_t>(begin + width),
+                                        [](const Run& run) { return run.link != RunLink::None; });
+    }
+
+    // The output of merging a window, which is exact for plain merging and an upper bound when groups combine.
+    [[nodiscard]] std::uint64_t window_bytes(std::size_t begin, std::size_t width) const {
+        RunFileSize size{schema_};
+        for (std::size_t i = begin; i < begin + width; i++) {
+            size.add_run(runs_[i].info);
+        }
+        return size.bytes();
+    }
+
+    // The output is reserved while every input stays charged, on SSD if it fits and otherwise on HDD.
+    // A narrower window was measured not to help when neither fits, since the last merges hold most of the data, so the sort stops.
+    // The output is published before its inputs go, and each input is removed before the list shifts, so no move deletes a file.
+    void merge_tier_window(std::size_t begin, std::size_t width, std::size_t io_buffer_bytes) {
+        auto& tiers = context_.storage_tiers();
+        const auto bytes = window_bytes(begin, width);
+        for (auto* tier : {&tiers.ssd(), &tiers.hdd()}) {
+            if (auto writer = tier->try_write(schema_, bytes, io_buffer_bytes)) {
+                const bool one_chain = chain_window(begin, width);
+                merge_rows(*writer, begin, width, io_buffer_bytes, one_chain);
+                TierSortRun merged{writer->finish()};
+                for (std::size_t i = begin; i < begin + width; i++) {
+                    runs_[i].file.remove();
+                }
+                install_merged(std::move(merged), begin, width, one_chain);
+                return;
+            }
+        }
+        throw std::length_error("Sort intermediate merge requires " + std::to_string(bytes) +
+                                " disk bytes beside its inputs; SSD available " +
+                                std::to_string(tiers.ssd().quota().available_bytes()) + ", HDD available " +
+                                std::to_string(tiers.hdd().quota().available_bytes()));
+    }
+
+    template <class Writer>
+    void merge_rows(Writer& writer, std::size_t begin, std::size_t width, std::size_t io_buffer_bytes, bool one_chain) {
         {
             std::size_t buffer = io_buffer_bytes;
             const auto read_ahead = plan_read_ahead(one_chain ? 1 : width, buffer);
@@ -1104,7 +1143,10 @@ private:
                 record_read_ahead(metrics_, *read_ahead);
             }
         }
-        RunDescriptor merged{std::move(file), writer.finish(), std::move(charge)};
+    }
+
+    // Replaces the window's runs with the merged one, after the merge has finished and published it.
+    void install_merged(Run merged, std::size_t begin, std::size_t width, bool one_chain) {
         metrics_.record_intermediate_merge({width, {merged.info.row_count, merged.info.encoded_bytes}});
         // One chain's merged run starts and ends with the window's own end rows, so its joint offset carries over.
         merged.link = one_chain ? runs_[begin].link : RunLink::None;
@@ -1123,7 +1165,8 @@ private:
     }
 
     // A combined group can outgrow every input row, so later merge planning must see its size.
-    void append_merged(RunWriter& writer, const Row& row, std::size_t offset) {
+    template <class Writer>
+    void append_merged(Writer& writer, const Row& row, std::size_t offset) {
         if (reducer_->mode() == Grouping::Mode::Aggregate) {
             largest_encoded_ = std::max(largest_encoded_, RowCodec::encoded_size(row, schema_));
         }
