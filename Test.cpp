@@ -26,8 +26,10 @@
 #include "rqe/storage/result_writer.hpp"
 #include "rqe/storage/run_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
+#include "rqe/storage/tier_run.hpp"
 
 #include <algorithm>
+#include <random>
 #include <array>
 #include <bit>
 #include <charconv>
@@ -128,6 +130,8 @@ void print_usage(std::ostream& output) {
            << "       Test.exe sort-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded]\n"
            << "       Test.exe read-ahead-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single|compound] [uncoded]\n"
            << "                [uncached] [ssd|hdd]\n"
+           << "       Test.exe sort-tiers ROWS MEMORY_BYTES [--ssd-bytes N] [--hdd-bytes N]\n"
+           << "                [--ssd-dir DIR --hdd-dir DIR] [--model] [--require-both-tiers]\n"
            << "       Test.exe run --input FILE --schema SPEC [--where CONDITION] [OPERATION]\n"
            << "                    [--select COLUMNS] [--memory BYTES] [--output FILE] [--stats]\n"
            << "                    [--no-header] [--no-witness] [--no-offset-coding] [--no-cache-runs]\n"
@@ -157,6 +161,10 @@ void print_usage(std::ostream& output) {
            << "and merge read-ahead, and ssd or hdd makes run files wait as the device in\n"
            << "MemHierarchy.h would. sort-bench times one sort with and without cache-sized\n"
            << "runs, and read-ahead-bench with and without read-ahead.\n"
+           << "sort-tiers puts Sort's runs on an SSD tier until it is full and then on an HDD\n"
+           << "tier, in two directories of its own unless --ssd-dir and --hdd-dir are given.\n"
+           << "Capacities default to SSD_SIZE and HDD_SIZE, where 0 disables the SSD and leaves\n"
+           << "the HDD unlimited, and --model makes each tier wait as its device would.\n"
            << "Queries 1-4 read students, enrollment and courses; queries 5-6 read\n"
            << "T(A INT64, B STRING). Every operator in a query runs between witnesses.\n"
            << "Without ROWS a query runs its fixture and verifies the printed rows;\n"
@@ -571,6 +579,15 @@ struct SortOutcome {
     std::uint64_t bytes_read = 0;
     std::uint64_t bytes_written = 0;
     std::size_t peak_bytes = 0;
+    // What each storage tier carried in a tiered sort, SSD first, and what it still held once the sort closed.
+    struct Tier {
+        std::filesystem::path root;
+        std::uint64_t bytes_written = 0;
+        std::uint64_t bytes_read = 0;
+        std::uint64_t peak_bytes = 0;
+        std::uint64_t final_bytes = 0;
+    };
+    std::array<Tier, 2> tiers{};
 };
 
 // The device parameters in MemHierarchy.h for ssd or hdd, and none for any other name.
@@ -585,8 +602,10 @@ void apply_device(rqe::ExecutionOptions& options, std::string_view device) {
 }
 
 // Runs one witnessed sort of rows under the arguments' settings and independently checks key order and, among tied keys, the order seq requires.
-SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool witnessed = true) {
+SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool witnessed = true,
+                      const std::optional<rqe::StorageTierOptions>& tiers = std::nullopt) {
     auto execution_options = rqe::project::make_execution_options(arguments.memory_bytes);
+    execution_options.storage_tiers = tiers;
     execution_options.offset_value_coding = arguments.coding;
     if (!arguments.cached) {
         execution_options.cache_bytes = 0;
@@ -624,8 +643,145 @@ SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool w
         throw std::runtime_error("Sort output has the wrong number of rows");
     }
     const auto& stats = context.stats();
-    return {stats.sort_metrics.back(), emitted, stats.row_comparisons, stats.key_column_comparisons,
-            stats.offset_decided_comparisons, stats.bytes_read, stats.bytes_written, context.memory().peak_bytes()};
+    SortOutcome outcome{stats.sort_metrics.back(), emitted, stats.row_comparisons, stats.key_column_comparisons,
+                        stats.offset_decided_comparisons, stats.bytes_read, stats.bytes_written, context.memory().peak_bytes()};
+    if (tiers) {
+        auto& storage = context.storage_tiers();
+        const rqe::StorageTier* sides[] = {&storage.ssd(), &storage.hdd()};
+        for (std::size_t i = 0; i < 2; i++) {
+            outcome.tiers[i] = {sides[i]->root(), sides[i]->transfers().bytes_written, sides[i]->transfers().bytes_read,
+                                sides[i]->quota().peak_bytes(), sides[i]->quota().live_bytes()};
+        }
+    }
+    return outcome;
+}
+
+double comparison_ratio(const SortOutcome& outcome);
+
+struct TierSortArguments {
+    SortArguments sort;
+    std::uint64_t ssd_bytes = SSD_SIZE;
+    std::uint64_t hdd_bytes = HDD_SIZE;
+    std::optional<std::filesystem::path> ssd_dir;
+    std::optional<std::filesystem::path> hdd_dir;
+    bool model = false;
+    bool require_both = false;
+};
+
+TierSortArguments parse_sort_tiers_arguments(int argc, char* argv[]) {
+    if (argc < 4) {
+        throw std::invalid_argument("sort-tiers takes ROWS and MEMORY_BYTES, then its options");
+    }
+    TierSortArguments arguments;
+    arguments.sort.rows = parse_rows(argv[2]);
+    arguments.sort.memory_bytes = parse_memory(argv[3], "MEMORY_BYTES");
+    for (int i = 4; i < argc; i++) {
+        const std::string_view flag = argv[i];
+        const auto value = [&]() -> std::string_view {
+            if (i + 1 >= argc) {
+                throw std::invalid_argument(std::string{flag} + " needs a value");
+            }
+            return argv[++i];
+        };
+        const auto bytes = [&] {
+            const auto text = value();
+            const auto number = parse_number(text);
+            if (!number) {
+                throw std::invalid_argument(std::string{flag} + " needs a byte count, not '" + std::string{text} + "'");
+            }
+            return *number;
+        };
+        if (flag == "--ssd-bytes") {
+            arguments.ssd_bytes = bytes();
+        } else if (flag == "--hdd-bytes") {
+            arguments.hdd_bytes = bytes();
+        } else if (flag == "--ssd-dir") {
+            arguments.ssd_dir = std::filesystem::path{value()};
+        } else if (flag == "--hdd-dir") {
+            arguments.hdd_dir = std::filesystem::path{value()};
+        } else if (flag == "--model") {
+            arguments.model = true;
+        } else if (flag == "--require-both-tiers") {
+            arguments.require_both = true;
+        } else {
+            throw std::invalid_argument("unknown sort-tiers option '" + std::string{flag} + "'");
+        }
+    }
+    if (arguments.ssd_dir.has_value() != arguments.hdd_dir.has_value()) {
+        throw std::invalid_argument("--ssd-dir and --hdd-dir go together");
+    }
+    return arguments;
+}
+
+// Sorts generated rows with its runs on an SSD and an HDD tier, then checks each tier against its capacity and that both end empty.
+// Without directories it makes two under the temporary directory and removes them afterwards, so the demo runs on one drive.
+// With --require-both-tiers, as make sort-tiers runs it, both tiers must have been written and read.
+void run_sort_tiers(const TierSortArguments& arguments) {
+    namespace fs = std::filesystem;
+    std::optional<fs::path> owned;
+    fs::path ssd_dir = arguments.ssd_dir.value_or(fs::path{});
+    fs::path hdd_dir = arguments.hdd_dir.value_or(fs::path{});
+    if (!arguments.ssd_dir) {
+        owned = fs::temp_directory_path() / ("rqe-tiers-" + std::to_string(std::random_device{}()));
+        ssd_dir = *owned / "ssd";
+        hdd_dir = *owned / "hdd";
+        fs::create_directories(ssd_dir);
+        fs::create_directories(hdd_dir);
+    }
+    struct Owned {
+        std::optional<fs::path>& path;
+        ~Owned() {
+            if (path) {
+                std::error_code ignored;
+                fs::remove_all(*path, ignored);
+            }
+        }
+    } cleanup{owned};
+    const bool model = arguments.model;
+    const rqe::StorageTierOptions tiers{{ssd_dir, arguments.ssd_bytes, SSD_PAGE_SIZE, model ? SSD_LATENCY : 0, model ? SSD_BANDWIDTH : 0},
+                                        {hdd_dir, arguments.hdd_bytes, HDD_PAGE_SIZE, model ? HDD_LATENCY : 0, model ? HDD_BANDWIDTH : 0}};
+    const auto outcome = sort_once(arguments.sort, arguments.sort.rows, true, tiers);
+    const auto& ssd = outcome.tiers[0];
+    const auto& hdd = outcome.tiers[1];
+    if ((arguments.ssd_bytes && ssd.peak_bytes > arguments.ssd_bytes) || (arguments.hdd_bytes && hdd.peak_bytes > arguments.hdd_bytes)) {
+        throw std::runtime_error("A storage tier held more than its capacity");
+    }
+    if (!arguments.ssd_bytes && (ssd.bytes_written || ssd.bytes_read)) {
+        throw std::runtime_error("A disabled SSD tier carried run bytes");
+    }
+    if (ssd.final_bytes || hdd.final_bytes) {
+        throw std::runtime_error("A storage tier still held run files after the sort");
+    }
+    const bool mixed = ssd.bytes_read > 0 && hdd.bytes_read > 0;
+    if (arguments.require_both && (!ssd.bytes_written || !hdd.bytes_written || !mixed)) {
+        throw std::runtime_error("The runs did not use both tiers, so the SSD capacity is too large or the input too small");
+    }
+    std::ostringstream report;
+    report << "mode=sort-tiers\n"
+           << "rows=" << arguments.sort.rows << '\n'
+           << "memory_bytes=" << arguments.sort.memory_bytes << '\n'
+           << "roots=" << (owned ? "demo directories, removed afterwards" : "given") << '\n'
+           << "ssd_root=" << ssd.root.string() << '\n'
+           << "ssd_capacity_bytes=" << arguments.ssd_bytes << (arguments.ssd_bytes ? "" : " (disabled)") << '\n'
+           << "hdd_root=" << hdd.root.string() << '\n'
+           << "hdd_capacity_bytes=" << arguments.hdd_bytes << (arguments.hdd_bytes ? "" : " (unlimited)") << '\n'
+           << "modeled_io=" << (model ? "on" : "off") << '\n'
+           << "rows_output=" << outcome.rows << '\n'
+           << "initial_runs=" << outcome.metrics.initial_run_count << '\n'
+           << "intermediate_merges=" << outcome.metrics.intermediate_merge_count << '\n'
+           << "final_fan_in=" << outcome.metrics.final_fan_in << '\n'
+           << "row_comparisons=" << outcome.comparisons << '\n'
+           << "comparisons_per_log2_factorial=" << comparison_ratio(outcome) << '\n';
+    for (const auto& [name, tier] : {std::pair{"ssd", &ssd}, std::pair{"hdd", &hdd}}) {
+        report << name << "_bytes_written=" << tier->bytes_written << '\n'
+               << name << "_bytes_read=" << tier->bytes_read << '\n'
+               << name << "_peak_bytes=" << tier->peak_bytes << '\n'
+               << name << "_final_bytes=" << tier->final_bytes << '\n';
+    }
+    report << "mixed_tier_merge=" << (mixed ? "yes" : "no") << '\n'
+           << "peak_accounted_bytes=" << outcome.peak_bytes << '\n'
+           << "PASS: sort-tiers\n";
+    emit(std::cout, report.str(), use_color(1));
 }
 
 // Comparisons relative to the log2(N!) lower bound for distinct keys.
@@ -1421,8 +1577,11 @@ int main(int argc, char* argv[]) {
     std::optional<QueryArguments> query_arguments;
     std::optional<SortArguments> sort_arguments;
     std::optional<JoinBenchArguments> join_arguments;
+    std::optional<TierSortArguments> tier_arguments;
     try {
-        if (join_bench) {
+        if (mode == "sort-tiers") {
+            tier_arguments = parse_sort_tiers_arguments(argc, argv);
+        } else if (join_bench) {
             join_arguments = parse_join_bench_arguments(argc, argv);
         } else if (query) {
             query_arguments = parse_query_arguments(mode, argc, argv);
@@ -1439,7 +1598,7 @@ int main(int argc, char* argv[]) {
             }
         } else {
             throw std::invalid_argument("unknown command '" + std::string{mode} +
-                                        "' (commands: scan, sort, sort-sweep, sort-bench, read-ahead-bench, join-bench, witness, run, "
+                                        "' (commands: scan, sort, sort-sweep, sort-bench, read-ahead-bench, sort-tiers, join-bench, witness, run, "
                                         "file-demo, file-sort, query-1 to query-6)");
         }
     } catch (const std::invalid_argument& error) {
@@ -1458,6 +1617,8 @@ int main(int argc, char* argv[]) {
             run_read_ahead_bench(*sort_arguments);
         } else if (join_bench) {
             run_join_bench(*join_arguments);
+        } else if (tier_arguments) {
+            run_sort_tiers(*tier_arguments);
         } else if (generated_sort) {
             run_sort(*sort_arguments);
         } else if (mode == "file-demo") {

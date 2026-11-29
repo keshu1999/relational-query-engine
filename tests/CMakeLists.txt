@@ -399,6 +399,14 @@ add_test(NAME driver_sql
 )
 set_tests_properties(driver_sql PROPERTIES LABELS "driver;sql")
 
+add_test(NAME driver_tiers
+    COMMAND "${CMAKE_COMMAND}"
+        -DDRIVER=$<TARGET_FILE:rqe_driver>
+        -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/driver-tiers
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_tiers_test.cmake"
+)
+set_tests_properties(driver_tiers PROPERTIES LABELS "driver;sort;storage")
+
 # Random queries checked against SQLite, which needs Python 3 and skips itself when its sqlite3 module is missing or old.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)

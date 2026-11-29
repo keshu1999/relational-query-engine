@@ -49,7 +49,7 @@ ctest --test-dir build --output-on-failure
 | SQL shell, catalog, and DML | Complete | `make sql`, `make demo-sql` | See the [SQL Handbook](SQL_HANDBOOK.md) |
 | `HashJoin`: every join mode on unsorted inputs | Complete | `make demo-hash-joins`, `join-bench` | Rows in no particular order. Set operations use MergeJoin |
 | Adaptive sort, offset-value coding, cache-sized runs, read-ahead | Complete | See [Extra Credit](#extra-credit) | |
-| Merge sort across storage tiers | Not implemented | | |
+| Merge sort across storage tiers | Complete | `make sort-tiers` | Sort's runs fill an SSD tier, then an HDD tier, see [Merge Sort Across Storage Tiers](#merge-sort-across-storage-tiers) |
 
 ### Optimizations
 
@@ -80,11 +80,11 @@ Every feature above runs end to end, with these limits:
 - Offset-value codes stay inside Sort, and cache-sized runs gain only 4 to 10%.
 - Read-ahead hides merge reads, not spill writes, and gains nothing on a cached file system or the modeled HDD.
 - The hash join is slower than the merge join when many rows share each key, and a sort above a witnessed hash join needs at least 64 KiB.
+- Storage tiers hold Sort's runs only, while joins and witnesses spill to the temporary directory, read-ahead stays off for tier runs, and each execution keeps its own tier quotas.
 - The `run` command's conditions have no arithmetic or functions, which the [SQL shell](SQL_HANDBOOK.md) provides.
 
 ### Not Yet Implemented
 
-- Merge sorting across memory, SSD, and HDD tiers
 - Non-equality joins
 - The SQL shell's own limits are listed in the [SQL Handbook](SQL_HANDBOOK.md#rules-and-limits)
 
@@ -98,6 +98,7 @@ Every feature above runs end to end, with these limits:
 | `Test.exe sort-sweep MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [synchronous] [ssd\|hdd] [MAX_ROWS]` | Find the largest in-memory and single-merge inputs and tabulate sorts around both |
 | `Test.exe sort-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded]` | Time a sort with and without cache-sized runs, after a witnessed sort of each |
 | `Test.exe read-ahead-bench ROWS MEMORY_BYTES [DISTRIBUTION] [single\|compound] [uncoded] [uncached] [ssd\|hdd]` | Time a sort with and without merge read-ahead, after witnessed sorts that must compare, read, and write alike |
+| `Test.exe sort-tiers ROWS MEMORY_BYTES [--ssd-bytes N] [--hdd-bytes N] [--ssd-dir DIR --hdd-dir DIR] [--model] [--require-both-tiers]` | Sort generated rows with runs on an SSD tier until it fills and then on an HDD tier, and report each tier's traffic and peak |
 | `Test.exe join-bench ROWS MEMORY_BYTES [KEYS] [MODE]` | Time a hash join and a sort-merge join of two generated tables of `ROWS` rows on `KEYS` distinct keys (default `ROWS`), after witnessed runs of both that must give the same rows |
 | `Test.exe run --input FILE --schema SPEC [options]` | Filter, sort, group, join, or project CSV or run files |
 | `Test.exe query-1` ... `query-4 [ROWS MEMORY_BYTES]` | Run a join example on sample data, or on generated data under a budget |
@@ -200,6 +201,7 @@ In CSV, an empty unquoted field is NULL and `""` is an empty string. Argument er
 | `make sort-coding` | Sort 50,000 duplicate-heavy rows in 1 MiB with and without offset-value coding |
 | `make sort-cache` | Time 200,000 rows in memory with and without cache-sized runs, in Release |
 | `make sort-read-ahead` | Time 300,000 rows in 2 MB with and without read-ahead on the modeled SSD, about 20 seconds in Release |
+| `make sort-tiers` | Sort 20,000 rows in 64 KiB with runs filling a 128 KiB SSD tier and overflowing to an HDD tier, both in demo directories on one drive |
 | `make query-1` ... `make query-6`, `make queries-spill` | Each example query on its sample data. Every query on generated data under budgets where every sort spills |
 | `make demo-run` | Group the example employees CSV by department |
 | `make sql` | Open the SQL shell on databases kept in `rqe-data` |
@@ -381,7 +383,7 @@ ThreadSanitizer (`-fsanitize=thread`) checks the read-ahead thread, except that 
 
 ## Extra Credit
 
-Five of the six extensions are implemented. Offset-value coding, cache-sized runs, and read-ahead are on by default and switch off for comparison. Adaptive sorting is always on. The hash join runs with `--hash` or `HashJoinPlan`. Each has its limits under [Partial](#partial).
+All six extensions are implemented. Offset-value coding, cache-sized runs, and read-ahead are on by default and switch off for comparison. Adaptive sorting is always on. The hash join runs with `--hash` or `HashJoinPlan`. Each has its limits under [Partial](#partial).
 
 Measurements are from macOS with the default temporary directory, timings in Release as medians of five runs, and counts at small budgets shift slightly with the temporary path's length.
 
@@ -392,7 +394,7 @@ Measurements are from macOS with the default temporary directory, timings in Rel
 | [Cache-sized runs in memory](#cache-sized-runs-in-memory) | Implemented |
 | [Asynchronous read-ahead and forecasting](#asynchronous-read-ahead-and-forecasting) | Implemented |
 | [Hash join for unsorted inputs](#hash-join-for-unsorted-inputs) | Implemented |
-| Merge sort across memory, SSD, and HDD tiers | Not implemented |
+| [Merge sort across memory, SSD, and HDD tiers](#merge-sort-across-storage-tiers) | Implemented |
 
 ### Adaptive Sort for Presorted Input
 
@@ -545,6 +547,33 @@ Tests, under `make test-join` and `make test-driver`:
 - `run --hash` matches the merge join in every mode, and in left and full joins with NULL keys at 64 KiB, and five injected join faults each fail several of these tests.
 - 13 kit tests checked against SQLite cover every mode over unsorted 100,000-row tables, see [adapter/README.md](adapter/README.md).
 
+### Merge Sort Across Storage Tiers
+
+With storage tiers configured, Sort keeps rows in memory while they fit, then writes runs to an SSD tier until its capacity is reached, then to an HDD tier. Each tier is a directory with a disk quota, and a run is charged before its first byte is written.
+
+- **Placement:** Initial runs, and the tails that memory pressure moves out, go to SSD when the whole run fits and otherwise to HDD.
+- **Intermediate merges:** Each merged output is reserved while all of its inputs still hold their charge, on SSD if it fits and otherwise on HDD. The output is published before its inputs are removed. When no tier can hold it, the sort stops and names the bytes it needed.
+- **Final merge:** The final merge reads runs from both tiers at once, and stays stable across them.
+- **Cleanup:** Every run file is removed when the sort closes, and a failed removal keeps its charge and is reported.
+- **Demo:** `make sort-tiers` runs `Test.exe sort-tiers 20000 65536 --ssd-bytes 131072 --require-both-tiers` in two directories it makes and removes on one drive. On macOS it forms 139 runs and does 30 intermediate merges, and Linux, with its shorter temporary path, forms 149 and does 32. The SSD peaks at 130,996 of its 131,072 bytes, the HDD carries the rest, and comparisons stay at 1.05 times log2(N!). The command fails unless the output is sorted and stable, no tier exceeds its capacity, both tiers were written and read, and both end empty.
+- **Controls:** `--ssd-bytes 0` disables the SSD, so every run goes to the HDD, and the default 1 GB SSD holds this input alone. `--model` makes each tier wait as its device in `include/MemHierarchy.h` would.
+
+```sh
+make sort-tiers
+./build/Test.exe sort-tiers 20000 65536 --ssd-bytes 0           # HDD only
+./build/Test.exe sort-tiers 20000 65536 --ssd-bytes 131072 --model
+```
+
+**Tests:**
+
+- `tests/integration/tier_sort_test.cpp`:
+  - an SSD capacity one byte below, exactly at, and one byte above a run's size
+  - each tier's ledger against the bytes on disk, and exact read and write counts
+  - presorted chains, grouping through intermediate merges, and memory-pressure tails
+  - an HDD capacity sweep whose exact peak sorts and one byte less stops at a merge
+  - cleanup after success, early exit, failure, and an injected close failure.
+- `driver_tiers` checks the HDD-only and in-memory controls, given directories keeping their own files, the demo check, and argument errors.
+
 ## Troubleshooting
 
 | Message | Cause and fix |
@@ -567,7 +596,7 @@ Tests, under `make test-join` and `make test-driver`:
 
 ## Configuration
 
-- `include/MemHierarchy.h` models a 1 MB cache (`CACHE_SIZE`), 100 MB of memory (`MEMORY_SIZE`), and an SSD and HDD with 256 KiB and 4 MiB transfers, sized to keep latency near 7% and 11% of each. It sets cache-sized runs, the SSD page that caps I/O buffers, and the `ssd` and `hdd` timings, but no storage tiers yet. A header that leaves `SSD_PAGE_SIZE` without a value keeps the 256 KiB default page.
+- `include/MemHierarchy.h` models a 1 MB cache (`CACHE_SIZE`), 100 MB of memory (`MEMORY_SIZE`), and an SSD and HDD with 256 KiB and 4 MiB transfers, sized to keep latency near 7% and 11% of each. It sets cache-sized runs, the SSD page that caps I/O buffers, the `ssd` and `hdd` timings, and the storage tiers' default capacities: `SSD_SIZE` of 1 GB, and `HDD_SIZE` of 0, which leaves the HDD unlimited. A header that leaves `SSD_PAGE_SIZE` without a value keeps the 256 KiB default page.
 - `include/rqe/config/execution_defaults.hpp` sets defaults of 64 MiB of memory, a 1 MiB cache, and a 256 KiB page for contexts made in C++, and each `ExecutionContext` can set its own.
 
 ## Project Layout

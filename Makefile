@@ -8,7 +8,7 @@ JOBS ?= 2
 # The link to the built driver that make leaves in this directory.
 DRIVER_LINK ?= Test.exe
 
-.PHONY: all configure test test-unit test-sort test-grouping test-join test-sql test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-sql sql demo-joins demo-hash-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache sort-read-ahead join-bench queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
+.PHONY: all configure test test-unit test-sort test-grouping test-join test-sql test-witness test-boundaries test-queries test-query-1 test-query-2 test-query-3 test-query-4 test-query-5 test-query-6 test-storage test-driver demo-scan demo-sort demo-witness demo-file-sort demo-run demo-sql sql demo-joins demo-hash-joins demo-set-ops sort-spill sort-sweep sort-sweep-full sort-in-memory sort-distributions sort-coding sort-cache sort-read-ahead sort-tiers join-bench queries-spill query-1 query-2 query-3 query-4 query-5 query-6 clean help
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)"
@@ -103,6 +103,9 @@ sort-cache: configure
 sort-read-ahead: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-read-ahead --parallel "$(JOBS)"
 
+sort-tiers: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-sort-tiers --parallel "$(JOBS)"
+
 join-bench: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config "$(BUILD_TYPE)" --target run-join-bench --parallel "$(JOBS)"
 
@@ -168,6 +171,7 @@ help:
 	  'make sort-coding  Sort 50,000 duplicate-heavy rows in 1 MiB with and without offset-value coding' \
 	  'make sort-cache   Time 200,000 rows sorted in memory with and without cache-sized runs (use BUILD_TYPE=Release)' \
 	  'make sort-read-ahead Time a spilling sort with and without merge read-ahead on the modeled SSD (use BUILD_TYPE=Release)' \
+	  'make sort-tiers   Sort 20,000 rows in 64 KiB with runs filling a 128 KiB SSD tier and overflowing to an HDD tier' \
 	  'make join-bench   Time a hash join and a sort-merge join of 100,000 by 100,000 rows in 4 MB (use BUILD_TYPE=Release)' \
 	  'make sort-spill   Sort 20,000 generated rows under 64 KiB, spilling and merging runs' \
 	  'make sort-sweep   Tabulate sorts around the in-memory and single-merge boundaries at 1 MiB' \

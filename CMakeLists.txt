@@ -213,6 +213,13 @@ add_custom_target(run-sort-cache
     USES_TERMINAL
     VERBATIM
 )
+# Sort's runs fill a 128 KiB SSD tier and overflow to an HDD tier, in demo directories on one drive.
+add_custom_target(run-sort-tiers
+    COMMAND $<TARGET_FILE:rqe_driver> sort-tiers 20000 65536 --ssd-bytes 131072 --require-both-tiers
+    DEPENDS rqe_driver
+    USES_TERMINAL
+    VERBATIM
+)
 add_custom_target(run-sort-read-ahead
     COMMAND $<TARGET_FILE:rqe_driver> read-ahead-bench 300000 2000000 random compound ssd
     DEPENDS rqe_driver
