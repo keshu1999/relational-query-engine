@@ -331,6 +331,25 @@ void test_grouped_merges() {
     require(!disk_bytes(roots.ssd) && !disk_bytes(roots.hdd) && !disk_bytes(roots.legacy), "grouped merges leaked files");
 }
 
+// Sort plans each tier run's memory from estimates, so a budget sweep down to the tiered floor must sort correctly throughout.
+// Below about 8.5 KiB not even a row fits beside a tier writer, and Sort refuses at admission instead.
+void test_budget_sweep() {
+    Roots roots;
+    const Input input{3000};
+    for (const std::size_t ram : {9216u, 10240u, 12288u, 16384u, 24576u, 32768u, 65536u}) {
+        for (const std::uint64_t ssd : {std::uint64_t{4000000}, std::uint64_t{65536}}) {
+            ExecutionContext c{roots.options(ssd, 4000000, ram)};
+            c.run_with_checked_storage([&] {
+                auto it = input.open(c);
+                input.drain(*it);
+                it->close();
+            });
+            require(c.storage_tiers().ssd().quota().peak_bytes() <= ssd, "a budget sweep overfilled the SSD");
+        }
+    }
+    require(!disk_bytes(roots.ssd) && !disk_bytes(roots.hdd) && !disk_bytes(roots.legacy), "the budget sweep leaked files");
+}
+
 void test_pressure() {
     Roots roots;
     Input input{120};
@@ -535,6 +554,7 @@ int main() {
         {"grouped initial runs", test_grouped_runs},
         {"intermediate merges across tiers", test_intermediate_merges},
         {"grouped intermediate merges", test_grouped_merges},
+        {"memory budget sweep", test_budget_sweep},
         {"pressure tails, refusal and net RAM", test_pressure},
         {"execution scope and failure cleanup", test_scope_and_failures},
         {"failed tail preparation", test_failed_tail_preparation},
