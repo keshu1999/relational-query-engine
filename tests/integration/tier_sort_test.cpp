@@ -166,7 +166,8 @@ void test_placement() {
     }
 }
 
-// Interleaved groups occur in multiple initial runs; their last merge streams directly from both tiers.
+// Interleaved groups occur in multiple initial runs.
+// Their last merge streams directly from both tiers.
 void test_grouped_runs() {
     Roots roots;
     const Schema fields{{{"g", DataType::Int64}, {"text", DataType::String, true}}};
