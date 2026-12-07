@@ -351,7 +351,8 @@ void test_interactive_command_errors() {
 void test_expressions_and_null_logic() {
     rqe::test::TemporaryDirectory directory;
     require_output(run(directory.path(), ".mode csv\n"
-                                         "SELECT NULL AND FALSE, NULL OR TRUE, NOT (NULL = 1) IS NULL, 1 IN (2, NULL), 1 IN (1, NULL), NULL AND TRUE, NULL OR FALSE;\n"
+                                         "SELECT NULL AND FALSE, NULL OR TRUE, NOT (NULL = 1) IS NULL, 1 IN (2, NULL), "
+                                         "1 IN (1, NULL), NULL AND TRUE, NULL OR FALSE;\n"
                                          "SELECT 7 / 2, 7.0 / 2, 7 % 3, 1 / 0, -(-5), 2 + 3 * 4;\n"
                                          "SELECT 'ab' || 'cd', UPPER('x'), LENGTH('four'), COALESCE(NULL, 'y'), NULLIF(3, 3), ABS(-2);\n"
                                          "SELECT 'abc' LIKE 'a%', 'abc' LIKE 'A%', '50%' LIKE '50!%' ESCAPE '!', 3 NOT BETWEEN 1 AND 2;\n"),
