@@ -1196,6 +1196,35 @@ void test_inner_condition_before_outer_join() {
     }
 }
 
+// ORDER BY names and positions refer only to selected columns, so a key that is not selected never captures a later item.
+// The expected rows are SQLite's for the same queries.
+void test_order_by_hidden_keys() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, o1 INTEGER);"
+                                             "INSERT INTO h VALUES (1,0,2),(2,0,1),(3,1,0);");
+    require(setup.code == 0, setup.err.c_str());
+    require_output(run(directory.path(), start + "SELECT id FROM h ORDER BY k, o1;"), "Using database d.\nid\n2\n1\n3\n",
+                   "a real column was sorted by the hidden key of an earlier ORDER BY item");
+    require_output(run(directory.path(), start + "SELECT id FROM h ORDER BY k, o1 LIMIT 1;"), "Using database d.\nid\n2\n",
+                   "LIMIT took the first row of the wrong order");
+    require_error(run(directory.path(), start + "SELECT id FROM h ORDER BY k, 2;"), "ORDER BY position 2 is out of range",
+                  "an ORDER BY position named a hidden sort key");
+    require_output(run(directory.path(), start + "SELECT DISTINCT h.* FROM h ORDER BY h.id DESC;"),
+                   "Using database d.\nid,k,o1\n3,1,0\n2,0,1\n1,0,2\n", "a qualified name did not find a column that h.* selected");
+    require_output(run(directory.path(), start + "SELECT id, k FROM h ORDER BY o1;"), "Using database d.\nid,k\n3,1\n2,0\n1,0\n",
+                   "a key that is not selected did not sort the rows");
+    require_output(run(directory.path(), start + "SELECT id AS x FROM h ORDER BY x DESC;"), "Using database d.\nx\n3\n2\n1\n",
+                   "an alias did not name its column");
+    require_output(run(directory.path(), start + "SELECT id FROM h ORDER BY o1 + k DESC, id;"), "Using database d.\nid\n1\n2\n3\n",
+                   "an expression that is not selected did not sort the rows");
+    // A real column whose name matches the internal name of a hidden key is still the real column.
+    require(run(directory.path(), "USE d; CREATE TABLE q (id INTEGER, k INTEGER, \"(sort key 1)\" INTEGER);"
+                                  "INSERT INTO q VALUES (1,0,2),(2,0,1),(3,1,0);").code == 0, "the quoted table was not set up");
+    require_output(run(directory.path(), start + "SELECT id FROM q ORDER BY k, \"(sort key 1)\";"), "Using database d.\nid\n2\n1\n3\n",
+                   "a column named like a hidden key was captured by it");
+}
+
 void test_chained_hash_joins() {
     rqe::test::TemporaryDirectory directory;
     std::uint64_t state = 3;
@@ -1397,6 +1426,7 @@ int main() {
         {"mixed DISTINCT spilling", test_mixed_distinct_spills},
         {"mixed keys and quantified comparisons", test_mixed_keys_and_quantified},
         {"inner ON condition before an outer join", test_inner_condition_before_outer_join},
+        {"ORDER BY hidden keys", test_order_by_hidden_keys},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},
         {"stats", test_stats},

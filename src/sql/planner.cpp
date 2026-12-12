@@ -13,6 +13,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -1048,6 +1049,9 @@ private:
         std::vector<BoundPtr> expressions;
         std::vector<Column> columns;
         std::vector<const Expr*> sources;
+        // The input column each column h.* selected comes from, so that ORDER BY h.id finds it.
+        // Other selected columns are looked up only when an ORDER BY item needs it, so a wide select pays nothing for this.
+        std::vector<std::optional<std::size_t>> origins;
         for (const auto& item : core.items) {
             if (item.star) {
                 if (!core.from) {
@@ -1062,6 +1066,7 @@ private:
                     expressions.push_back(column_ref(i, (*scope)[i]));
                     columns.emplace_back((*scope)[i].name, (*scope)[i].type, (*scope)[i].nullable);
                     sources.push_back(nullptr);
+                    origins.push_back(i);
                 }
                 if (!any) {
                     throw std::invalid_argument("no table named '" + item.star_table + "' for " + item.star_table + ".*");
@@ -1072,19 +1077,22 @@ private:
             const auto& bound = *expressions.back();
             columns.emplace_back(output_name(item), bound.type, bound.nullable || bound.untyped_null);
             sources.push_back(item.expr.get());
+            origins.push_back(std::nullopt);
         }
         const std::size_t visible = columns.size();
 
         SortKey key;
         if (order) {
             for (const auto& item : *order) {
-                std::optional<std::size_t> index = output_position(*item.expr, columns, sources, scope.get());
+                // Only the visible columns can be named, so a hidden sort key never captures a later item.
+                std::optional<std::size_t> index =
+                    output_position(*item.expr, std::span<const Column>{columns.data(), visible}, sources, origins, scope.get());
                 if (!index) {
                     if (core.distinct) {
                         fail_at(*item.expr, "with SELECT DISTINCT, ORDER BY must name a selected column");
                     }
                     expressions.push_back(bind_expression(*item.expr, *scope, full));
-                    columns.emplace_back("o" + std::to_string(columns.size()), expressions.back()->type, true);
+                    columns.emplace_back("(sort key " + std::to_string(columns.size() - visible + 1) + ")", expressions.back()->type, true);
                     index = columns.size() - 1;
                 }
                 key.push_back(order_column(*index, item));
@@ -1120,19 +1128,34 @@ private:
                          nulls_first ? NullOrder::First : NullOrder::Last};
     }
 
-    // An ORDER BY item names an output column by position, by alias or name, or by repeating its expression.
-    static std::optional<std::size_t> output_position(const Expr& expr, const std::vector<Column>& columns,
-                                                      const std::vector<const Expr*>& sources, const Scope* scope) {
+    // The input column a selected plain column reads, found with one lookup, or nothing for any other expression.
+    // A name the select list bound is never ambiguous here, and one that only the grouping hook could bind is simply not found.
+    static std::optional<std::size_t> origin_of(const Expr& expr, const Scope& scope) {
+        if (expr.kind != ExprKind::Column) {
+            return std::nullopt;
+        }
+        try {
+            return resolve(expr, scope);
+        } catch (const std::invalid_argument&) {
+            return std::nullopt;
+        }
+    }
+
+    // An ORDER BY item names a visible output column by position, by alias or name, or by repeating its expression.
+    // origins holds the input column of each column s.* selected, so s.name finds it, and a selected name is looked up when needed.
+    static std::optional<std::size_t> output_position(const Expr& expr, std::span<const Column> visible,
+                                                      const std::vector<const Expr*>& sources,
+                                                      const std::vector<std::optional<std::size_t>>& origins, const Scope* scope) {
         if (expr.kind == ExprKind::Literal && std::holds_alternative<std::int64_t>(expr.literal)) {
             const auto position = std::get<std::int64_t>(expr.literal);
-            if (position < 1 || static_cast<std::size_t>(position) > columns.size()) {
+            if (position < 1 || static_cast<std::size_t>(position) > visible.size()) {
                 fail_at(expr, "ORDER BY position " + std::to_string(position) + " is out of range");
             }
             return static_cast<std::size_t>(position - 1);
         }
         if (expr.kind == ExprKind::Column && expr.table.empty()) {
-            for (std::size_t i = 0; i < columns.size(); i++) {
-                if (lower_case(columns[i].name) == lower_case(expr.name)) {
+            for (std::size_t i = 0; i < visible.size(); i++) {
+                if (lower_case(visible[i].name) == lower_case(expr.name)) {
                     return i;
                 }
             }
@@ -1143,12 +1166,11 @@ private:
                 return i;
             }
         }
-        // A column written another way, such as s.name for a selected name, is the same output column.
         if (scope && expr.kind == ExprKind::Column && resolves(expr, *scope)) {
-            const auto wanted = resolve(expr, *scope);
-            for (std::size_t i = 0; i < sources.size(); i++) {
-                if (sources[i] && sources[i]->kind == ExprKind::Column && resolves(*sources[i], *scope) &&
-                    resolve(*sources[i], *scope) == wanted) {
+            const std::optional<std::size_t> wanted = resolve(expr, *scope);
+            for (std::size_t i = 0; i < origins.size(); i++) {
+                const std::optional<std::size_t> origin = origins[i] ? origins[i] : sources[i] ? origin_of(*sources[i], *scope) : std::nullopt;
+                if (wanted && origin && *origin == *wanted) {
                     return i;
                 }
             }
@@ -1231,8 +1253,9 @@ private:
         }
         SortKey key;
         const std::vector<const Expr*> sources(columns.size(), nullptr);
+        const std::vector<std::optional<std::size_t>> origins(columns.size());
         for (const auto& item : order) {
-            const auto index = output_position(*item.expr, columns, sources, nullptr);
+            const auto index = output_position(*item.expr, columns, sources, origins, nullptr);
             if (!index) {
                 fail_at(*item.expr, "ORDER BY after a set operation must name an output column or position");
             }
