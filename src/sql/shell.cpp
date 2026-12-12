@@ -1,4 +1,5 @@
 #include "rqe/sql/shell.hpp"
+#include "rqe/sql/checked_file.hpp"
 #include "rqe/sql/expression.hpp"
 #include "rqe/sql/parser.hpp"
 #include "rqe/storage/csv.hpp"
@@ -7,6 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -85,6 +87,49 @@ std::vector<std::string> words(const std::string& text) {
 
 enum class Mode { Table, Csv, Tsv };
 
+// A stream buffer that writes straight to a C file, so a file created exclusively is written through that same handle.
+// A short write makes the stream bad, and a failed flush makes its flush fail.
+class FileWriteBuffer final : public std::streambuf {
+public:
+    FileWriteBuffer() = default;
+    FileWriteBuffer(const FileWriteBuffer&) = delete;
+    FileWriteBuffer& operator=(const FileWriteBuffer&) = delete;
+    ~FileWriteBuffer() override {
+        if (file_) {
+            std::fclose(file_);
+        }
+    }
+
+    void attach(std::FILE* file) noexcept {
+        file_ = file;
+    }
+
+protected:
+    int_type overflow(int_type c) override {
+        if (traits_type::eq_int_type(c, traits_type::eof())) {
+            return traits_type::not_eof(c);
+        }
+        return std::fputc(c, file_) == EOF ? traits_type::eof() : c;
+    }
+
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        return static_cast<std::streamsize>(std::fwrite(data, 1, static_cast<std::size_t>(size), file_));
+    }
+
+    int sync() override {
+        return std::fflush(file_) == 0 ? 0 : -1;
+    }
+
+private:
+    std::FILE* file_ = nullptr;
+};
+
+// The file that .output sends results to, with the stream that writes it.
+struct OutputFile {
+    FileWriteBuffer buffer;
+    std::ostream stream{&buffer};
+};
+
 class Shell {
 public:
     Shell(const ShellOptions& options, std::ostream& out, std::ostream& err)
@@ -96,7 +141,7 @@ public:
         std::string buffer;
         std::string line;
         while (true) {
-            const std::string shown = buffer.empty() ? prompt() : "   ...> ";
+            const std::string shown = interactive_ ? prompt(!buffer.empty()) : std::string{};
             if (interactive_ && read_line_) {
                 // Ctrl-C abandons the statement typed so far, as a terminal user expects.
                 auto typed = read_line_(shown);
@@ -110,13 +155,28 @@ public:
                 line = std::move(typed->text);
             } else {
                 if (interactive_) {
-                    out_ << format_prompt(shown, color_) << std::flush;
+                    try {
+                        out_ << format_prompt(shown, color_) << std::flush;
+                    } catch (...) {
+                        try {
+                            out_ << shown << std::flush;
+                        } catch (...) {
+                        }
+                    }
                 }
                 if (!std::getline(in, line)) {
+                    // A read that fails, as when memory runs out, is not the end of the input, so the rest is never silently skipped.
+                    // Standard input reads through C's stdin, whose error flag records a failed read the stream reports as an end.
+                    if (in.bad() || (&in == &std::cin && std::ferror(stdin))) {
+                        err_ << "Error: the input could not be read to its end\n";
+                        return false;
+                    }
                     break;
                 }
             }
-            if (buffer.empty() && trim(line).starts_with(".")) {
+            // Looking for a dot-command copies nothing, so no allocation sits between one statement and the next.
+            const auto first = line.find_first_not_of(" \t\r\n");
+            if (buffer.empty() && first != std::string::npos && line[first] == '.') {
                 if (!command(trim(line)) && !interactive_) {
                     return false;
                 }
@@ -134,10 +194,15 @@ public:
                 }
             }
         }
+        // The line break after the last prompt is decoration, so failing to write it never fails statements that already ran.
         if (interactive_) {
-            out_ << '\n';
+            try {
+                out_ << '\n';
+            } catch (...) {
+            }
         }
-        return trim(buffer).empty() || statements(buffer) || interactive_;
+        // Text left after the last statement is checked without copying it, so a finished script cannot fail here.
+        return buffer.find_first_not_of(" \t\r\n") == std::string::npos || statements(buffer) || interactive_;
     }
 
     bool statements(const std::string& text) {
@@ -145,25 +210,13 @@ public:
             for (const auto& statement : parse_statements(text)) {
                 const auto start = std::chrono::steady_clock::now();
                 StatementResult result = session_.execute(statement);
-                // The plans the session ran while planning or changing a table count with the plan of the shown rows.
-                StatsReport report;
-                report.stats = session_.statement_stats();
                 if (result.plan) {
                     ExecutionContext context = session_.make_context();
-                    report.rows_returned = show(*result.plan, result.into, context);
-                    report.stats.add(context);
+                    const std::uint64_t rows = show(*result.plan, result.into, context);
+                    measure(start, &context, rows);
                 } else {
-                    out_ << result.message << '\n';
-                }
-                const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
-                if (timer_) {
-                    out_ << (color_ ? "\x1b[35m" : "") << "Time: " << elapsed.count() << " ms"
-                         << (color_ ? "\x1b[0m" : "") << '\n';
-                }
-                if (stats_ && report.stats.plans > 0) {
-                    report.budget_bytes = session_.options().memory_bytes;
-                    report.milliseconds = elapsed.count();
-                    out_ << format_stats(report, color_);
+                    confirm([&](std::ostream& out) { out << result.message << '\n'; });
+                    measure(start, nullptr, std::nullopt);
                 }
             }
             return true;
@@ -181,9 +234,73 @@ public:
         return quit_;
     }
 
+    // Prints the time and measurements of a statement that already finished, so a failure here never reports the statement as failed.
+    // The plans the session ran while planning or changing a table count with the plan of the shown rows, if there was one.
+    void measure(std::chrono::steady_clock::time_point start, const ExecutionContext* shown, std::optional<std::uint64_t> rows) noexcept {
+        try {
+            const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+            bool wrote = false;
+            if (timer_) {
+                out_ << (color_ ? "\x1b[35m" : "") << "Time: " << elapsed.count() << " ms" << (color_ ? "\x1b[0m" : "") << '\n';
+                wrote = true;
+            }
+            if (stats_) {
+                StatsReport report;
+                report.stats = session_.statement_stats();
+                if (shown) {
+                    report.stats.add(*shown);
+                }
+                if (report.stats.plans > 0) {
+                    report.rows_returned = rows;
+                    report.budget_bytes = session_.options().memory_bytes;
+                    report.milliseconds = elapsed.count();
+                    out_ << format_stats(report, color_);
+                    wrote = true;
+                }
+            }
+            // A stream that does not throw reports a failed write only through its state, which is checked here.
+            if (!wrote || out_.flush()) {
+                return;
+            }
+        } catch (...) {
+        }
+        warn("the statement finished, but its measurements could not be shown");
+    }
+
+    // Writes the confirmation of a statement that already finished, so a failure here never reports the statement as failed.
+    // A stream that throws, as when its caller enables exceptions, is caught too, and only a warning is attempted.
+    template <class Write>
+    void confirm(const Write& write) noexcept {
+        try {
+            write(out_);
+            if (out_.flush()) {
+                return;
+            }
+        } catch (...) {
+        }
+        warn("the statement finished, but its confirmation could not be written");
+    }
+
+    // Writes a warning, ignoring a failure to write it, since nothing is left to report that to.
+    void warn(const char* text) noexcept {
+        try {
+            err_ << "Warning: " << text << '\n';
+        } catch (...) {
+        }
+    }
+
 private:
-    std::string prompt() const {
-        return session_.database().empty() ? "rqe> " : "rqe(" + session_.database() + ")> ";
+    // Names the database, or shows that a statement continues.
+    // It falls back to a plain prompt when memory runs out, so a statement that finished is never followed by an error.
+    std::string prompt(bool continuing) const noexcept {
+        try {
+            if (continuing) {
+                return "   ...> ";
+            }
+            return session_.database().empty() ? "rqe> " : "rqe(" + session_.database() + ")> ";
+        } catch (...) {
+            return "> ";
+        }
     }
 
     // Prints or saves a plan's rows and returns how many there were.
@@ -195,15 +312,14 @@ private:
             CsvOptions options;
             options.delimiter = delimiter_for(into);
             const auto rows = write_csv(plan, into, context, options, session_.buffer_bytes());
-            out_ << rows << " row" << (rows == 1 ? "" : "s") << " written to " << into << ".\n";
+            // The file is already published, so its confirmation is written like that of a change.
+            confirm([&](std::ostream& out) { out << rows << " row" << (rows == 1 ? "" : "s") << " written to " << into << ".\n"; });
             return rows;
         }
         if (file_) {
             CsvOptions options;
             options.delimiter = file_delimiter_;
-            const auto rows = write_csv(plan, *file_, context, options, session_.buffer_bytes());
-            file_->flush();
-            return rows;
+            return write_csv(plan, file_->stream, context, options, session_.buffer_bytes());
         }
         if (mode_ != Mode::Table) {
             CsvOptions options;
@@ -273,6 +389,10 @@ private:
         }
         iterator->close();
         out_ << "(" << count << " row" << (count == 1 ? "" : "s") << ")\n";
+        // A stream reports a failed write only through its state, so rows that could not be written make the query fail.
+        if (!out_.flush()) {
+            throw std::runtime_error("the results could not be written to the output");
+        }
         return count;
     }
 
@@ -310,10 +430,11 @@ private:
                 }
                 return statements("CREATE TABLE " + args[2] + " FROM '" + quoted + "';");
             } else if (name == ".read" && args.size() == 2) {
-                std::ifstream script{args[1]};
-                if (!script) {
+                CheckedFileBuffer buffer{args[1]};
+                if (!buffer.is_open()) {
                     throw std::invalid_argument("cannot open " + args[1]);
                 }
+                std::istream script{&buffer};
                 const bool saved = interactive_;
                 interactive_ = false;
                 const bool ok = run(script);
@@ -322,18 +443,24 @@ private:
             } else if (name == ".mode" && args.size() == 2 && (args[1] == "table" || args[1] == "csv" || args[1] == "tsv")) {
                 mode_ = args[1] == "table" ? Mode::Table : args[1] == "csv" ? Mode::Csv : Mode::Tsv;
             } else if (name == ".output" && args.size() == 2) {
-                file_.reset();
-                if (args[1] != "stdout") {
+                if (args[1] == "stdout") {
+                    file_.reset();
+                    return true;
+                }
+                // Everything that can fail is ready before the file exists, and the old destination stays until the new one is.
+                const char delimiter = delimiter_for(args[1]);
+                auto output = std::make_unique<OutputFile>();
+                // Creating the file exclusively decides atomically that nothing was there, and writing through that handle needs no second open.
+                std::FILE* created = std::fopen(args[1].c_str(), "wbx");
+                if (!created) {
                     if (std::filesystem::exists(args[1])) {
                         throw std::invalid_argument(args[1] + " already exists, and results never replace a file");
                     }
-                    file_ = std::make_unique<std::ofstream>(args[1], std::ios::binary);
-                    file_delimiter_ = delimiter_for(args[1]);
-                    if (!*file_) {
-                        file_.reset();
-                        throw std::invalid_argument("cannot create " + args[1]);
-                    }
+                    throw std::invalid_argument("cannot create " + args[1]);
                 }
+                output->buffer.attach(created);
+                file_ = std::move(output);
+                file_delimiter_ = delimiter;
             } else if (name == ".timer") {
                 return on_off(args, timer_);
             } else if (name == ".stats") {
@@ -370,14 +497,24 @@ private:
     LineReader read_line_;
     bool can_clear_screen_;
     bool quit_ = false;
-    std::unique_ptr<std::ofstream> file_;
+    std::unique_ptr<OutputFile> file_;
     // Results saved to a .tsv file are separated by tabs, as loading one expects, and other files by commas.
     char file_delimiter_ = ',';
 };
 
 }
 
-int run_shell(const ShellOptions& options, std::istream& in, std::ostream& out, std::ostream& err) {
+namespace {
+
+// Writes an error that ends the shell, ignoring a failure to write it, since nothing is left to report that to.
+void report_end(std::ostream& err, const char* text, const char* detail) noexcept {
+    try {
+        err << "Error: " << text << detail << '\n';
+    } catch (...) {
+    }
+}
+
+int run_sources(const ShellOptions& options, std::istream& in, std::ostream& out, std::ostream& err) {
     Shell shell{options, out, err};
     for (const auto& command : options.commands) {
         // A statement may leave out its semicolon, but a dot-command would read one as part of its last word.
@@ -389,11 +526,13 @@ int run_shell(const ShellOptions& options, std::istream& in, std::ostream& out, 
         }
     }
     for (const auto& script : options.scripts) {
-        std::ifstream file{script};
-        if (!file) {
+        // The checked buffer reports a failed read, such as of a directory, which a file stream would treat as an empty script.
+        CheckedFileBuffer buffer{script};
+        if (!buffer.is_open()) {
             err << "Error: cannot open " << script << '\n';
             return 1;
         }
+        std::istream file{&buffer};
         if (!shell.run(file)) {
             return 1;
         }
@@ -405,6 +544,23 @@ int run_shell(const ShellOptions& options, std::istream& in, std::ostream& out, 
         out << "Relational query engine SQL shell. Type .help for examples, .quit to leave.\n";
     }
     return shell.run(in) ? 0 : 1;
+}
+
+}
+
+// A failure that would otherwise escape, such as running out of memory between statements, ends the shell with status 1.
+// Statements that ran before it keep their changes, as with any other error.
+int run_shell(const ShellOptions& options, std::istream& in, std::ostream& out, std::ostream& err) {
+    try {
+        return run_sources(options, in, out, err);
+    } catch (const std::bad_alloc&) {
+        report_end(err, "out of memory", "");
+    } catch (const std::exception& error) {
+        report_end(err, "", error.what());
+    } catch (...) {
+        report_end(err, "an unknown failure", "");
+    }
+    return 1;
 }
 
 }

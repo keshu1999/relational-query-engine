@@ -89,7 +89,7 @@ DESCRIBE employees;
 - **Types and constraints:** `INTEGER`, `DOUBLE`, `TEXT`, and `BOOLEAN`, with synonyms such as `BIGINT`, `REAL`, and `VARCHAR`. `NOT NULL`, `UNIQUE`, and `PRIMARY KEY`, which means both.
 - **CSV:** RFC 4180 quoting, LF or CRLF line ends, and a leading UTF-8 byte-order mark is skipped. An empty unquoted field is NULL and `""` is an empty string.
 - **Paths:** A path is relative to the folder the shell started in. Quote a path with spaces, as in `.import 'my data/sales.csv' sales`.
-- **Removing:** `DROP TABLE t;` and `DROP DATABASE company;` delete the files. `IF EXISTS` and `IF NOT EXISTS` work on every `CREATE` and `DROP`.
+- **Removing:** `DROP TABLE t;` and `DROP DATABASE company;` delete the files. If some files cannot be deleted, for example because of folder permissions, the shell leaves them as they are and its message says where they are. `IF EXISTS` and `IF NOT EXISTS` work on every `CREATE` and `DROP`.
 
 ## Change Data
 
@@ -104,7 +104,7 @@ INSERT INTO reviews VALUES (1, 2);   -- Error: UNIQUE constraint failed for colu
 
 - **INSERT:** The new rows go to a scratch file in the database folder, where their types, `NOT NULL`, and `UNIQUE` over the old and new rows together are checked. Only then are they appended to the table's CSV.
 - **UPDATE and DELETE:** The whole table streams through the change into a scratch file, which replaces the table's CSV only once every constraint holds.
-- **Failures:** A failed statement leaves the table as it was and leaves no scratch file.
+- **Failures:** A statement that fails, even partway through, for example when the disk fills up, leaves the table as it was. A failed `CREATE TABLE` leaves no table behind, so you can fix the problem and run it again. If the shell cannot clean up after a failure, its message says which files were left. In the rare case that a failed `INSERT` cannot be undone, the message says so, so check the table before running the `INSERT` again. `CREATE TABLE` never overwrites a CSV already in the database folder under the table's name, so import such a file from another folder.
 - **Subqueries:** Conditions and new values may use subqueries, which run once and see the table as it was before the change.
 - **Editing by hand:** The table files may be edited while no statement runs, and an append first restores a missing final line break.
 
@@ -136,7 +136,7 @@ echo "USE company; SELECT COUNT(*) FROM employees;" | ./build/Test.exe sql --dat
 make demo-sql                                 # runs examples/sql/company.sql on a fresh data folder
 ```
 
-At the interactive prompt, a statement or dot-command error prints a message and returns you to the prompt. An error in a `.read` file stops that file and returns you to the prompt. With `-c`, `-f`, or input from a pipe, the statements run in order and the first error stops them with exit status 1. Argument errors exit with 2 before anything runs.
+At the interactive prompt, a statement or dot-command error prints a message and returns you to the prompt. An error in a `.read` file stops that file and returns you to the prompt. With `-c`, `-f`, or input from a pipe, the statements run in order and the first error stops them with exit status 1. Statements that already ran keep their changes, since there are no transactions. Statements on the same line are checked together first, so a syntax error anywhere on a line runs none of that line's statements. Argument errors exit with 2 before anything runs.
 
 | Command | Purpose |
 |---|---|
@@ -151,7 +151,7 @@ At the interactive prompt, a statement or dot-command error prints a message and
 | `.witness on\|off`, `.join merge\|hash`, `.memory BYTES` | Verify operators or not, choose the join method, and set the budget |
 | `.quit`, `.exit` | Leave the shell |
 
-`SELECT ... INTO 'result.csv';` saves one query's rows instead of printing them, tab-separated for a `.tsv` path. Neither `INTO` nor `.output` replaces an existing file.
+`SELECT ... INTO 'result.csv';` saves one query's rows instead of printing them, tab-separated for a `.tsv` path. Neither `INTO` nor `.output` replaces an existing file. If a query fails, `INTO` leaves no file, while `.output` keeps the rows it had already written.
 
 ## See What a Query Did
 

@@ -1,4 +1,5 @@
 #include "rqe/sql/session.hpp"
+#include "rqe/execution/memory_budget.hpp"
 #include "rqe/operator/csv_scan.hpp"
 #include "rqe/operator/limit.hpp"
 #include "rqe/operator/project.hpp"
@@ -6,21 +7,26 @@
 #include "rqe/operator/sort.hpp"
 #include "rqe/project/execution_options.hpp"
 #include "rqe/sql/expression.hpp"
+#include "rqe/sql/failure.hpp"
 #include "rqe/sql/operators.hpp"
 #include "rqe/sql/planner.hpp"
 #include "rqe/sql/text.hpp"
 #include "rqe/storage/csv.hpp"
+#include "rqe/storage/publish_file.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <variant>
+#include <vector>
 
 namespace rqe::sql {
 
@@ -90,47 +96,55 @@ std::unique_ptr<Plan> table_scan(const TableInfo& table, std::size_t buffer_byte
     return std::make_unique<CsvScanPlan>(table.schema, table.data, CsvOptions{}, buffer_bytes);
 }
 
-// Copies every line after the first from one file to the end of another, which adds the new rows without their header.
-// A table edited by hand may have lost its final line break, which is restored first so the new rows start on their own line.
-void append_rows(const fs::path& from, const fs::path& to) {
-    bool ends_line = true;
-    {
-        std::ifstream last{to, std::ios::binary | std::ios::ate};
-        if (last && last.tellg() > 0) {
-            last.seekg(-1, std::ios::end);
-            ends_line = last.get() == '\n';
+// Adds to a finished statement's confirmation where a file the system refused to remove remains, so the user can remove it.
+// Nothing is noted when the path is empty, and running out of memory drops only the note, never the statement's success.
+void note_leftover(StatementResult& result, const char* what, const fs::path& path) noexcept {
+    if (path.empty()) {
+        return;
+    }
+    try {
+        std::string message = result.message;
+        if (!message.empty() && message.back() == '.') {
+            message.pop_back();
         }
-    }
-    std::ifstream in{from, std::ios::binary};
-    std::ofstream out{to, std::ios::binary | std::ios::app};
-    if (!ends_line) {
-        out << '\n';
-    }
-    std::string header;
-    std::getline(in, header);
-    out << in.rdbuf();
-    if (!out) {
-        throw std::runtime_error("cannot append rows to " + to.string());
+        message += std::string{", but "} + what + " could not be removed: " + path.string() + ".";
+        result.message.swap(message);
+    } catch (...) {
     }
 }
 
-// Removes a file when it goes out of scope unless it was kept, so a failed statement leaves no scratch file.
+// Removes a scratch file when it goes out of scope, leaving one the system refuses to remove exactly as it is.
 class Scratch {
 public:
     explicit Scratch(fs::path path) : path_(std::move(path)) {}
     Scratch(const Scratch&) = delete;
     Scratch& operator=(const Scratch&) = delete;
     ~Scratch() {
-        std::error_code ignored;
-        fs::remove(path_, ignored);
+        if (!discarded_) {
+            (void)discard_file(path_);
+        }
     }
     [[nodiscard]] const fs::path& path() const noexcept {
         return path_;
     }
+    // Removes the file now, as the last attempt, and returns a refusal so that what the caller reports is the final state.
+    [[nodiscard]] std::error_code discard() noexcept {
+        discarded_ = true;
+        return discard_file(path_);
+    }
 
 private:
     fs::path path_;
+    bool discarded_ = false;
 };
+
+// Rethrows the failure being handled after a last removal of the statement's scratch file, naming the file if the system refuses.
+[[noreturn]] void rethrow_after_scratch(Scratch& scratch) {
+    if (const std::error_code error = scratch.discard()) {
+        rethrow_adding(", and the scratch file " + scratch.path().string() + " could not be removed: " + error.message());
+    }
+    throw;
+}
 
 }
 
@@ -205,36 +219,46 @@ std::string Session::require_database() const {
 
 StatementResult Session::execute(const Statement& statement) {
     stats_ = {};
+    // Every statement that changes the catalog builds its result first, so a finished change is never reported as failed.
     return std::visit([this](const auto& node) -> StatementResult {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, CreateDatabase>) {
-            const bool existed = catalog_.has_database(node.name);
+            const std::string name = lower_case(node.name);
+            StatementResult result{"Database " + name + (catalog_.has_database(node.name) ? " already exists." : " created."), nullptr, ""};
             catalog_.create_database(node.name, node.if_not_exists);
-            return {existed ? "Database " + lower_case(node.name) + " already exists." : "Database " + lower_case(node.name) + " created.",
-                    nullptr, ""};
+            return result;
         } else if constexpr (std::is_same_v<T, DropDatabase>) {
+            const std::string name = lower_case(node.name);
             if (node.if_exists && !catalog_.has_database(node.name)) {
-                return {"Database " + lower_case(node.name) + " does not exist.", nullptr, ""};
+                return {"Database " + name + " does not exist.", nullptr, ""};
             }
-            catalog_.drop_database(node.name, node.if_exists);
-            if (lower_case(node.name) == database_) {
+            StatementResult result{"Database " + name + " dropped.", nullptr, ""};
+            const bool current = name == database_;
+            const fs::path left = catalog_.drop_database(node.name, node.if_exists);
+            if (current) {
                 database_.clear();
             }
-            return {"Database " + lower_case(node.name) + " dropped.", nullptr, ""};
+            note_leftover(result, "some of its files", left);
+            return result;
         } else if constexpr (std::is_same_v<T, UseDatabase>) {
             if (!catalog_.has_database(node.name)) {
                 throw std::invalid_argument("unknown database '" + node.name + "'");
             }
-            database_ = lower_case(node.name);
-            return {"Using database " + database_ + ".", nullptr, ""};
+            std::string name = lower_case(node.name);
+            StatementResult result{"Using database " + name + ".", nullptr, ""};
+            database_ = std::move(name);
+            return result;
         } else if constexpr (std::is_same_v<T, CreateTable>) {
             return create_table(node);
         } else if constexpr (std::is_same_v<T, DropTable>) {
-            if (node.if_exists && !catalog_.has_table(require_database(), node.name)) {
+            const std::string database = require_database();
+            if (node.if_exists && !catalog_.has_table(database, node.name)) {
                 return {"Table " + lower_case(node.name) + " does not exist.", nullptr, ""};
             }
-            catalog_.drop_table(require_database(), node.name, node.if_exists);
-            return {"Table " + lower_case(node.name) + " dropped.", nullptr, ""};
+            StatementResult result{"Table " + lower_case(node.name) + " dropped.", nullptr, ""};
+            const fs::path left = catalog_.drop_table(database, node.name, node.if_exists);
+            note_leftover(result, "its data file", left);
+            return result;
         } else if constexpr (std::is_same_v<T, Insert>) {
             return insert(node);
         } else if constexpr (std::is_same_v<T, Update>) {
@@ -300,24 +324,48 @@ void Session::check_unique(const TableInfo& table, const std::vector<fs::path>& 
     }
 }
 
-std::uint64_t Session::append(const TableInfo& table, const Plan& rows) {
+StatementResult Session::append(const TableInfo& table, const Plan& rows, const Report& report) {
     Scratch scratch{catalog_.scratch_path(require_database(), table.name)};
-    ExecutionContext context = make_context();
-    const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
-    stats_.add(context);
-    check_unique(table, {table.data, scratch.path()});
-    append_rows(scratch.path(), table.data);
-    return written;
+    try {
+        ExecutionContext context = make_context();
+        const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+        // Statistics can allocate, so they are collected before the table changes and a finished append is never reported as failed.
+        stats_.add(context);
+        // No rows leave the table untouched, so neither its constraints nor its file need reading.
+        if (written == 0) {
+            StatementResult result = report(0);
+            if (scratch.discard()) {
+                note_leftover(result, "a scratch file", scratch.path());
+            }
+            return result;
+        }
+        check_unique(table, {table.data, scratch.path()});
+        StatementResult result = report(written);
+        append_rows(scratch.path(), table.data, context.memory(), buffer_bytes());
+        stats_.note_peak(context.memory().peak_bytes());
+        // The staged copy of the new rows is removed now, for the last time, so the note matches what remains.
+        if (scratch.discard()) {
+            note_leftover(result, "a scratch copy of the new rows", scratch.path());
+        }
+        return result;
+    } catch (...) {
+        rethrow_after_scratch(scratch);
+    }
 }
 
-std::uint64_t Session::rewrite(const TableInfo& table, const Plan& rows) {
+StatementResult Session::rewrite(const TableInfo& table, const Plan& rows, const Report& report) {
     Scratch scratch{catalog_.scratch_path(require_database(), table.name)};
-    ExecutionContext context = make_context();
-    const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
-    stats_.add(context);
-    check_unique(table, {scratch.path()});
-    fs::rename(scratch.path(), table.data);
-    return written;
+    try {
+        ExecutionContext context = make_context();
+        const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+        stats_.add(context);
+        check_unique(table, {scratch.path()});
+        StatementResult result = report(written);
+        fs::rename(scratch.path(), table.data);
+        return result;
+    } catch (...) {
+        rethrow_after_scratch(scratch);
+    }
 }
 
 StatementResult Session::create_table(const CreateTable& create) {
@@ -335,8 +383,9 @@ StatementResult Session::create_table(const CreateTable& create) {
         unique.push_back(definition.unique);
     }
     if (create.from_file.empty()) {
+        StatementResult result{"Table " + lower_case(create.name) + " created.", nullptr, ""};
         catalog_.create_table(database, create.name, Schema{columns}, unique);
-        return {"Table " + lower_case(create.name) + " created.", nullptr, ""};
+        return result;
     }
     const fs::path source = create.from_file;
     if (!fs::exists(source)) {
@@ -344,23 +393,24 @@ StatementResult Session::create_table(const CreateTable& create) {
     }
     const Schema schema = columns.empty() ? infer_schema(source) : Schema{columns};
     unique.resize(schema.column_count(), false);
+    catalog_.check_new_table(database, create.name, schema);
     // Every row is read through the schema into a scratch file first, so a bad row stops the load before the table exists.
     Scratch scratch{catalog_.scratch_path(database, create.name)};
-    CsvOptions input;
-    input.delimiter = delimiter_for(source);
-    const CsvScanPlan rows{schema, source, input, buffer_bytes()};
-    ExecutionContext context = make_context();
-    const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
-    stats_.add(context);
-    const TableInfo table = catalog_.create_table(database, create.name, schema, unique);
     try {
-        check_unique(table, {scratch.path()});
-        fs::rename(scratch.path(), table.data);
+        CsvOptions input;
+        input.delimiter = delimiter_for(source);
+        const CsvScanPlan rows{schema, source, input, buffer_bytes()};
+        ExecutionContext context = make_context();
+        const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+        stats_.add(context);
+        // Every check runs on the staged rows before anything is published, so a rejected import never shows a table, even briefly.
+        check_unique(TableInfo{lower_case(create.name), schema, unique, scratch.path()}, {scratch.path()});
+        StatementResult result{"Table " + lower_case(create.name) + " created with " + plural(written, "row") + ".", nullptr, ""};
+        catalog_.create_table(database, create.name, schema, unique, scratch.path());
+        return result;
     } catch (...) {
-        catalog_.drop_table(database, create.name, true);
-        throw;
+        rethrow_after_scratch(scratch);
     }
-    return {"Table " + table.name + " created with " + plural(written, "row") + ".", nullptr, ""};
 }
 
 StatementResult Session::insert(const Insert& insert) {
@@ -453,8 +503,7 @@ StatementResult Session::insert(const Insert& insert) {
         expressions.push_back(ref);
     }
     const ComputePlan rows{std::move(source), table.schema, expressions};
-    const std::uint64_t inserted = append(table, rows);
-    return {plural(inserted, "row") + " inserted.", nullptr, ""};
+    return append(table, rows, [](std::uint64_t inserted) { return StatementResult{plural(inserted, "row") + " inserted.", nullptr, ""}; });
 }
 
 StatementResult Session::update(const Update& update) {
@@ -504,8 +553,7 @@ StatementResult Session::update(const Update& update) {
         affected = static_cast<std::uint64_t>(std::get<std::int64_t>(run_rows(count, 1).at(0).at(0).storage()));
     }
     const ComputePlan rows{table_scan(table, buffer_bytes()), table.schema, expressions};
-    rewrite(table, rows);
-    return {plural(affected, "row") + " updated.", nullptr, ""};
+    return rewrite(table, rows, [affected](std::uint64_t) { return StatementResult{plural(affected, "row") + " updated.", nullptr, ""}; });
 }
 
 StatementResult Session::remove(const Delete& remove) {
@@ -519,8 +567,9 @@ StatementResult Session::remove(const Delete& remove) {
     const auto before = static_cast<std::uint64_t>(std::get<std::int64_t>(run_rows(count, 1).at(0).at(0).storage()));
     const RowPredicate matches = condition ? predicate_of(condition) : RowPredicate{[](const Row&) { return true; }};
     const FilterPlan kept{table_scan(table, buffer_bytes()), [matches](const Row& row) { return !matches(row); }};
-    const std::uint64_t after = rewrite(table, kept);
-    return {plural(before - after, "row") + " deleted.", nullptr, ""};
+    return rewrite(table, kept, [before](std::uint64_t after) {
+        return StatementResult{plural(before - after, "row") + " deleted.", nullptr, ""};
+    });
 }
 
 }

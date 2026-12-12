@@ -79,8 +79,11 @@ using BindHook = std::function<BoundPtr(const Expr&)>;
 // Whether a value of one type can be stored in a column of another.
 [[nodiscard]] bool assignable(DataType from, DataType to) noexcept;
 
-// A canonical text form, used to match GROUP BY expressions and to name computed columns.
+// A readable text form, used to name computed columns.
 [[nodiscard]] std::string canonical(const Expr& expr);
+// An encoding of the expression tree, with every node's kind, flags, names, typed literal, and bracketed children.
+// Two expressions share it only when they are the same tree, so the planner matches aggregates, GROUP BY keys, and ORDER BY items by it.
+[[nodiscard]] std::string identity(const Expr& expr);
 
 // The SQL spelling of a column type, as DESCRIBE shows it.
 [[nodiscard]] std::string sql_type_name(DataType type);

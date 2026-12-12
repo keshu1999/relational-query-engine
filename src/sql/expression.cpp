@@ -721,11 +721,44 @@ bool assignable(DataType from, DataType to) noexcept {
 
 namespace {
 
+std::string render(const Expr& expr);
+
+// Quotes an identifier as SQL would, so a name that spells out syntax can never read as that syntax.
+std::string quoted_identifier(const std::string& name) {
+    std::string text = "\"";
+    for (const char c : name) {
+        text += c == '"' ? std::string{"\"\""} : std::string(1, c);
+    }
+    return text + "\"";
+}
+
+// A literal with its type and exact value, so 2 and 2.0 and '2' never match and a double keeps every bit.
+std::string literal_identity(const Literal& literal) {
+    return std::visit([](const auto& value) -> std::string {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            return "null";
+        } else if constexpr (std::is_same_v<T, std::int64_t>) {
+            return "i" + std::to_string(value);
+        } else if constexpr (std::is_same_v<T, double>) {
+            std::array<char, 64> digits{};
+            const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), value, std::chars_format::hex).ptr;
+            return "d" + std::string(digits.data(), end);
+        } else if constexpr (std::is_same_v<T, bool>) {
+            return value ? "true" : "false";
+        } else {
+            return "s" + std::to_string(value.size()) + ":" + value;
+        }
+    }, literal);
+}
+
 // A subquery's full text in parentheses, so two different subqueries never share a canonical form.
-std::string query_text(const Query& query) {
+std::string query_text(const Query& query, bool exact) {
     static constexpr const char* joins[] = {" JOIN ", " LEFT JOIN ", " RIGHT JOIN ", " FULL JOIN ", ", "};
     static constexpr const char* operations[] = {" UNION ", " UNION ALL ", " INTERSECT ", " EXCEPT "};
-    const auto table = [](const TableRef& ref) { return ref.alias.empty() ? ref.name : ref.name + " " + ref.alias; };
+    const auto name = [exact](const std::string& text) { return exact ? quoted_identifier(text) : text; };
+    const auto table = [&](const TableRef& ref) { return ref.alias.empty() ? name(ref.name) : name(ref.name) + " " + name(ref.alias); };
+    const auto expression = [exact](const Expr& expr) { return exact ? identity(expr) : render(expr); };
     std::string text = "(";
     for (std::size_t c = 0; c < query.cores.size(); c++) {
         const SelectCore& core = query.cores[c];
@@ -734,24 +767,24 @@ std::string query_text(const Query& query) {
         for (std::size_t i = 0; i < core.items.size(); i++) {
             const SelectItem& item = core.items[i];
             text += i ? ", " : "";
-            text += item.star ? (item.star_table.empty() ? "*" : item.star_table + ".*") : canonical(*item.expr);
-            text += item.alias.empty() ? "" : " AS " + item.alias;
+            text += item.star ? (item.star_table.empty() ? "*" : name(item.star_table) + ".*") : expression(*item.expr);
+            text += item.alias.empty() ? "" : " AS " + name(item.alias);
         }
         if (core.from) {
             text += " FROM " + table(*core.from);
         }
         for (const auto& join : core.joins) {
-            text += joins[static_cast<int>(join.type)] + table(join.table) + (join.on ? " ON " + canonical(*join.on) : "");
+            text += joins[static_cast<int>(join.type)] + table(join.table) + (join.on ? " ON " + expression(*join.on) : "");
         }
-        text += core.where ? " WHERE " + canonical(*core.where) : "";
+        text += core.where ? " WHERE " + expression(*core.where) : "";
         for (std::size_t i = 0; i < core.group_by.size(); i++) {
-            text += (i ? ", " : " GROUP BY ") + canonical(*core.group_by[i]);
+            text += (i ? ", " : " GROUP BY ") + expression(*core.group_by[i]);
         }
-        text += core.having ? " HAVING " + canonical(*core.having) : "";
+        text += core.having ? " HAVING " + expression(*core.having) : "";
     }
     for (std::size_t i = 0; i < query.order_by.size(); i++) {
         const OrderItem& item = query.order_by[i];
-        text += (i ? ", " : " ORDER BY ") + canonical(*item.expr) + (item.descending ? " DESC" : "");
+        text += (i ? ", " : " ORDER BY ") + expression(*item.expr) + (item.descending ? " DESC" : "");
         if (item.nulls_first) {
             text += *item.nulls_first ? " NULLS FIRST" : " NULLS LAST";
         }
@@ -761,9 +794,8 @@ std::string query_text(const Query& query) {
     return text + ")";
 }
 
-}
-
-std::string canonical(const Expr& expr) {
+// Renders an expression as readable text, which names computed columns but may spell two different expressions alike.
+std::string render(const Expr& expr) {
     switch (expr.kind) {
         case ExprKind::Literal:
             return std::visit([](const auto& value) -> std::string {
@@ -794,53 +826,73 @@ std::string canonical(const Expr& expr) {
         case ExprKind::Rownum:
             return "ROWNUM";
         case ExprKind::Unary:
-            return expr.name == "NOT" ? "NOT " + canonical(*expr.args[0]) : "-" + canonical(*expr.args[0]);
+            return expr.name == "NOT" ? "NOT " + render(*expr.args[0]) : "-" + render(*expr.args[0]);
         case ExprKind::Binary:
-            return "(" + canonical(*expr.args[0]) + " " + expr.name + " " + canonical(*expr.args[1]) + ")";
+            return "(" + render(*expr.args[0]) + " " + expr.name + " " + render(*expr.args[1]) + ")";
         case ExprKind::Function: {
             std::string text = expr.name + "(" + (expr.distinct ? "DISTINCT " : "") + (expr.star ? "*" : "");
             for (std::size_t i = 0; i < expr.args.size(); i++) {
-                text += (i ? ", " : "") + canonical(*expr.args[i]);
+                text += (i ? ", " : "") + render(*expr.args[i]);
             }
             return text + ")";
         }
         case ExprKind::IsNull:
-            return canonical(*expr.args[0]) + (expr.negated ? " IS NOT NULL" : " IS NULL");
+            return render(*expr.args[0]) + (expr.negated ? " IS NOT NULL" : " IS NULL");
         case ExprKind::Between:
-            return canonical(*expr.args[0]) + (expr.negated ? " NOT" : "") + " BETWEEN " + canonical(*expr.args[1]) +
-                   " AND " + canonical(*expr.args[2]);
+            return render(*expr.args[0]) + (expr.negated ? " NOT" : "") + " BETWEEN " + render(*expr.args[1]) +
+                   " AND " + render(*expr.args[2]);
         case ExprKind::InList: {
-            std::string text = canonical(*expr.args[0]) + (expr.negated ? " NOT IN (" : " IN (");
+            std::string text = render(*expr.args[0]) + (expr.negated ? " NOT IN (" : " IN (");
             for (std::size_t i = 1; i < expr.args.size(); i++) {
-                text += (i > 1 ? ", " : "") + canonical(*expr.args[i]);
+                text += (i > 1 ? ", " : "") + render(*expr.args[i]);
             }
             return text + ")";
         }
         case ExprKind::Like:
-            return canonical(*expr.args[0]) + (expr.negated ? " NOT LIKE " : " LIKE ") + canonical(*expr.args[1]);
+            return render(*expr.args[0]) + (expr.negated ? " NOT LIKE " : " LIKE ") + render(*expr.args[1]) +
+                   (expr.args.size() > 2 ? " ESCAPE " + render(*expr.args[2]) : "");
         case ExprKind::Case: {
             std::string text = "CASE";
             if (expr.args[0]) {
-                text += " " + canonical(*expr.args[0]);
+                text += " " + render(*expr.args[0]);
             }
             for (std::size_t i = 1; i + 2 < expr.args.size(); i += 2) {
-                text += " WHEN " + canonical(*expr.args[i]) + " THEN " + canonical(*expr.args[i + 1]);
+                text += " WHEN " + render(*expr.args[i]) + " THEN " + render(*expr.args[i + 1]);
             }
             if (expr.args.back()) {
-                text += " ELSE " + canonical(*expr.args.back());
+                text += " ELSE " + render(*expr.args.back());
             }
             return text + " END";
         }
         case ExprKind::InQuery:
-            return canonical(*expr.args[0]) + (expr.negated ? " NOT IN " : " IN ") + query_text(*expr.query);
+            return render(*expr.args[0]) + (expr.negated ? " NOT IN " : " IN ") + query_text(*expr.query, false);
         case ExprKind::Exists:
-            return std::string{expr.negated ? "NOT EXISTS " : "EXISTS "} + query_text(*expr.query);
+            return std::string{expr.negated ? "NOT EXISTS " : "EXISTS "} + query_text(*expr.query, false);
         case ExprKind::Quantified:
-            return canonical(*expr.args[0]) + " " + expr.name + (expr.all ? " ALL " : " ANY ") + query_text(*expr.query);
+            return render(*expr.args[0]) + " " + expr.name + (expr.all ? " ALL " : " ANY ") + query_text(*expr.query, false);
         case ExprKind::Subquery:
-            return query_text(*expr.query);
+            return query_text(*expr.query, false);
     }
     return "?";
+}
+
+}
+
+std::string canonical(const Expr& expr) {
+    return render(expr);
+}
+
+std::string identity(const Expr& expr) {
+    std::string text = "[" + std::to_string(static_cast<int>(expr.kind)) + " " + literal_identity(expr.literal) + " " +
+                       quoted_identifier(expr.table) + " " + quoted_identifier(expr.name) + " " + (expr.negated ? "n" : "-") +
+                       (expr.distinct ? "d" : "-") + (expr.star ? "s" : "-") + (expr.all ? "a" : "-");
+    for (const auto& arg : expr.args) {
+        text += arg ? " " + identity(*arg) : std::string{" _"};
+    }
+    if (expr.query) {
+        text += " " + query_text(*expr.query, true);
+    }
+    return text + "]";
 }
 
 std::string sql_type_name(DataType type) {

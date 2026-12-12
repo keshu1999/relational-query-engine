@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 #if !defined(_WIN32)
@@ -343,7 +346,14 @@ LineReader terminal_line_reader(bool color) {
         if (!raw.active()) {
             std::cout << format_prompt(prompt, color) << std::flush;
             std::string line;
-            return std::getline(std::cin, line) ? std::optional<TypedLine>{TypedLine{line, false}} : std::nullopt;
+            if (std::getline(std::cin, line)) {
+                return TypedLine{line, false};
+            }
+            // A failed read, as when memory runs out or the terminal fails, is not the end of the input.
+            if (std::cin.bad() || std::ferror(stdin)) {
+                throw std::runtime_error("the terminal input could not be read");
+            }
+            return std::nullopt;
         }
         editor->start(prompt, color);
         put(editor->render(terminal_columns()));

@@ -122,6 +122,16 @@ add_executable(rqe_sql_shell_test unit/sql_shell_test.cpp)
 target_link_libraries(rqe_sql_shell_test PRIVATE rqe_test_support rqe_sql rqe_project_options rqe_project_warnings)
 add_test(NAME sql_shell COMMAND rqe_sql_shell_test)
 
+# Replaces the global allocator to fail one chosen allocation, which needs aligned_alloc, so it runs where that exists.
+if(NOT WIN32)
+    add_executable(rqe_sql_allocation_failure_test unit/sql_allocation_failure_test.cpp)
+    target_link_libraries(rqe_sql_allocation_failure_test PRIVATE rqe_test_support rqe_sql rqe_project_options rqe_project_warnings)
+    # The replacement operator delete frees what the replacement operator new took from malloc, which GCC cannot see once inlined.
+    target_compile_options(rqe_sql_allocation_failure_test PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>)
+    add_test(NAME sql_allocation_failure COMMAND rqe_sql_allocation_failure_test)
+    set_tests_properties(sql_allocation_failure PROPERTIES LABELS "unit;sql")
+endif()
+
 add_executable(rqe_limit_test unit/limit_test.cpp)
 target_link_libraries(rqe_limit_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME limit_operator COMMAND rqe_limit_test)
@@ -204,6 +214,10 @@ add_test(NAME row_codec COMMAND rqe_row_codec_test)
 add_executable(rqe_temp_run_file_test unit/temp_run_file_test.cpp)
 target_link_libraries(rqe_temp_run_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME temp_run_file COMMAND rqe_temp_run_file_test)
+
+add_executable(rqe_publish_file_test unit/publish_file_test.cpp)
+target_link_libraries(rqe_publish_file_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+add_test(NAME publish_file COMMAND rqe_publish_file_test)
 
 add_executable(rqe_tier_run_test unit/tier_run_test.cpp)
 target_link_libraries(rqe_tier_run_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
@@ -320,7 +334,8 @@ set_tests_properties(
     value column schema row row_comparator merge_sort loser_tree sort_metrics scan sort_operator filter_operator witness_operator generated_scan
     condition parse project_operator
     execution_helpers execution_context execution_context_explicit_options
-    project_execution_options project_options_placeholder memory_budget budget_allocator row_codec temp_run_file disk_quota tier_run run_file file_scan result_writer
+    project_execution_options project_options_placeholder memory_budget budget_allocator
+    row_codec temp_run_file publish_file disk_quota tier_run run_file file_scan result_writer
     group_reducer in_stream_operator sort_grouping witness_grouping merge_join_operator hash_join_operator witness_join witness_hash_join
     PROPERTIES LABELS "unit"
 )
@@ -331,7 +346,7 @@ set_tests_properties(witness_grouping PROPERTIES LABELS "unit;grouping;witness")
 set_tests_properties(sort_grouping PROPERTIES LABELS "unit;sort;grouping")
 set_tests_properties(merge_join_operator hash_join_operator PROPERTIES LABELS "unit;join")
 set_tests_properties(witness_join witness_hash_join PROPERTIES LABELS "unit;join;witness")
-set_tests_properties(row_codec temp_run_file disk_quota tier_run run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
+set_tests_properties(row_codec temp_run_file publish_file disk_quota tier_run run_file file_scan result_writer csv PROPERTIES LABELS "unit;storage")
 set_tests_properties(read_ahead PROPERTIES LABELS "unit;storage;sort")
 set_tests_properties(sql_parser sql_shell sql_line_editor PROPERTIES LABELS "unit;sql")
 set_tests_properties(limit_operator PROPERTIES LABELS "unit")
@@ -398,6 +413,17 @@ add_test(NAME driver_sql
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/driver_sql_test.cmake"
 )
 set_tests_properties(driver_sql PROPERTIES LABELS "driver;sql")
+
+# The course test kit compiles adapter/engine as the engine, so every engine source needs a wrapper there.
+get_target_property(rqe_sources rqe SOURCES)
+string(REPLACE ";" "|" rqe_sources "${rqe_sources}")
+add_test(NAME adapter_sources
+    COMMAND "${CMAKE_COMMAND}"
+        "-DROOT=${PROJECT_SOURCE_DIR}"
+        "-DSOURCES=${rqe_sources}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/adapter_sources_test.cmake"
+)
+set_tests_properties(adapter_sources PROPERTIES LABELS "adapter")
 
 add_test(NAME driver_tiers
     COMMAND "${CMAKE_COMMAND}"

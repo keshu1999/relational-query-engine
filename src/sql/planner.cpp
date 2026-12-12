@@ -14,6 +14,8 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace rqe::sql {
@@ -514,7 +516,7 @@ private:
             }
         }
         std::vector<std::vector<BoundPtr>> pushed(sources.size());
-        std::vector<const Expr*> post;
+        std::vector<const Expr*> where_conditions;
         std::vector<const Expr*> subqueries;
         std::vector<const Expr*> rownums;
         for (const auto* conjunct : where) {
@@ -533,7 +535,7 @@ private:
                 continue;
             }
             if (contains(*conjunct, is_subquery)) {
-                post.push_back(conjunct);
+                where_conditions.push_back(conjunct);
                 continue;
             }
             const auto tables = tables_of(*conjunct);
@@ -542,7 +544,7 @@ private:
                 pushed[t].push_back(bind_expression(*conjunct, sources[t].scope, subquery_hook(sources[t].scope, {})));
                 require_condition(*conjunct, *pushed[t].back());
             } else {
-                post.push_back(conjunct);
+                where_conditions.push_back(conjunct);
             }
         }
         for (std::size_t t = 0; t < sources.size(); t++) {
@@ -577,12 +579,19 @@ private:
             };
             MergeJoinMode mode = MergeJoinMode::Inner;
             const Expr* anchor = nullptr;
+            std::vector<const Expr*> residual;
             if (join.type == JoinType::Comma) {
-                for (auto it = post.begin(); it != post.end();) {
+                for (auto it = where_conditions.begin(); it != where_conditions.end();) {
                     if (auto key = key_of(**it)) {
                         keys.push_back(*key);
                         anchor = anchor ? anchor : *it;
-                        it = post.erase(it);
+                        // A later outer join may pad these tables with NULLs, so the condition must still filter after every join.
+                        const auto tables = tables_of(**it);
+                        if (std::any_of(tables.begin(), tables.end(), [&](std::size_t t) { return padded[t]; })) {
+                            ++it;
+                        } else {
+                            it = where_conditions.erase(it);
+                        }
                     } else {
                         ++it;
                     }
@@ -619,7 +628,7 @@ private:
                         left_filters.push_back(bind_expression(*conjunct, result.scope));
                         require_condition(*conjunct, *left_filters.back());
                     } else if (mode == MergeJoinMode::Inner) {
-                        post.push_back(conjunct);
+                        residual.push_back(conjunct);
                     } else {
                         fail_at(*conjunct, "this ON condition is not supported for an outer join, which needs equalities between its two sides");
                     }
@@ -635,11 +644,20 @@ private:
                 }
             }
             result = this->join(std::move(result), std::move(right), mode, keys, *anchor);
+            // The rest of an inner ON filters right after its own join, so a later outer join still pads the rows it drops.
+            if (!residual.empty()) {
+                std::vector<BoundPtr> conditions;
+                for (const auto* conjunct : residual) {
+                    conditions.push_back(bind_expression(*conjunct, result.scope));
+                    require_condition(*conjunct, *conditions.back());
+                }
+                result.plan = filter(std::move(result.plan), combine(conditions));
+            }
         }
 
-        if (!post.empty()) {
+        if (!where_conditions.empty()) {
             std::vector<BoundPtr> conditions;
-            for (const auto* conjunct : post) {
+            for (const auto* conjunct : where_conditions) {
                 conditions.push_back(bind_expression(*conjunct, result.scope, subquery_hook(result.scope, {})));
                 require_condition(*conjunct, *conditions.back());
             }
@@ -811,18 +829,17 @@ private:
         BindHook hook;
     };
 
-    // Collects aggregate calls once each, by their canonical text.
-    static void collect(const Expr& expr, std::vector<const Expr*>& calls, bool inside) {
+    // Collects aggregate calls once each, keeping each call's identity once so that many calls plan in linear time.
+    static void collect(const Expr& expr, std::vector<const Expr*>& calls, std::unordered_set<std::string>& seen, bool inside) {
         if (expr.kind == ExprKind::Function && is_aggregate_name(expr.name)) {
             if (inside) {
                 fail_at(expr, "aggregates cannot be nested");
             }
-            const std::string key = canonical(expr);
-            if (std::none_of(calls.begin(), calls.end(), [&](const Expr* call) { return canonical(*call) == key; })) {
+            if (seen.insert(identity(expr)).second) {
                 calls.push_back(&expr);
             }
             for (const auto& arg : expr.args) {
-                collect(*arg, calls, true);
+                collect(*arg, calls, seen, true);
             }
             return;
         }
@@ -831,25 +848,26 @@ private:
         }
         for (const auto& arg : expr.args) {
             if (arg) {
-                collect(*arg, calls, inside);
+                collect(*arg, calls, seen, inside);
             }
         }
     }
 
     Grouped group(const SelectCore& core, Relation input, const std::vector<OrderItem>* order) const {
         std::vector<const Expr*> calls;
+        std::unordered_set<std::string> seen;
         for (const auto& item : core.items) {
             if (item.star) {
                 throw std::invalid_argument("SELECT * cannot be combined with GROUP BY or aggregates");
             }
-            collect(*item.expr, calls, false);
+            collect(*item.expr, calls, seen, false);
         }
         if (core.having) {
-            collect(*core.having, calls, false);
+            collect(*core.having, calls, seen, false);
         }
         if (order) {
             for (const auto& item : *order) {
-                collect(*item.expr, calls, false);
+                collect(*item.expr, calls, seen, false);
             }
         }
         auto shared_scope = std::make_shared<Scope>(input.scope);
@@ -893,7 +911,7 @@ private:
             if (call.args.size() != 1) {
                 fail_at(call, call.name + " takes one argument");
             }
-            distinct_argument = canonical(*call.args[0]);
+            distinct_argument = identity(*call.args[0]);
             append_argument(*call.args[0]);
         }
         std::vector<Aggregate> aggregates;
@@ -908,7 +926,7 @@ private:
             if (call->args.size() != 1) {
                 fail_at(*call, call->name + " takes one argument");
             }
-            if (call->distinct && canonical(*call->args[0]) != distinct_argument) {
+            if (call->distinct && identity(*call->args[0]) != distinct_argument) {
                 fail_at(*call, "DISTINCT aggregates must use the same expression");
             }
             const std::size_t column = call->distinct ? groups : append_argument(*call->args[0]);
@@ -959,24 +977,24 @@ private:
         auto post_scope = std::make_shared<Scope>(grouped.relation.scope);
         std::vector<std::string> call_keys;
         for (const auto* call : calls) {
-            call_keys.push_back(canonical(*call));
+            call_keys.push_back(identity(*call));
         }
         std::vector<std::string> group_keys;
         std::vector<std::optional<std::size_t>> group_columns;
         for (const auto* group_key : group_by) {
-            group_keys.push_back(canonical(*group_key));
+            group_keys.push_back(identity(*group_key));
             group_columns.push_back(group_key->kind == ExprKind::Column ? resolve(*group_key, *shared_scope) : std::nullopt);
         }
         grouped.hook = [shared_scope, post_scope, call_keys, group_keys, group_columns, groups](const Expr& expr) -> BoundPtr {
             if (expr.kind == ExprKind::Function && is_aggregate_name(expr.name)) {
-                const std::string key = canonical(expr);
+                const std::string key = identity(expr);
                 for (std::size_t i = 0; i < call_keys.size(); i++) {
                     if (call_keys[i] == key) {
                         return column_ref(groups + i, (*post_scope)[groups + i]);
                     }
                 }
             }
-            const std::string key = canonical(expr);
+            const std::string key = identity(expr);
             const std::optional<std::size_t> resolved =
                 expr.kind == ExprKind::Column ? resolve(expr, *shared_scope) : std::nullopt;
             for (std::size_t i = 0; i < group_keys.size(); i++) {
@@ -1119,9 +1137,9 @@ private:
                 }
             }
         }
-        const std::string key = canonical(expr);
+        const std::string key = identity(expr);
         for (std::size_t i = 0; i < sources.size(); i++) {
-            if (sources[i] && canonical(*sources[i]) == key) {
+            if (sources[i] && identity(*sources[i]) == key) {
                 return i;
             }
         }

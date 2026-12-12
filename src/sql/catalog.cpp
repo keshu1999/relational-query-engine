@@ -1,15 +1,32 @@
 #include "rqe/sql/catalog.hpp"
+#include "rqe/execution/memory_budget.hpp"
+#include "rqe/sql/checked_file.hpp"
+#include "rqe/sql/failure.hpp"
+#include "rqe/storage/publish_file.hpp"
 #include "rqe/sql/text.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <memory>
+#include <string_view>
+#include <unistd.h>
+#endif
 
 namespace rqe::sql {
 
@@ -123,6 +140,105 @@ bool read_record(std::istream& in, char delimiter, std::vector<std::string>& fie
     return true;
 }
 
+// The names in a folder, read with POSIX calls where they exist.
+// std::filesystem's directory iteration in GCC's library ends the program when memory runs out, while these report it.
+std::vector<std::string> names_in(const fs::path& folder) {
+    std::vector<std::string> names;
+#if defined(_WIN32)
+    for (const auto& entry : fs::directory_iterator(folder)) {
+        names.push_back(entry.path().filename().string());
+    }
+#else
+    const std::unique_ptr<DIR, int (*)(DIR*)> directory{::opendir(folder.c_str()), ::closedir};
+    if (!directory) {
+        throw fs::filesystem_error("cannot open directory", folder, std::error_code{errno, std::generic_category()});
+    }
+    while (true) {
+        // A successful call between two reads may still set errno, so it is cleared right before each one.
+        errno = 0;
+        const dirent* entry = ::readdir(directory.get());
+        if (!entry) {
+            if (errno != 0) {
+                throw fs::filesystem_error("cannot read directory", folder, std::error_code{errno, std::generic_category()});
+            }
+            break;
+        }
+        const std::string_view name{entry->d_name};
+        if (name != "." && name != "..") {
+            names.emplace_back(name);
+        }
+    }
+#endif
+    return names;
+}
+
+#if !defined(_WIN32)
+// Removes every entry of an open folder, emptying subfolders first, and closes the descriptor it takes.
+// An entry the system refuses to remove is left exactly as it is, since another name may share its contents.
+// Nothing here allocates through operator new, so running out of memory cannot stop a dropped database's files from going.
+// Each pass rereads the folder, since removing entries while listing it may skip some, and the passes stop once one removes nothing.
+void remove_entries(int folder) noexcept {
+    DIR* listing = ::fdopendir(folder);
+    if (!listing) {
+        ::close(folder);
+        return;
+    }
+    for (bool removed = true; removed;) {
+        removed = false;
+        ::rewinddir(listing);
+        while (const dirent* entry = ::readdir(listing)) {
+            const char* name = entry->d_name;
+            if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) {
+                continue;
+            }
+            if (::unlinkat(::dirfd(listing), name, 0) == 0) {
+                removed = true;
+                continue;
+            }
+            const int child = ::openat(::dirfd(listing), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child >= 0) {
+                remove_entries(child);
+                removed = ::unlinkat(::dirfd(listing), name, AT_REMOVEDIR) == 0 || removed;
+            }
+        }
+    }
+    ::closedir(listing);
+}
+#endif
+
+// Removes a folder and everything in it as far as it can, leaving what it cannot remove for a later cleanup.
+void remove_folder(const fs::path& path) noexcept {
+#if defined(_WIN32)
+    try {
+        fs::remove_all(path);
+    } catch (...) {
+    }
+#else
+    const int folder = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (folder >= 0) {
+        remove_entries(folder);
+        ::rmdir(path.c_str());
+    }
+#endif
+}
+
+
+// Names a file a failed statement created and could not remove, or nothing when it was removed.
+std::string leftover(const fs::path& path, const std::error_code& error) {
+    return error ? ", and " + path.string() + " could not be removed: " + error.message() : std::string{};
+}
+
+// Writes a whole file and checks it after closing, since a full disk may fail only when the last bytes are flushed.
+template <class Write>
+void write_file(const fs::path& path, std::ios::openmode mode, Write write) {
+    std::ofstream out{path, mode | std::ios::trunc};
+    write(out);
+    out.close();
+    if (!out) {
+        throw std::runtime_error("cannot write " + path.string());
+    }
+}
+
 DataType value_type(const std::string& text) {
     const std::string folded = lower_case(text);
     if (folded == "true" || folded == "false") {
@@ -171,15 +287,29 @@ void Catalog::create_database(const std::string& name, bool if_not_exists) {
     fs::create_directory(path);
 }
 
-void Catalog::drop_database(const std::string& name, bool if_exists) {
+fs::path Catalog::drop_database(const std::string& name, bool if_exists) {
     const fs::path path = folder(name);
     if (!fs::is_directory(path)) {
         if (if_exists) {
-            return;
+            return {};
         }
         throw std::invalid_argument("unknown database '" + name + "'");
     }
-    fs::remove_all(path);
+    // Renaming onto an existing empty folder would replace it, so the hidden name is one that nothing holds yet.
+    static std::mt19937_64 random{std::random_device{}()};
+    fs::path parked;
+    do {
+        parked = root_ / (".rqe-dropped-" + std::to_string(random()));
+    } while (fs::exists(fs::symlink_status(parked)));
+    // Moving the folder aside is the one step that drops the database, so it is either whole or gone.
+    fs::rename(path, parked);
+    // Only this folder is ever removed, and anything the system refuses to delete stays in it for the user to remove.
+    remove_folder(parked);
+    std::error_code ignored;
+    if (fs::exists(fs::symlink_status(parked, ignored))) {
+        return parked;
+    }
+    return {};
 }
 
 bool Catalog::has_database(const std::string& name) const {
@@ -188,9 +318,10 @@ bool Catalog::has_database(const std::string& name) const {
 
 std::vector<std::string> Catalog::databases() const {
     std::vector<std::string> names;
-    for (const auto& entry : fs::directory_iterator(root_)) {
-        if (entry.is_directory()) {
-            names.push_back(entry.path().filename().string());
+    for (auto& name : names_in(root_)) {
+        // A hidden folder is a dropped database still being removed, never one a name can reach.
+        if (!name.starts_with(".") && fs::is_directory(root_ / name)) {
+            names.push_back(std::move(name));
         }
     }
     std::sort(names.begin(), names.end());
@@ -202,9 +333,11 @@ std::vector<std::string> Catalog::tables(const std::string& database) const {
         throw std::invalid_argument("unknown database '" + database + "'");
     }
     std::vector<std::string> names;
-    for (const auto& entry : fs::directory_iterator(folder(database))) {
-        if (entry.path().extension() == ".schema") {
-            names.push_back(entry.path().stem().string());
+    const fs::path database_folder = folder(database);
+    for (const auto& name : names_in(database_folder)) {
+        const fs::path file = database_folder / name;
+        if (file.extension() == ".schema" && fs::is_regular_file(file)) {
+            names.push_back(file.stem().string());
         }
     }
     std::sort(names.begin(), names.end());
@@ -212,7 +345,8 @@ std::vector<std::string> Catalog::tables(const std::string& database) const {
 }
 
 bool Catalog::has_table(const std::string& database, const std::string& table) const {
-    return fs::exists(folder(database) / (checked_name(table, "Table") + ".schema"));
+    // Only a schema file makes a table, so a directory that happens to share the name is not one.
+    return fs::is_regular_file(folder(database) / (checked_name(table, "Table") + ".schema"));
 }
 
 TableInfo Catalog::table(const std::string& database, const std::string& table) const {
@@ -221,10 +355,14 @@ TableInfo Catalog::table(const std::string& database, const std::string& table) 
     }
     const std::string name = checked_name(table, "Table");
     const fs::path schema_file = folder(database) / (name + ".schema");
-    std::ifstream in{schema_file};
-    if (!in) {
+    // Only a schema file names a table, so a directory that shares the name is reported as unknown.
+    CheckedFileBuffer buffer{schema_file};
+    if (!buffer.is_open() || !fs::is_regular_file(schema_file)) {
         throw std::invalid_argument("unknown table '" + table + "' in database '" + database + "'");
     }
+    // A failed read throws, whether a disk error from the buffer or a lack of memory in the stream, instead of cutting the schema short.
+    std::istream in{&buffer};
+    in.exceptions(std::ios::badbit);
     std::vector<Column> columns;
     std::vector<bool> unique;
     std::string line;
@@ -234,6 +372,7 @@ TableInfo Catalog::table(const std::string& database, const std::string& table) 
         }
         std::vector<std::string> parts;
         std::stringstream fields{line};
+        fields.exceptions(std::ios::badbit);
         for (std::string part; std::getline(fields, part, '\t');) {
             parts.push_back(part);
         }
@@ -243,17 +382,29 @@ TableInfo Catalog::table(const std::string& database, const std::string& table) 
         columns.emplace_back(parts[0], parse_type(parts[1], schema_file), parts[2] == "nullable");
         unique.push_back(parts[3] == "unique");
     }
+    if (columns.empty()) {
+        throw std::invalid_argument("schema file " + schema_file.string() + " lists no columns");
+    }
     return TableInfo{name, Schema{std::move(columns)}, std::move(unique), folder(database) / (name + ".csv")};
 }
 
-TableInfo Catalog::create_table(const std::string& database, const std::string& table, const Schema& schema,
-                                const std::vector<bool>& unique) {
+void Catalog::check_new_table(const std::string& database, const std::string& table, const Schema& schema) const {
     if (!has_database(database)) {
         throw std::invalid_argument("unknown database '" + database + "'");
     }
     const std::string name = checked_name(table, "Table");
     if (has_table(database, name)) {
         throw std::invalid_argument("table '" + table + "' already exists");
+    }
+    // A data file without a schema is not a table, but it may be a file someone placed there, so it is never replaced.
+    // Anything else at the schema's name, such as a link, is kept the same way, and a directory fails publication on its own.
+    const auto existing = fs::symlink_status(folder(database) / (name + ".csv"));
+    if (fs::exists(existing) && !fs::is_directory(existing)) {
+        throw std::invalid_argument("database '" + database + "' already holds a file " + name + ".csv, which CREATE TABLE will not replace");
+    }
+    const auto schema_entry = fs::symlink_status(folder(database) / (name + ".schema"));
+    if (fs::exists(schema_entry) && !fs::is_directory(schema_entry)) {
+        throw std::invalid_argument("database '" + database + "' already holds an entry " + name + ".schema, which CREATE TABLE will not replace");
     }
     if (schema.column_count() == 0) {
         throw std::invalid_argument("a table needs at least one column");
@@ -269,47 +420,160 @@ TableInfo Catalog::create_table(const std::string& database, const std::string& 
             }
         }
     }
-    const fs::path data = folder(database) / (name + ".csv");
-    {
-        std::ofstream out{data, std::ios::binary | std::ios::trunc};
-        for (std::size_t i = 0; i < schema.column_count(); i++) {
-            out << (i == 0 ? "" : ",") << csv_field(schema.column(i).name, ',');
-        }
-        out << '\n';
-        if (!out) {
-            throw std::runtime_error("cannot write " + data.string());
-        }
-    }
-    // The schema file is written last, so a table exists only once its data file does.
-    const fs::path schema_file = folder(database) / (name + ".schema");
-    std::ofstream out{schema_file, std::ios::trunc};
-    for (std::size_t i = 0; i < schema.column_count(); i++) {
-        const auto& column = schema.column(i);
-        out << column.name << '\t' << type_token(column.type) << '\t' << (column.nullable ? "nullable" : "not null")
-            << '\t' << (i < unique.size() && unique[i] ? "unique" : "-") << '\n';
-    }
-    if (!out) {
-        throw std::runtime_error("cannot write " + schema_file.string());
-    }
-    out.close();
-    return this->table(database, name);
 }
 
-void Catalog::drop_table(const std::string& database, const std::string& table, bool if_exists) {
+TableInfo Catalog::create_table(const std::string& database, const std::string& table, const Schema& schema,
+                                const std::vector<bool>& unique, const fs::path& rows) {
+    check_new_table(database, table, schema);
+    const std::string name = checked_name(table, "Table");
+    const fs::path data = folder(database) / (name + ".csv");
+    const fs::path schema_file = folder(database) / (name + ".schema");
+    // Both files are written under scratch names, or the data is the caller's staged rows, and renamed into place.
+    // The schema goes last, since it is what makes the table exist, so a failed CREATE leaves no table.
+    const fs::path data_scratch = rows.empty() ? scratch_path(database, name) : rows;
+    const fs::path schema_scratch = scratch_path(database, name);
+    bool data_published = false;
+    bool schema_published = false;
+    try {
+        if (rows.empty()) {
+            write_file(data_scratch, std::ios::binary, [&](std::ostream& out) {
+                for (std::size_t i = 0; i < schema.column_count(); i++) {
+                    out << (i == 0 ? "" : ",") << csv_field(schema.column(i).name, ',');
+                }
+                out << '\n';
+            });
+        }
+        write_file(schema_scratch, std::ios::out, [&](std::ostream& out) {
+            for (std::size_t i = 0; i < schema.column_count(); i++) {
+                const auto& column = schema.column(i);
+                out << column.name << '\t' << type_token(column.type) << '\t' << (column.nullable ? "nullable" : "not null")
+                    << '\t' << (i < unique.size() && unique[i] ? "unique" : "-") << '\n';
+            }
+        });
+        publish_new_file(data_scratch, data);
+        data_published = true;
+        publish_new_file(schema_scratch, schema_file);
+        schema_published = true;
+        // Reading the table back is the last step that can fail, so it still rolls the files back.
+        return this->table(database, name);
+    } catch (...) {
+        (void)discard_file(data_scratch);
+        (void)discard_file(schema_scratch);
+        // Every published file that cannot be withdrawn is named, since each one alone blocks a retry.
+        const std::error_code schema_left = schema_published ? discard_file(schema_file) : std::error_code{};
+        const std::error_code data_left = data_published ? discard_file(data) : std::error_code{};
+        if (schema_left || data_left) {
+            rethrow_adding(leftover(schema_file, schema_left) + leftover(data, data_left));
+        }
+        throw;
+    }
+}
+
+fs::path Catalog::drop_table(const std::string& database, const std::string& table, bool if_exists) {
     if (!has_table(database, table)) {
         if (if_exists) {
-            return;
+            return {};
         }
         throw std::invalid_argument("unknown table '" + table + "'");
     }
     const std::string name = checked_name(table, "Table");
-    fs::remove(folder(database) / (name + ".schema"));
-    fs::remove(folder(database) / (name + ".csv"));
+    const fs::path schema_file = folder(database) / (name + ".schema");
+    const fs::path data = folder(database) / (name + ".csv");
+    // Not const, so returning it moves rather than copies, and nothing allocates once the table is gone.
+    fs::path parked = scratch_path(database, name);
+    // The data file moves aside first and the schema goes last, so the table is either still whole or gone.
+    const bool has_data = fs::exists(data);
+    if (has_data) {
+        fs::rename(data, parked);
+    }
+    try {
+        fs::remove(schema_file);
+    } catch (...) {
+        // A data file that cannot be moved back is named with both paths, so the table's rows can be restored by hand.
+        std::error_code restore;
+        if (has_data) {
+            fs::rename(parked, data, restore);
+        }
+        if (restore) {
+            rethrow_adding(", and the table's data file stays at " + parked.string() + ", since it could not be moved back to " +
+                           data.string() + ": " + restore.message());
+        }
+        throw;
+    }
+    // The table is gone, and a moved data file the system refuses to remove is left as it is and returned for the caller to report.
+    if (has_data && discard_file(parked)) {
+        return parked;
+    }
+    return {};
+}
+
+void append_rows(const fs::path& from, const fs::path& to, MemoryBudget& memory, std::size_t buffer_bytes) {
+    const auto fail = [&to] { return std::runtime_error("cannot append rows to " + to.string()); };
+    const auto charge = memory.reserve(buffer_bytes);
+    std::vector<char> buffer(buffer_bytes);
+    std::ifstream in;
+    in.rdbuf()->pubsetbuf(nullptr, 0);
+    in.open(from, std::ios::binary);
+    // The header is skipped rather than read, so even a very long one takes no memory.
+    if (!in.is_open() || !in.ignore(std::numeric_limits<std::streamsize>::max(), '\n') || in.eof()) {
+        throw fail();
+    }
+    const std::uintmax_t rows_bytes = fs::file_size(from) - static_cast<std::uintmax_t>(in.gcount());
+    const std::uintmax_t size = fs::file_size(to);
+    bool ends_line = true;
+    if (size > 0) {
+        std::ifstream last;
+        last.rdbuf()->pubsetbuf(nullptr, 0);
+        last.open(to, std::ios::binary);
+        char byte = 0;
+        if (!last || !last.seekg(-1, std::ios::end) || !last.get(byte)) {
+            throw fail();
+        }
+        ends_line = byte == '\n';
+    }
+    try {
+        std::ofstream out;
+        out.rdbuf()->pubsetbuf(nullptr, 0);
+        out.open(to, std::ios::binary | std::ios::app);
+        if (!ends_line) {
+            out.put('\n');
+        }
+        std::uintmax_t copied = 0;
+        while (out) {
+            in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const std::streamsize count = in.gcount();
+            if (count <= 0) {
+                break;
+            }
+            out.write(buffer.data(), count);
+            copied += static_cast<std::uintmax_t>(count);
+        }
+        out.close();
+        if (!out || in.bad() || copied != rows_bytes || fs::file_size(to) != size + (ends_line ? 0 : 1) + rows_bytes) {
+            throw fail();
+        }
+    } catch (...) {
+        std::error_code error;
+        fs::resize_file(to, size, error);
+        // A table that cannot be cut back may keep some of the new rows, so the error says how to tell, and that a retry could repeat them.
+        if (error) {
+            rethrow_adding(", and its original length of " + std::to_string(size) + " bytes could not be restored (" + error.message() +
+                           "), so it may hold some of the new rows: check the table before running the INSERT again");
+        }
+        throw;
+    }
 }
 
 fs::path Catalog::scratch_path(const std::string& database, const std::string& table) const {
     static std::mt19937_64 random{std::random_device{}()};
-    return folder(database) / ("." + checked_name(table, "Table") + "-" + std::to_string(random()) + ".tmp");
+    // The name leaves the table out, so a table name near the file name limit still has room for its scratch file.
+    // It is one that nothing holds yet, so writing or renaming to it never touches someone else's file.
+    (void)checked_name(table, "Table");
+    fs::path path;
+    do {
+        path = folder(database) / (".scratch-" + std::to_string(random()) + ".tmp");
+    } while (fs::exists(fs::symlink_status(path)));
+    return path;
 }
 
 char delimiter_for(const fs::path& file) {
@@ -317,10 +581,13 @@ char delimiter_for(const fs::path& file) {
 }
 
 Schema infer_schema(const fs::path& file) {
-    std::ifstream in{file, std::ios::binary};
-    if (!in) {
+    CheckedFileBuffer buffer{file};
+    if (!buffer.is_open()) {
         throw std::invalid_argument("cannot open " + file.string());
     }
+    // A failed read throws, rather than looking like the end of the file and inferring from part of it.
+    std::istream in{&buffer};
+    in.exceptions(std::ios::badbit);
     // A UTF-8 byte-order mark, as spreadsheets often write, is not part of the first column's name.
     std::array<char, 3> mark{};
     in.read(mark.data(), mark.size());

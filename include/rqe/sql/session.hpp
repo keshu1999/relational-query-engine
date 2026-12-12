@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -63,10 +64,13 @@ private:
     StatementResult insert(const Insert& insert);
     StatementResult update(const Update& update);
     StatementResult remove(const Delete& remove);
+    // Builds a statement's result from the rows its staging wrote, before the table changes.
+    // A change that finished is then never reported as failed, since nothing after it allocates.
+    using Report = std::function<StatementResult(std::uint64_t rows)>;
     // Appends the rows of a plan shaped like the table, after checking UNIQUE over the old and new rows together.
-    std::uint64_t append(const TableInfo& table, const Plan& rows);
+    StatementResult append(const TableInfo& table, const Plan& rows, const Report& report);
     // Replaces a table's file with the rows of a plan shaped like it.
-    std::uint64_t rewrite(const TableInfo& table, const Plan& rows);
+    StatementResult rewrite(const TableInfo& table, const Plan& rows, const Report& report);
     void check_unique(const TableInfo& table, const std::vector<std::filesystem::path>& files) const;
 
     SessionOptions options_;

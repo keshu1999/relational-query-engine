@@ -57,6 +57,7 @@ add_library(rqe
     src/storage/modeled_device.cpp
     src/storage/result_writer.cpp
     src/storage/csv.cpp
+    src/storage/publish_file.cpp
     src/operator/csv_scan.cpp
 )
 
@@ -104,6 +105,7 @@ add_library(rqe_sql
     src/sql/expression.cpp
     src/sql/operators.cpp
     src/sql/catalog.cpp
+    src/sql/checked_file.cpp
     src/sql/planner.cpp
     src/sql/session.cpp
     src/sql/shell.cpp

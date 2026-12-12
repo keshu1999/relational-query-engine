@@ -19,6 +19,8 @@ struct StatementStats {
 
     // Adds a finished context's counters and keeps the largest peak, since a statement's plans run one after another.
     void add(const ExecutionContext& context);
+    // Keeps the largest peak without allocating, for work that ends after a change is already made.
+    void note_peak(std::size_t bytes) noexcept;
 };
 
 // What the shell shows after a statement while .stats is on.

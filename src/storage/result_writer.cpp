@@ -1,4 +1,5 @@
 #include "rqe/storage/result_writer.hpp"
+#include "rqe/storage/publish_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
 
 #include <stdexcept>
@@ -60,8 +61,14 @@ RunFileInfo write_result(const Plan& plan, const std::filesystem::path& destinat
         throw;
     }
     const auto info = writer.finish();
-    // Atomically publish without replacing an existing destination.
-    std::filesystem::create_hard_link(staging.path(), resolved);
+    // Publish atomically without replacing an existing destination, and leave the file under no other name.
+    try {
+        publish_new_file(staging.path(), resolved);
+    } catch (...) {
+        // The publication error is already on its way, and a staged file that stays is named nowhere else.
+        (void)discard_file(staging.path());
+        throw;
+    }
     return info;
 }
 

@@ -1,6 +1,7 @@
 #include "rqe/storage/csv.hpp"
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/storage/result_writer.hpp"
+#include "rqe/storage/publish_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
 
 #include <algorithm>
@@ -211,8 +212,14 @@ std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destinati
     if (std::fclose(file.release()) != 0) {
         io_error("Cannot close CSV output", staging.path(), errno);
     }
-    // Atomically publish without replacing an existing destination.
-    std::filesystem::create_hard_link(staging.path(), resolved);
+    // Publish atomically without replacing an existing destination, and leave the file under no other name.
+    try {
+        publish_new_file(staging.path(), resolved);
+    } catch (...) {
+        // The publication error is already on its way, and a staged file that stays is named nowhere else.
+        (void)discard_file(staging.path());
+        throw;
+    }
     return rows;
 }
 

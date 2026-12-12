@@ -142,6 +142,10 @@ void StatementStats::add(const ExecutionContext& context) {
     plans++;
 }
 
+void StatementStats::note_peak(std::size_t bytes) noexcept {
+    peak_bytes = std::max(peak_bytes, bytes);
+}
+
 std::string format_stats(const StatsReport& report, bool color) {
     const ExecutionStats& stats = report.stats.execution;
     Writer out{color};

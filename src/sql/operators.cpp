@@ -11,11 +11,11 @@ namespace rqe::sql {
 
 namespace {
 
+// Keeps its own schema and expressions, which share the bound trees, so it may outlive its plan.
 class ComputeIterator final : public Iterator {
 public:
-    ComputeIterator(std::unique_ptr<Iterator> child, const Schema& schema, const std::vector<BoundPtr>& expressions,
-                    ExecutionContext& context)
-        : child_(std::move(child)), schema_(schema), expressions_(expressions), context_(context) {}
+    ComputeIterator(std::unique_ptr<Iterator> child, Schema schema, std::vector<BoundPtr> expressions, ExecutionContext& context)
+        : child_(std::move(child)), schema_(std::move(schema)), expressions_(std::move(expressions)), context_(context) {}
 
     void open() override {
         if (is_open_) {
@@ -59,8 +59,8 @@ public:
 
 private:
     std::unique_ptr<Iterator> child_;
-    const Schema& schema_;
-    const std::vector<BoundPtr>& expressions_;
+    Schema schema_;
+    std::vector<BoundPtr> expressions_;
     ExecutionContext& context_;
     std::int64_t rownum_ = 0;
     bool is_open_ = false;
@@ -142,11 +142,12 @@ struct Accumulator {
     std::optional<Value> extreme;
 };
 
+// Keeps its own aggregates and schema, so it may outlive its plan.
 class GlobalAggregateIterator final : public Iterator {
 public:
-    GlobalAggregateIterator(std::unique_ptr<Iterator> child, const std::vector<Aggregate>& aggregates,
-                            const Schema& schema, ExecutionContext& context)
-        : child_(std::move(child)), aggregates_(aggregates), schema_(schema), context_(context) {}
+    GlobalAggregateIterator(std::unique_ptr<Iterator> child, std::vector<Aggregate> aggregates, Schema schema,
+                            ExecutionContext& context)
+        : child_(std::move(child)), aggregates_(std::move(aggregates)), schema_(std::move(schema)), context_(context) {}
 
     void open() override {
         if (is_open_) {
@@ -248,8 +249,8 @@ private:
     }
 
     std::unique_ptr<Iterator> child_;
-    const std::vector<Aggregate>& aggregates_;
-    const Schema& schema_;
+    std::vector<Aggregate> aggregates_;
+    Schema schema_;
     ExecutionContext& context_;
     bool is_open_ = false;
     bool done_ = false;
