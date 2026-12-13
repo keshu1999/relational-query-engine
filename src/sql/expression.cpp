@@ -4,6 +4,7 @@
 #include "rqe/sql/text.hpp"
 
 #include <array>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -564,6 +565,46 @@ BoundPtr bind_column(std::size_t index, DataType type, bool nullable) {
     return bound;
 }
 
+namespace {
+
+// Two literals match only as one value of one type, and doubles bit for bit, so 0.0 and -0.0, which print differently, stay apart.
+bool same_literal(const Value& left, const Value& right) {
+    if (left.type() != right.type() || left.is_null() != right.is_null()) {
+        return false;
+    }
+    if (left.is_null()) {
+        return true;
+    }
+    if (left.type() == DataType::Double) {
+        const double a = std::get<double>(left.storage());
+        const double b = std::get<double>(right.storage());
+        return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b);
+    }
+    return compare_values(left, right) == 0;
+}
+
+}
+
+bool same_bound(const Bound& left, const Bound& right) {
+    if (left.kind != right.kind || left.type != right.type || left.nullable != right.nullable || left.untyped_null != right.untyped_null ||
+        left.column != right.column || left.negated != right.negated || left.op != right.op ||
+        left.literal.has_value() != right.literal.has_value() || left.args.size() != right.args.size()) {
+        return false;
+    }
+    if (left.literal && !same_literal(*left.literal, *right.literal)) {
+        return false;
+    }
+    // A CASE without an operand or an ELSE holds an empty argument, which matches only another empty one.
+    for (std::size_t i = 0; i < left.args.size(); i++) {
+        const Bound* a = left.args[i].get();
+        const Bound* b = right.args[i].get();
+        if (a == nullptr || b == nullptr ? a != b : !same_bound(*a, *b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string display_text(const Value& value) {
     return value.is_null() ? "NULL" : text_of(value);
 }
@@ -919,6 +960,18 @@ bool has_aggregate(const Expr& expr) {
     }
     for (const auto& arg : expr.args) {
         if (arg && has_aggregate(*arg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_subquery(const Expr& expr) {
+    if (expr.query) {
+        return true;
+    }
+    for (const auto& arg : expr.args) {
+        if (arg && has_subquery(*arg)) {
             return true;
         }
     }

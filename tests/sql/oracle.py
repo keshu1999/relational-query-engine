@@ -14,6 +14,7 @@ import argparse
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,8 @@ TABLES = {
     "t2": [("id", "int"), ("t1_id", "int"), ("c", "int"), ("s", "text"), ("d", "dbl")],
     "t3": [("k", "int"), ("s", "text"), ("n", "int")],
 }
+# Select aliases are often an input column's name, so ORDER BY must take the alias over the column, as SQLite does.
+ALIASES = sorted({name for columns in TABLES.values() for name, _ in columns}) + ["x", "y"]
 ENGINE_TYPES = {"int": "INTEGER", "dbl": "DOUBLE", "text": "TEXT", "bool": "BOOLEAN"}
 SQLITE_TYPES = {"int": "INTEGER", "dbl": "REAL", "text": "TEXT", "bool": "INTEGER"}
 
@@ -246,11 +249,27 @@ def scope_of(table, alias):
     return [(f"{alias}.{name}", kind) for name, kind in TABLES[table]]
 
 
-def order_by(rng, width):
-    # A key without NULLS FIRST or LAST checks the default, which matches SQLite's.
-    keys = [f"{i} {rng.choice(['ASC', 'DESC'])}{rng.choice(['', ' NULLS FIRST', ' NULLS LAST'])}" for i in range(1, width + 1)]
+def alias_some(rng, items):
+    """Gives about a third of the items distinct aliases and returns the aliased items with each item's alias or None."""
+    names = rng.sample(ALIASES, len(items))
+    aliases = [name if rng.random() < 0.35 else None for name in names]
+    return [both(item, f" AS {alias}") if alias else item for item, alias in zip(items, aliases)], aliases
+
+
+def order_by(rng, width, aliases=None, items=None):
+    # Every column is a key, so the order is total, and a key without NULLS FIRST or LAST checks the default, which matches SQLite's.
+    # Some keys name their column by its alias or repeat its expression, which must find the same column as its position.
+    # A bare number would be read as a position, so only an expression over a column is repeated.
+    keys = []
+    for i in range(width):
+        key = str(i + 1)
+        if aliases and aliases[i] and rng.random() < 0.5:
+            key = aliases[i]
+        elif items and re.search(r"\b[a-z]\.[a-z_]", items[i] if isinstance(items[i], str) else items[i][0]) and rng.random() < 0.25:
+            key = items[i]
+        keys.append(both(key, f" {rng.choice(['ASC', 'DESC'])}{rng.choice(['', ' NULLS FIRST', ' NULLS LAST'])}"))
     rng.shuffle(keys)
-    return " ORDER BY " + ", ".join(keys)
+    return both(" ORDER BY ", *sum(([k, ", "] for k in keys), [])[:-1])
 
 
 def limit(rng):
@@ -326,7 +345,8 @@ def make_query(gen):
             if rng.random() < 0.4:
                 having = both(" HAVING ", gen.aggregate(scope, numeric=True), f" {rng.choice(['>', '<', '<>', '>='])} ", str(rng.randint(-5, 40)))
         items = keys + aggregates
-        query = both("SELECT ", *sum(([i, ", "] for i in items), [])[:-1], " FROM ", source, where, " GROUP BY ",
+        named, aliases = alias_some(rng, items)
+        query = both("SELECT ", *sum(([i, ", "] for i in named), [])[:-1], " FROM ", source, where, " GROUP BY ",
                      *sum(([k, ", "] for k in keys), [])[:-1], having)
         width = len(items)
     elif shape == "global":
@@ -336,14 +356,16 @@ def make_query(gen):
             rng.shuffle(items)
         query = both("SELECT ", *sum(([i, ", "] for i in items), [])[:-1], " FROM ", source, where)
         width = len(items)
+        aliases, items = None, None
     else:
         items = [gen.value(scope, rng.choice(["int", "dbl", "text"])) for _ in range(rng.randint(1, 4))]
         distinct = "DISTINCT " if shape == "distinct" else ""
-        query = both("SELECT ", distinct, *sum(([i, ", "] for i in items), [])[:-1], " FROM ", source, where)
+        named, aliases = alias_some(rng, items)
+        query = both("SELECT ", distinct, *sum(([i, ", "] for i in named), [])[:-1], " FROM ", source, where)
         width = len(items)
     ordered = rng.random() < 0.5
     if ordered:
-        query = both(query, order_by(rng, width), limit(rng) if rng.random() < 0.5 else "")
+        query = both(query, order_by(rng, width, aliases, items), limit(rng) if rng.random() < 0.5 else "")
     return query + (ordered,)
 
 

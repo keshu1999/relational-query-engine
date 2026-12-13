@@ -1049,9 +1049,8 @@ private:
         std::vector<BoundPtr> expressions;
         std::vector<Column> columns;
         std::vector<const Expr*> sources;
-        // The input column each column h.* selected comes from, so that ORDER BY h.id finds it.
-        // Other selected columns are looked up only when an ORDER BY item needs it, so a wide select pays nothing for this.
-        std::vector<std::optional<std::size_t>> origins;
+        // Only a column named by an alias or by table.* can be named in ORDER BY, as in SQLite, and another is found by its expression.
+        std::vector<bool> named;
         for (const auto& item : core.items) {
             if (item.star) {
                 if (!core.from) {
@@ -1066,7 +1065,7 @@ private:
                     expressions.push_back(column_ref(i, (*scope)[i]));
                     columns.emplace_back((*scope)[i].name, (*scope)[i].type, (*scope)[i].nullable);
                     sources.push_back(nullptr);
-                    origins.push_back(i);
+                    named.push_back(true);
                 }
                 if (!any) {
                     throw std::invalid_argument("no table named '" + item.star_table + "' for " + item.star_table + ".*");
@@ -1077,7 +1076,7 @@ private:
             const auto& bound = *expressions.back();
             columns.emplace_back(output_name(item), bound.type, bound.nullable || bound.untyped_null);
             sources.push_back(item.expr.get());
-            origins.push_back(std::nullopt);
+            named.push_back(!item.alias.empty());
         }
         const std::size_t visible = columns.size();
 
@@ -1086,14 +1085,19 @@ private:
             for (const auto& item : *order) {
                 // Only the visible columns can be named, so a hidden sort key never captures a later item.
                 std::optional<std::size_t> index =
-                    output_position(*item.expr, std::span<const Column>{columns.data(), visible}, sources, origins, scope.get());
+                    output_position(*item.expr, std::span<const Column>{columns.data(), visible}, named, sources);
                 if (!index) {
-                    if (core.distinct) {
-                        fail_at(*item.expr, "with SELECT DISTINCT, ORDER BY must name a selected column");
+                    // Binding comes first, so an ambiguous or unknown name reports itself even under DISTINCT.
+                    BoundPtr bound = bind_expression(*item.expr, *scope, full);
+                    index = bound_position(*item.expr, *bound, std::span<const BoundPtr>{expressions.data(), visible}, sources);
+                    if (!index) {
+                        if (core.distinct) {
+                            fail_at(*item.expr, "with SELECT DISTINCT, ORDER BY must name a selected column");
+                        }
+                        expressions.push_back(std::move(bound));
+                        columns.emplace_back("(sort key " + std::to_string(columns.size() - visible + 1) + ")", expressions.back()->type, true);
+                        index = columns.size() - 1;
                     }
-                    expressions.push_back(bind_expression(*item.expr, *scope, full));
-                    columns.emplace_back("(sort key " + std::to_string(columns.size() - visible + 1) + ")", expressions.back()->type, true);
-                    index = columns.size() - 1;
                 }
                 key.push_back(order_column(*index, item));
             }
@@ -1128,24 +1132,10 @@ private:
                          nulls_first ? NullOrder::First : NullOrder::Last};
     }
 
-    // The input column a selected plain column reads, found with one lookup, or nothing for any other expression.
-    // A name the select list bound is never ambiguous here, and one that only the grouping hook could bind is simply not found.
-    static std::optional<std::size_t> origin_of(const Expr& expr, const Scope& scope) {
-        if (expr.kind != ExprKind::Column) {
-            return std::nullopt;
-        }
-        try {
-            return resolve(expr, scope);
-        } catch (const std::invalid_argument&) {
-            return std::nullopt;
-        }
-    }
-
-    // An ORDER BY item names a visible output column by position, by alias or name, or by repeating its expression.
-    // origins holds the input column of each column s.* selected, so s.name finds it, and a selected name is looked up when needed.
-    static std::optional<std::size_t> output_position(const Expr& expr, std::span<const Column> visible,
-                                                      const std::vector<const Expr*>& sources,
-                                                      const std::vector<std::optional<std::size_t>>& origins, const Scope* scope) {
+    // An ORDER BY item names a visible column by position, by a name the column was given, or by repeating its expression exactly.
+    // Only columns marked named count by name, so a select item without an alias never hides a later alias, as in SQLite.
+    static std::optional<std::size_t> output_position(const Expr& expr, std::span<const Column> visible, const std::vector<bool>& named,
+                                                      const std::vector<const Expr*>& sources) {
         if (expr.kind == ExprKind::Literal && std::holds_alternative<std::int64_t>(expr.literal)) {
             const auto position = std::get<std::int64_t>(expr.literal);
             if (position < 1 || static_cast<std::size_t>(position) > visible.size()) {
@@ -1154,8 +1144,9 @@ private:
             return static_cast<std::size_t>(position - 1);
         }
         if (expr.kind == ExprKind::Column && expr.table.empty()) {
+            const std::string name = lower_case(expr.name);
             for (std::size_t i = 0; i < visible.size(); i++) {
-                if (lower_case(visible[i].name) == lower_case(expr.name)) {
+                if (named[i] && lower_case(visible[i].name) == name) {
                     return i;
                 }
             }
@@ -1166,13 +1157,19 @@ private:
                 return i;
             }
         }
-        if (scope && expr.kind == ExprKind::Column && resolves(expr, *scope)) {
-            const std::optional<std::size_t> wanted = resolve(expr, *scope);
-            for (std::size_t i = 0; i < origins.size(); i++) {
-                const std::optional<std::size_t> origin = origins[i] ? origins[i] : sources[i] ? origin_of(*sources[i], *scope) : std::nullopt;
-                if (wanted && origin && *origin == *wanted) {
-                    return i;
-                }
+        return std::nullopt;
+    }
+
+    // The visible column whose bound expression matches the item's, however each was spelled.
+    // Binding replaces a subquery with its current value, so an expression holding one is matched only by its spelling.
+    static std::optional<std::size_t> bound_position(const Expr& item, const Bound& bound, std::span<const BoundPtr> visible,
+                                                     const std::vector<const Expr*>& sources) {
+        if (has_subquery(item)) {
+            return std::nullopt;
+        }
+        for (std::size_t i = 0; i < visible.size(); i++) {
+            if ((sources[i] == nullptr || !has_subquery(*sources[i])) && same_bound(*visible[i], bound)) {
+                return i;
             }
         }
         return std::nullopt;
@@ -1252,10 +1249,11 @@ private:
             columns.emplace_back(column.name, column.type, column.nullable);
         }
         SortKey key;
+        // After a set operation every output name counts, including one a column got from its own spelling.
+        const std::vector<bool> named(columns.size(), true);
         const std::vector<const Expr*> sources(columns.size(), nullptr);
-        const std::vector<std::optional<std::size_t>> origins(columns.size());
         for (const auto& item : order) {
-            const auto index = output_position(*item.expr, columns, sources, origins, nullptr);
+            const auto index = output_position(*item.expr, columns, named, sources);
             if (!index) {
                 fail_at(*item.expr, "ORDER BY after a set operation must name an output column or position");
             }

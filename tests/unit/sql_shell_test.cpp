@@ -1225,6 +1225,64 @@ void test_order_by_hidden_keys() {
                    "a column named like a hidden key was captured by it");
 }
 
+// An ORDER BY name means the first column an alias or table.* named, as in SQLite, and otherwise an expression over the input.
+// That expression finds a selected column however it is spelled, while expressions that differ in any part stay apart.
+void test_order_by_names() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, o1 INTEGER);"
+                                             "INSERT INTO h VALUES (1,0,2),(2,0,1),(3,1,0);"
+                                             "CREATE TABLE a (id INTEGER, v INTEGER); INSERT INTO a VALUES (1,10),(2,5);"
+                                             "CREATE TABLE b (id INTEGER, w INTEGER); INSERT INTO b VALUES (1,7),(2,3);"
+                                             "CREATE TABLE labels (s TEXT); INSERT INTO labels VALUES ('a'),('a/'); CREATE TABLE t (x INTEGER);");
+    require(setup.code == 0, setup.err.c_str());
+    const auto rows = [&](const std::string& query, const std::string& expected, const char* message) {
+        require_output(run(directory.path(), start + query), "Using database d.\n" + expected, message);
+    };
+    const auto error = [&](const std::string& query, const std::string& reason, const char* message) {
+        require_error(run(directory.path(), start + query), reason, message);
+    };
+    rows("SELECT id, -id AS id FROM h ORDER BY id LIMIT 1;", "id,id\n3,-3\n", "an alias lost to an earlier column's own name");
+    rows("SELECT id, -id id FROM h ORDER BY id LIMIT 1;", "id,id\n3,-3\n", "an alias without AS lost to an earlier column's own name");
+    rows("SELECT h.*, -id AS id FROM h ORDER BY id LIMIT 1;", "id,k,o1,id\n1,0,2,-1\n", "a column from h.* lost its name to a later alias");
+    rows("SELECT -id AS id, h.* FROM h ORDER BY id LIMIT 1;", "id,id,k,o1\n-3,3,1,0\n", "an alias lost to a later column from h.*");
+    rows("SELECT * FROM a JOIN b ON a.id = b.id ORDER BY id DESC;", "id,v,id,w\n2,5,2,3\n1,10,1,7\n",
+         "a name that * gave twice did not mean its first column");
+    error("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id ORDER BY id;", "ambiguous", "a name two tables share was taken from a column's own name");
+    error("SELECT DISTINCT a.id, b.id FROM a JOIN b ON a.id = b.id ORDER BY id;", "ambiguous", "DISTINCT hid an ambiguous ORDER BY name");
+    rows("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id ORDER BY a.id DESC;", "id,id\n2,2\n1,1\n", "a qualified name did not settle the ambiguity");
+    error("SELECT DISTINCT id FROM h ORDER BY zz;", "unknown column 'zz'", "DISTINCT hid a misspelled ORDER BY name");
+    error("SELECT DISTINCT k FROM h ORDER BY id;", "ORDER BY must name a selected column", "DISTINCT sorted by a column it does not select");
+    rows("SELECT -id AS id FROM h ORDER BY h.id;", "id\n-1\n-2\n-3\n", "a qualified name was taken for an alias");
+    rows("SELECT o1 AS x, id AS x FROM h ORDER BY x;", "x,x\n0,3\n1,2\n2,1\n", "a later alias won over the first");
+    // Another spelling of a selected column finds it, through grouping too, which DISTINCT needs.
+    rows("SELECT DISTINCT h.k FROM h ORDER BY k DESC;", "k\n1\n0\n", "a plain name did not find a column selected with its table");
+    rows("SELECT DISTINCT h.k, COUNT(*) AS n FROM h GROUP BY k ORDER BY k DESC;", "k,n\n1,1\n0,2\n",
+         "a plain name did not find a grouped column selected with its table");
+    rows("SELECT DISTINCT k, COUNT(*) AS n FROM h GROUP BY k ORDER BY h.k DESC;", "k,n\n1,1\n0,2\n",
+         "a qualified name did not find a grouped column");
+    rows("SELECT DISTINCT k + 1 AS p FROM h ORDER BY K + 1 DESC;", "p\n2\n1\n", "an expression in another case did not find its column");
+    rows("SELECT id % 2 AS p FROM h ORDER BY id % 3, id;", "p\n1\n1\n0\n", "expressions with different literals shared a column");
+    rows("SELECT o1 - id AS p FROM h ORDER BY o1 + id, id;", "p\n1\n-1\n-3\n", "expressions with different operators shared a column");
+    rows("SELECT o1 - id AS p FROM h ORDER BY id - o1;", "p\n1\n-1\n-3\n", "expressions with swapped arguments shared a column");
+    rows("SELECT CASE k WHEN 1 THEN 1 ELSE 0 END AS c FROM h ORDER BY CASE WHEN k = 1 THEN 0 ELSE 1 END, id;", "c\n1\n0\n0\n",
+         "a simple CASE and a searched CASE shared a column");
+    // Literals match bit for bit, and a subquery only by its spelling, since binding replaces it with its current value.
+    rows("SELECT s, s || -0.0 AS label FROM labels ORDER BY s || 0.0 LIMIT 1;", "s,label\na/,a/-0\n",
+         "an ORDER BY key with 0.0 reused a column with -0.0");
+    error("SELECT DISTINCT 0 FROM labels ORDER BY (SELECT COUNT(*) FROM t);", "ORDER BY must name a selected column",
+          "DISTINCT accepted a subquery whose value matched a selected constant");
+    error("SELECT DISTINCT (SELECT MAX(s) FROM labels) AS m FROM labels ORDER BY 'a/';", "ORDER BY must name a selected column",
+          "DISTINCT accepted a constant that matched a selected subquery's value");
+    rows("SELECT DISTINCT (SELECT COUNT(*) FROM t) AS c FROM labels ORDER BY (SELECT COUNT(*) FROM t);", "c\n0\n",
+         "a repeated subquery did not find its column");
+    require(run(directory.path(), "USE d; INSERT INTO t VALUES (5);").code == 0, "the subquery's table did not take a row");
+    error("SELECT DISTINCT 0 FROM labels ORDER BY (SELECT COUNT(*) FROM t);", "ORDER BY must name a selected column",
+          "DISTINCT accepted a subquery once its table had a row");
+    rows("SELECT DISTINCT (SELECT COUNT(*) FROM t) AS c FROM labels ORDER BY (SELECT COUNT(*) FROM t);", "c\n1\n",
+         "a repeated subquery lost its column once its table had a row");
+}
+
 void test_chained_hash_joins() {
     rqe::test::TemporaryDirectory directory;
     std::uint64_t state = 3;
@@ -1427,6 +1485,7 @@ int main() {
         {"mixed keys and quantified comparisons", test_mixed_keys_and_quantified},
         {"inner ON condition before an outer join", test_inner_condition_before_outer_join},
         {"ORDER BY hidden keys", test_order_by_hidden_keys},
+        {"ORDER BY names", test_order_by_names},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},
         {"stats", test_stats},

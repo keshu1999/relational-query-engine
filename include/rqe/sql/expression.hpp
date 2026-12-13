@@ -63,6 +63,9 @@ using BindHook = std::function<BoundPtr(const Expr&)>;
 // A bound reference to an input column of the given type.
 [[nodiscard]] BoundPtr bind_column(std::size_t index, DataType type, bool nullable);
 
+// Whether two bound expressions match in every node, so two spellings of one expression, such as h.k and k, can share a column.
+[[nodiscard]] bool same_bound(const Bound& left, const Bound& right);
+
 // A value as the shell shows it, with NULL for a missing value and shortest exact text for doubles.
 [[nodiscard]] std::string display_text(const Value& value);
 
@@ -90,6 +93,9 @@ using BindHook = std::function<BoundPtr(const Expr&)>;
 
 // Whether the expression calls COUNT, SUM, MIN, MAX or AVG anywhere outside a subquery.
 [[nodiscard]] bool has_aggregate(const Expr& expr);
+
+// Whether the expression holds a subquery anywhere, as IN, EXISTS, ANY, ALL, or a scalar subquery.
+[[nodiscard]] bool has_subquery(const Expr& expr);
 
 // Whether a function name is one of the aggregates.
 [[nodiscard]] bool is_aggregate_name(const std::string& name);
