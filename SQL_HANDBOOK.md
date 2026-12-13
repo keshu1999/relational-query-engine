@@ -121,7 +121,7 @@ SELECT name, CASE WHEN salary >= 100 THEN 'senior' ELSE 'staff' END AS level FRO
 ```
 
 - **Queries:** `SELECT [DISTINCT]` with `*`, expressions, and `AS`, `INNER`, `LEFT`, `RIGHT`, and `FULL [OUTER] JOIN` on equalities, and comma joins with equalities in `WHERE`.
-- **Grouping:** `GROUP BY` on expressions or select aliases, with `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, and `HAVING`. Aggregate arguments can use `DISTINCT`.
+- **Grouping:** `GROUP BY` on expressions, select aliases, or positions such as `GROUP BY 1`, with `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, and `HAVING`. Aggregate arguments can use `DISTINCT`.
 - **Ordering:** `ORDER BY` a column, alias, position, or expression, with `ASC`, `DESC`, and `NULLS FIRST` or `LAST`, then `LIMIT` and `OFFSET`.
 - **Set operations:** `UNION [ALL]`, `INTERSECT`, and `EXCEPT`.
 - **Conditions:** Comparisons, `AND`, `OR`, and `NOT` under three-valued logic, `IS [NOT] NULL`, `BETWEEN`, `IN` with a list or a subquery, `LIKE` with `%` and `_`, `EXISTS`, `ANY` and `ALL` with every comparison, and scalar subqueries.
@@ -197,6 +197,8 @@ The two join inputs are sorted first, the grouping sort merges five joined rows 
 - **Arithmetic:** Integer division truncates, and division by zero gives `NULL`, as in SQLite.
 - **Text:** `LIKE` matches case. `ROWNUM` numbers rows before `ORDER BY`, as in Oracle. Set operations apply left to right.
 - **Aggregates:** Plain and `DISTINCT` aggregates can appear together. All `DISTINCT` calls in the same query block must use the same expression. For example, `COUNT(*), COUNT(DISTINCT a), SUM(a)` counts all rows, counts distinct non-NULL values of `a`, and sums every non-NULL `a`.
+- **Grouped queries:** Every selected column must be in `GROUP BY` or inside an aggregate, and `SELECT *` cannot be grouped.
+- **Aliases:** Use a select alias on its own in `GROUP BY` or `ORDER BY`. In `WHERE`, `HAVING`, or a larger expression, repeat what the alias stands for, as in `HAVING COUNT(*) > 1`.
 - **Joins:** A join needs at least one equality in `ON`, and an outer join only equalities. Cross joins and subqueries in `FROM` are not supported.
 - **Correlated subqueries:** A subquery that refers to the outer query works as `EXISTS` in the `WHERE` condition of a `SELECT`, joined by `AND`, without `GROUP BY`, `HAVING`, aggregates, or `LIMIT`.
 - **Memory outside the budget:** An `IN` list built from a subquery holds up to 10,000 values outside the budget, and strings a condition makes while it decides one row are not charged either.

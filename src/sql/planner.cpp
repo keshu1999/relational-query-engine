@@ -224,6 +224,14 @@ private:
         return witnessed_filter(std::move(plan), context_.options, predicate_of(std::move(condition)));
     }
 
+    // Join keys must share a type, or both be numbers, which the join compares as DOUBLE.
+    static void check_join_key(const ScopeColumn& left, const ScopeColumn& right, const Expr& at) {
+        if (left.type != right.type && !(numeric(left.type) && numeric(right.type))) {
+            fail_at(at, "join keys " + left.name + " and " + right.name + " have different types (" + sql_type_name(left.type) + " and " +
+                            sql_type_name(right.type) + ")");
+        }
+    }
+
     Relation join(Relation left, Relation right, MergeJoinMode mode,
                   const std::vector<std::pair<std::size_t, std::size_t>>& keys, const Expr& at) const {
         SortKey left_key;
@@ -231,15 +239,12 @@ private:
         const std::size_t left_width = left.scope.size();
         const std::size_t right_width = right.scope.size();
         for (auto [l, r] : keys) {
+            check_join_key(left.scope[l], right.scope[r], at);
             // An INTEGER key meeting a DOUBLE key is compared as DOUBLE, as l = r would be, through a copy that the join's output drops.
             if (left.scope[l].type == DataType::Int64 && right.scope[r].type == DataType::Double) {
                 l = add_double(left, l);
             } else if (left.scope[l].type == DataType::Double && right.scope[r].type == DataType::Int64) {
                 r = add_double(right, r);
-            }
-            if (left.scope[l].type != right.scope[r].type) {
-                fail_at(at, "join keys " + left.scope[l].name + " and " + right.scope[r].name + " have different types (" +
-                                sql_type_name(left.scope[l].type) + " and " + sql_type_name(right.scope[r].type) + ")");
             }
             left_key.emplace_back(l);
             right_key.emplace_back(r);
@@ -416,6 +421,11 @@ private:
         }
         Relation relation = subquery_relation(expr, *expr.query);
         const DataType type = relation.scope[0].type;
+        // The left side is bound and checked first, so a misspelled name or a mismatched type is reported even when the subquery is empty.
+        BoundPtr left = bind_expression(*expr.args[0], scope, subquery_hook(scope, next));
+        if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
+            fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
+        }
         std::vector<Aggregate> facts{Aggregate::count_rows("n"), Aggregate::count(0, "values"), Aggregate::min(0, "low"),
                                      Aggregate::max(0, "high")};
         const GlobalAggregatePlan summary{std::move(relation.plan), facts};
@@ -424,10 +434,6 @@ private:
         const auto non_null = std::get<std::int64_t>(row[1].storage());
         if (rows == 0) {
             return bind_literal(Value{expr.all});
-        }
-        BoundPtr left = bind_expression(*expr.args[0], scope, subquery_hook(scope, next));
-        if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
-            fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
         }
         const auto compare = [&](Value extreme) {
             auto bound = std::make_shared<Bound>();
@@ -724,6 +730,8 @@ private:
             fail_at(conjunct, "IN with a subquery that refers to the outer query is not supported, so write it as EXISTS");
         }
         Relation inner = subquery_relation(conjunct, *conjunct.query);
+        // The key types are checked first, so a mismatch is reported even when an empty subquery decides NOT IN alone.
+        check_join_key(outer.scope[*position], inner.scope[0], conjunct);
         if (negated) {
             // NOT IN over a subquery without rows is TRUE for every row, NULLs included.
             Relation probe = subquery_relation(conjunct, *conjunct.query);
@@ -831,6 +839,7 @@ private:
     };
 
     // Collects aggregate calls once each, keeping each call's identity once so that many calls plan in linear time.
+    // The left side of IN, ANY, or ALL belongs to this query and is searched, while a subquery's own clauses are planned on their own.
     static void collect(const Expr& expr, std::vector<const Expr*>& calls, std::unordered_set<std::string>& seen, bool inside) {
         if (expr.kind == ExprKind::Function && is_aggregate_name(expr.name)) {
             if (inside) {
@@ -844,12 +853,38 @@ private:
             }
             return;
         }
-        if (is_subquery(expr)) {
-            return;
-        }
         for (const auto& arg : expr.args) {
             if (arg) {
                 collect(*arg, calls, seen, inside);
+            }
+        }
+    }
+
+    // The select item a GROUP BY number names by position, which must exist and must not hold an aggregate.
+    static const Expr* item_at(const Expr& key, const SelectCore& core) {
+        const auto position = std::get<std::int64_t>(key.literal);
+        if (position < 1 || static_cast<std::size_t>(position) > core.items.size()) {
+            fail_at(key, "GROUP BY position " + std::to_string(position) + " is out of range");
+        }
+        const Expr& item = *core.items[static_cast<std::size_t>(position - 1)].expr;
+        if (has_aggregate(item)) {
+            fail_at(key, "GROUP BY position " + std::to_string(position) + " names an aggregate");
+        }
+        return &item;
+    }
+
+    // A select alias in HAVING gets a message saying to repeat its expression, unless an input column has that name.
+    static void reject_having_aliases(const Expr& expr, const SelectCore& core, const Scope& input) {
+        if (expr.kind == ExprKind::Column && expr.table.empty() && !resolves(expr, input)) {
+            for (const auto& item : core.items) {
+                if (lower_case(item.alias) == lower_case(expr.name)) {
+                    fail_at(expr, "HAVING cannot use the select alias '" + expr.name + "', so repeat its expression");
+                }
+            }
+        }
+        for (const auto& arg : expr.args) {
+            if (arg) {
+                reject_having_aliases(*arg, core, input);
             }
         }
     }
@@ -864,6 +899,8 @@ private:
             collect(*item.expr, calls, seen, false);
         }
         if (core.having) {
+            // Aliases are checked before anything binds, so an aggregate's argument in HAVING gets this message too.
+            reject_having_aliases(*core.having, core, input.scope);
             collect(*core.having, calls, seen, false);
         }
         if (order) {
@@ -873,14 +910,18 @@ private:
         }
         auto shared_scope = std::make_shared<Scope>(input.scope);
         const BindHook plain = subquery_hook(*shared_scope, {});
-        // A GROUP BY name that is no input column but a select alias groups by that item's expression.
+        // A GROUP BY number is a select item's position, and a name that is no input column but a select alias is that item.
+        // As in SQLite, the first item with the alias is the one used.
         std::vector<const Expr*> group_by;
         for (const auto& key : core.group_by) {
             const Expr* chosen = key.get();
-            if (key->kind == ExprKind::Column && key->table.empty() && !resolves(*key, *shared_scope)) {
+            if (key->kind == ExprKind::Literal && std::holds_alternative<std::int64_t>(key->literal)) {
+                chosen = item_at(*key, core);
+            } else if (key->kind == ExprKind::Column && key->table.empty() && !resolves(*key, *shared_scope)) {
                 for (const auto& item : core.items) {
                     if (item.expr && lower_case(item.alias) == lower_case(key->name)) {
                         chosen = item.expr.get();
+                        break;
                     }
                 }
             }
@@ -1004,6 +1045,10 @@ private:
                 }
             }
             if (expr.kind == ExprKind::Column) {
+                // A name that is no input column gets the usual unknown-column error, from binding it against the input.
+                if (!resolved) {
+                    (void)bind_expression(expr, *shared_scope);
+                }
                 fail_at(expr, "column '" + expr.name + "' must appear in GROUP BY or inside an aggregate");
             }
             return nullptr;

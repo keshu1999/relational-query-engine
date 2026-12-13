@@ -346,8 +346,10 @@ def make_query(gen):
                 having = both(" HAVING ", gen.aggregate(scope, numeric=True), f" {rng.choice(['>', '<', '<>', '>='])} ", str(rng.randint(-5, 40)))
         items = keys + aggregates
         named, aliases = alias_some(rng, items)
+        # The keys come first in the select list, so a key can also be written as its position.
+        written = [str(i + 1) if rng.random() < 0.3 else key for i, key in enumerate(keys)]
         query = both("SELECT ", *sum(([i, ", "] for i in named), [])[:-1], " FROM ", source, where, " GROUP BY ",
-                     *sum(([k, ", "] for k in keys), [])[:-1], having)
+                     *sum(([k, ", "] for k in written), [])[:-1], having)
         width = len(items)
     elif shape == "global":
         items = [gen.aggregate(scope) for _ in range(rng.randint(1, 3))]

@@ -1283,6 +1283,89 @@ void test_order_by_names() {
          "a repeated subquery lost its column once its table had a row");
 }
 
+// A GROUP BY number names a select item by its position, and a grouped query reports a misspelled name or a HAVING alias plainly.
+void test_group_by_positions() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, o1 INTEGER);"
+                                             "INSERT INTO h VALUES (1,0,2),(2,0,1),(3,1,0);");
+    require(setup.code == 0, setup.err.c_str());
+    const auto rows = [&](const std::string& query, const std::string& expected, const char* message) {
+        require_output(run(directory.path(), start + query), "Using database d.\n" + expected, message);
+    };
+    const auto error = [&](const std::string& query, const std::string& reason, const char* message) {
+        require_error(run(directory.path(), start + query), reason, message);
+    };
+    rows("SELECT k, COUNT(*) AS n FROM h GROUP BY 1 ORDER BY 1;", "k,n\n0,2\n1,1\n", "GROUP BY 1 did not group by the first select item");
+    rows("SELECT COUNT(*) AS n, k FROM h GROUP BY 2 ORDER BY 2;", "n,k\n2,0\n1,1\n", "GROUP BY 2 did not group by the last select item");
+    rows("SELECT k + 1 AS p, COUNT(*) AS n FROM h GROUP BY 1 ORDER BY 1;", "p,n\n1,2\n2,1\n", "a position did not group by its item's expression");
+    rows("SELECT 5 AS f, COUNT(*) AS n FROM h GROUP BY 1;", "f,n\n5,3\n", "a position naming a constant did not make one group");
+    error("SELECT COUNT(*) FROM h GROUP BY 1;", "GROUP BY position 1 names an aggregate", "a position naming an aggregate was not reported as such");
+    error("SELECT k, COUNT(*) FROM h GROUP BY 3;", "GROUP BY position 3 is out of range", "a position past the select list was accepted");
+    error("SELECT k, COUNT(*) FROM h GROUP BY 0;", "GROUP BY position 0 is out of range", "position 0 was accepted");
+    // Every whole number in GROUP BY or ORDER BY is a position, while SQLite takes one past 32 bits as a constant.
+    error("SELECT COUNT(*) FROM h GROUP BY 2147483648;", "GROUP BY position 2147483648 is out of range", "a large GROUP BY number was taken as a constant");
+    error("SELECT id FROM h ORDER BY 2147483648;", "ORDER BY position 2147483648 is out of range", "a large ORDER BY number was taken as a constant");
+    rows("SELECT COUNT(*) AS n FROM h GROUP BY 1.0;", "n\n3\n", "a double in GROUP BY was taken as a position");
+    rows("SELECT COUNT(*) AS n FROM h GROUP BY 'x';", "n\n3\n", "a text constant in GROUP BY did not make one group");
+    rows("SELECT k AS g, k + 0 AS g, COUNT(*) AS n FROM h GROUP BY g ORDER BY 1;", "g,g,n\n0,0,2\n1,1,1\n", "GROUP BY took a later alias over the first");
+    // A misspelled name is unknown, a select alias in HAVING says to repeat its expression, and an ungrouped column keeps its message.
+    error("SELECT zz, COUNT(*) FROM h GROUP BY k;", "unknown column 'zz'", "a misspelled select column was reported as ungrouped");
+    error("SELECT k, COUNT(*) FROM h GROUP BY k HAVING zz > 1;", "unknown column 'zz'", "a misspelled HAVING column was reported as ungrouped");
+    error("SELECT k, COUNT(*) FROM h GROUP BY k ORDER BY zz + 1;", "unknown column 'zz'", "a misspelled ORDER BY column was reported as ungrouped");
+    error("SELECT k, COUNT(*) AS c FROM h GROUP BY k HAVING c > 1;", "HAVING cannot use the select alias 'c'",
+          "an aggregate's alias in HAVING got the wrong message");
+    error("SELECT k AS g, COUNT(*) FROM h GROUP BY g HAVING g > 0;", "HAVING cannot use the select alias 'g'",
+          "a group key's alias in HAVING got the wrong message");
+    error("SELECT k AS g, COUNT(*) FROM h GROUP BY 1 HAVING MAX(g) > 0;", "HAVING cannot use the select alias 'g'",
+          "an aggregate argument's alias in HAVING got the wrong message");
+    error("SELECT k AS g, COUNT(*) FROM h GROUP BY 1 HAVING COUNT(DISTINCT g) > 0;", "HAVING cannot use the select alias 'g'",
+          "a DISTINCT argument's alias in HAVING got the wrong message");
+    rows("SELECT k AS id, COUNT(*) AS n FROM h GROUP BY k HAVING COUNT(id) > 1;", "id,n\n0,2\n", "an input column in HAVING was taken for a select alias");
+    error("SELECT o1, COUNT(*) FROM h GROUP BY k;", "column 'o1' must appear in GROUP BY or inside an aggregate", "an ungrouped column lost its message");
+}
+
+// An empty subquery decides ALL, ANY, and NOT IN alone, but their left side is still checked, so a mistake never passes as a match.
+void test_empty_subqueries() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, s TEXT);"
+                                             "INSERT INTO h VALUES (1,1,'a'),(2,1,'b'),(3,2,'c'); CREATE TABLE t (v INTEGER);");
+    require(setup.code == 0, setup.err.c_str());
+    const auto rows = [&](const std::string& query, const std::string& expected, const char* message) {
+        require_output(run(directory.path(), start + query), "Using database d.\n" + expected, message);
+    };
+    const auto error = [&](const std::string& query, const std::string& reason, const char* message) {
+        require_error(run(directory.path(), start + query), reason, message);
+    };
+    rows("SELECT id FROM h WHERE k > ALL (SELECT v FROM t);", "id\n1\n2\n3\n", "ALL over an empty subquery was not true");
+    rows("SELECT id FROM h WHERE k > ANY (SELECT v FROM t);", "id\n", "ANY over an empty subquery was not false");
+    rows("SELECT id FROM h WHERE k NOT IN (SELECT v FROM t);", "id\n1\n2\n3\n", "NOT IN over an empty subquery was not true");
+    error("SELECT k, COUNT(*) FROM h GROUP BY 1 HAVING zz > ALL (SELECT v FROM t);", "unknown column 'zz'",
+          "a misspelled name beside an empty ALL subquery was not reported");
+    error("SELECT id FROM h WHERE zz > ANY (SELECT v FROM t);", "unknown column 'zz'", "a misspelled name beside an empty ANY subquery was not reported");
+    error("SELECT id FROM h WHERE s > ALL (SELECT v FROM t);", "cannot compare TEXT with INTEGER",
+          "a mismatched type beside an empty ALL subquery was not reported");
+    error("SELECT id FROM h WHERE s NOT IN (SELECT v FROM t);", "join keys s and v have different types",
+          "a mismatched type beside an empty NOT IN subquery was not reported");
+    error("SELECT id FROM h WHERE s <> ALL (SELECT v FROM t);", "join keys s and v have different types",
+          "a mismatched type beside an empty <> ALL subquery was not reported");
+    // A join with an empty table checks its key types too.
+    error("SELECT h.id FROM h JOIN t ON h.s = t.v;", "join keys s and v have different types", "a join with an empty table did not check its key types");
+    // A change with such a mistake fails before touching any row.
+    error("DELETE FROM h WHERE zz > ALL (SELECT v FROM t);", "unknown column 'zz'", "a DELETE with a misspelled name beside an empty subquery ran");
+    rows("SELECT COUNT(*) AS n FROM h;", "n\n3\n", "a failed DELETE removed rows");
+    // An aggregate on the left of ALL, ANY, or IN belongs to the grouped query, whether the subquery is empty or not.
+    rows("SELECT k FROM h GROUP BY k HAVING COUNT(*) > ALL (SELECT v FROM t) ORDER BY k;", "k\n1\n2\n",
+         "an aggregate beside an empty ALL subquery was rejected");
+    rows("SELECT k FROM h GROUP BY k HAVING COUNT(*) > ANY (SELECT v FROM t) ORDER BY k;", "k\n", "an aggregate beside an empty ANY subquery was rejected");
+    require(run(directory.path(), "USE d; INSERT INTO t VALUES (1);").code == 0, "the subquery's table did not take a row");
+    rows("SELECT k FROM h GROUP BY k HAVING COUNT(*) > ALL (SELECT v FROM t) ORDER BY k;", "k\n1\n", "an aggregate beside an ALL subquery was rejected");
+    rows("SELECT k FROM h GROUP BY k HAVING COUNT(*) IN (SELECT v FROM t) ORDER BY k;", "k\n2\n", "an aggregate beside an IN subquery was rejected");
+    rows("SELECT k, COUNT(*) > ALL (SELECT v FROM t) AS more FROM h GROUP BY k ORDER BY k;", "k,more\n1,true\n2,false\n",
+         "an aggregate beside ALL in the select list was rejected");
+}
+
 void test_chained_hash_joins() {
     rqe::test::TemporaryDirectory directory;
     std::uint64_t state = 3;
@@ -1486,6 +1569,8 @@ int main() {
         {"inner ON condition before an outer join", test_inner_condition_before_outer_join},
         {"ORDER BY hidden keys", test_order_by_hidden_keys},
         {"ORDER BY names", test_order_by_names},
+        {"GROUP BY positions", test_group_by_positions},
+        {"empty subqueries", test_empty_subqueries},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},
         {"stats", test_stats},
