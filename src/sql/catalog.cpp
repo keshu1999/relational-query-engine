@@ -229,9 +229,13 @@ std::string leftover(const fs::path& path, const std::error_code& error) {
 }
 
 // Writes a whole file and checks it after closing, since a full disk may fail only when the last bytes are flushed.
+// It sets created to whether the file may exist, so a failed write still tells its caller whether there is a file to remove.
+// An open that throws counts as created, since libstdc++ creates the file before allocating the stream's buffer.
 template <class Write>
-void write_file(const fs::path& path, std::ios::openmode mode, Write write) {
+void write_file(const fs::path& path, std::ios::openmode mode, bool& created, Write write) {
+    created = true;
     std::ofstream out{path, mode | std::ios::trunc};
+    created = out.is_open();
     write(out);
     out.close();
     if (!out) {
@@ -367,6 +371,10 @@ TableInfo Catalog::table(const std::string& database, const std::string& table) 
     std::vector<bool> unique;
     std::string line;
     while (std::getline(in, line)) {
+        // A schema saved with CRLF line ends reads as one saved with LF.
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         if (line.empty()) {
             continue;
         }
@@ -376,7 +384,9 @@ TableInfo Catalog::table(const std::string& database, const std::string& table) 
         for (std::string part; std::getline(fields, part, '\t');) {
             parts.push_back(part);
         }
-        if (parts.size() != 4) {
+        // A line holds exactly four fields, with the flags the catalog writes, so a damaged file is reported instead of changing constraints.
+        if (parts.size() != 4 || line.back() == '\t' || (parts[2] != "nullable" && parts[2] != "not null") ||
+            (parts[3] != "unique" && parts[3] != "-")) {
             throw std::invalid_argument("schema file " + schema_file.string() + " has a malformed line '" + line + "'");
         }
         columns.emplace_back(parts[0], parse_type(parts[1], schema_file), parts[2] == "nullable");
@@ -423,7 +433,7 @@ void Catalog::check_new_table(const std::string& database, const std::string& ta
 }
 
 TableInfo Catalog::create_table(const std::string& database, const std::string& table, const Schema& schema,
-                                const std::vector<bool>& unique, const fs::path& rows) {
+                                const std::vector<bool>& unique, const fs::path& rows, const std::function<void()>& rows_taken) {
     check_new_table(database, table, schema);
     const std::string name = checked_name(table, "Table");
     const fs::path data = folder(database) / (name + ".csv");
@@ -432,18 +442,20 @@ TableInfo Catalog::create_table(const std::string& database, const std::string& 
     // The schema goes last, since it is what makes the table exist, so a failed CREATE leaves no table.
     const fs::path data_scratch = rows.empty() ? scratch_path(database, name) : rows;
     const fs::path schema_scratch = scratch_path(database, name);
+    bool data_created = false;
+    bool schema_created = false;
     bool data_published = false;
     bool schema_published = false;
     try {
         if (rows.empty()) {
-            write_file(data_scratch, std::ios::binary, [&](std::ostream& out) {
+            write_file(data_scratch, std::ios::binary, data_created, [&](std::ostream& out) {
                 for (std::size_t i = 0; i < schema.column_count(); i++) {
                     out << (i == 0 ? "" : ",") << csv_field(schema.column(i).name, ',');
                 }
                 out << '\n';
             });
         }
-        write_file(schema_scratch, std::ios::out, [&](std::ostream& out) {
+        write_file(schema_scratch, std::ios::out, schema_created, [&](std::ostream& out) {
             for (std::size_t i = 0; i < schema.column_count(); i++) {
                 const auto& column = schema.column(i);
                 out << column.name << '\t' << type_token(column.type) << '\t' << (column.nullable ? "nullable" : "not null")
@@ -452,18 +464,22 @@ TableInfo Catalog::create_table(const std::string& database, const std::string& 
         });
         publish_new_file(data_scratch, data);
         data_published = true;
+        if (!rows.empty() && rows_taken) {
+            rows_taken();
+        }
         publish_new_file(schema_scratch, schema_file);
         schema_published = true;
         // Reading the table back is the last step that can fail, so it still rolls the files back.
         return this->table(database, name);
     } catch (...) {
-        (void)discard_file(data_scratch);
-        (void)discard_file(schema_scratch);
-        // Every published file that cannot be withdrawn is named, since each one alone blocks a retry.
+        // Only a scratch file this call created and did not rename into place is removed, and every file left behind is named.
+        const std::error_code data_scratch_left = data_created && !data_published ? discard_file(data_scratch) : std::error_code{};
+        const std::error_code schema_scratch_left = schema_created && !schema_published ? discard_file(schema_scratch) : std::error_code{};
         const std::error_code schema_left = schema_published ? discard_file(schema_file) : std::error_code{};
         const std::error_code data_left = data_published ? discard_file(data) : std::error_code{};
-        if (schema_left || data_left) {
-            rethrow_adding(leftover(schema_file, schema_left) + leftover(data, data_left));
+        if (schema_left || data_left || schema_scratch_left || data_scratch_left) {
+            rethrow_adding(leftover(schema_file, schema_left) + leftover(data, data_left) + leftover(schema_scratch, schema_scratch_left) +
+                           leftover(data_scratch, data_scratch_left));
         }
         throw;
     }

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -47,9 +48,11 @@ public:
     void check_new_table(const std::string& database, const std::string& table, const Schema& schema) const;
     // Writes the schema and a CSV file holding only the header, and returns the new table.
     // A non-empty rows names a staged CSV file, checked by the caller, that becomes the table's data instead.
-    // Either both files appear or neither does.
+    // Once rows is renamed into place, rows_taken is called, so the caller knows its file is gone even if CREATE then fails.
+    // Either both files appear or neither does, unless the system refuses to withdraw a published one, which the error then names.
     TableInfo create_table(const std::string& database, const std::string& table, const Schema& schema,
-                           const std::vector<bool>& unique, const std::filesystem::path& rows = {});
+                           const std::vector<bool>& unique, const std::filesystem::path& rows = {},
+                           const std::function<void()>& rows_taken = {});
     // Returns where a data file the system refused to delete remains, or an empty path when nothing does.
     std::filesystem::path drop_table(const std::string& database, const std::string& table, bool if_exists);
 

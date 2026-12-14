@@ -1366,6 +1366,32 @@ void test_empty_subqueries() {
          "an aggregate beside ALL in the select list was rejected");
 }
 
+// A schema file holds only the flags the catalog writes, so a damaged one is reported instead of quietly changing constraints.
+void test_damaged_schema_files() {
+    rqe::test::TemporaryDirectory directory;
+    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE p (id INTEGER UNIQUE, name TEXT NOT NULL); INSERT INTO p VALUES (1, 'a');")
+                    .code == 0,
+            "the table was not set up");
+    const auto schema = directory.path() / "data" / "d" / "p.schema";
+    const auto damaged = [&](const std::string& text, const char* message) {
+        write(schema, text);
+        require_error(run(directory.path(), "USE d; DESCRIBE p;"), "has a malformed line", message);
+        require_error(run(directory.path(), "USE d; SELECT * FROM p;"), "has a malformed line", message);
+    };
+    damaged("id\tint64\tnullable\tunique\nname\tstring\tmaybe\t-\n", "a schema with an unknown nullability was accepted");
+    damaged("id\tint64\tNULLABLE\tunique\nname\tstring\tnot null\t-\n", "a schema with a nullability in capitals was accepted");
+    damaged("id\tint64\tnullable\tuniq\nname\tstring\tnot null\t-\n", "a schema with an unknown uniqueness was accepted");
+    damaged("id\tint64\tnullable\tunique\nname\tstring\tnot null\tx\n", "a schema with an unknown uniqueness mark was accepted");
+    damaged("id\tint64\tnullable\tunique\t\nname\tstring\tnot null\t-\n", "a schema line with a trailing tab was accepted");
+    damaged("id\tint64\tnullable\tunique\t\r\nname\tstring\tnot null\t-\r\n", "a CRLF schema line with a trailing tab was accepted");
+    // A schema saved with CRLF line ends keeps both constraints.
+    write(schema, "id\tint64\tnullable\tunique\r\nname\tstring\tnot null\t-\r\n");
+    require_error(run(directory.path(), "USE d; INSERT INTO p VALUES (1, 'b');"), "UNIQUE constraint failed",
+                  "a schema with CRLF line ends lost its UNIQUE column");
+    require_error(run(directory.path(), "USE d; INSERT INTO p VALUES (2, NULL);"), "NOT NULL constraint failed",
+                  "a schema with CRLF line ends lost its NOT NULL column");
+}
+
 void test_chained_hash_joins() {
     rqe::test::TemporaryDirectory directory;
     std::uint64_t state = 3;
@@ -1571,6 +1597,7 @@ int main() {
         {"ORDER BY names", test_order_by_names},
         {"GROUP BY positions", test_group_by_positions},
         {"empty subqueries", test_empty_subqueries},
+        {"damaged schema files", test_damaged_schema_files},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},
         {"stats", test_stats},

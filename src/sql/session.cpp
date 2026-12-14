@@ -120,21 +120,33 @@ public:
     Scratch(const Scratch&) = delete;
     Scratch& operator=(const Scratch&) = delete;
     ~Scratch() {
-        if (!discarded_) {
+        if (written_ && !discarded_) {
             (void)discard_file(path_);
         }
+    }
+    // Records that the file exists, which writing the staged rows makes true only once the write succeeds.
+    void written() noexcept {
+        written_ = true;
     }
     [[nodiscard]] const fs::path& path() const noexcept {
         return path_;
     }
     // Removes the file now, as the last attempt, and returns a refusal so that what the caller reports is the final state.
     [[nodiscard]] std::error_code discard() noexcept {
+        if (!written_ || discarded_) {
+            return {};
+        }
         discarded_ = true;
         return discard_file(path_);
+    }
+    // Marks the file as renamed into place, so nothing removes it or names it as left behind.
+    void consumed() noexcept {
+        discarded_ = true;
     }
 
 private:
     fs::path path_;
+    bool written_ = false;
     bool discarded_ = false;
 };
 
@@ -329,6 +341,7 @@ StatementResult Session::append(const TableInfo& table, const Plan& rows, const 
     try {
         ExecutionContext context = make_context();
         const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+        scratch.written();
         // Statistics can allocate, so they are collected before the table changes and a finished append is never reported as failed.
         stats_.add(context);
         // No rows leave the table untouched, so neither its constraints nor its file need reading.
@@ -358,6 +371,7 @@ StatementResult Session::rewrite(const TableInfo& table, const Plan& rows, const
     try {
         ExecutionContext context = make_context();
         const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+        scratch.written();
         stats_.add(context);
         check_unique(table, {scratch.path()});
         StatementResult result = report(written);
@@ -402,11 +416,12 @@ StatementResult Session::create_table(const CreateTable& create) {
         const CsvScanPlan rows{schema, source, input, buffer_bytes()};
         ExecutionContext context = make_context();
         const std::uint64_t written = write_csv(rows, scratch.path(), context, CsvOptions{}, buffer_bytes());
+        scratch.written();
         stats_.add(context);
         // Every check runs on the staged rows before anything is published, so a rejected import never shows a table, even briefly.
         check_unique(TableInfo{lower_case(create.name), schema, unique, scratch.path()}, {scratch.path()});
         StatementResult result{"Table " + lower_case(create.name) + " created with " + plural(written, "row") + ".", nullptr, ""};
-        catalog_.create_table(database, create.name, schema, unique, scratch.path());
+        catalog_.create_table(database, create.name, schema, unique, scratch.path(), [&scratch] { scratch.consumed(); });
         return result;
     } catch (...) {
         rethrow_after_scratch(scratch);
