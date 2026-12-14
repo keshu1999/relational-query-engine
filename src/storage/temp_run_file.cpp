@@ -151,4 +151,8 @@ void TempRunFile::remove() {
     path_.clear();
 }
 
+std::filesystem::path TempRunFile::release() noexcept {
+    return std::exchange(path_, {});
+}
+
 }

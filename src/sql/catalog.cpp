@@ -1,7 +1,7 @@
 #include "rqe/sql/catalog.hpp"
 #include "rqe/execution/memory_budget.hpp"
 #include "rqe/sql/checked_file.hpp"
-#include "rqe/sql/failure.hpp"
+#include "rqe/storage/failure.hpp"
 #include "rqe/storage/publish_file.hpp"
 #include "rqe/sql/text.hpp"
 

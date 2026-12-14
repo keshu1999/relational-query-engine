@@ -122,6 +122,20 @@ void test_move_assignment_and_self_move() {
     require(destination.path() == replacement_path, "assignment to empty owner failed");
 }
 
+// Releasing ownership leaves the file in place and empties the owner, so nothing removes the file later.
+void test_release_keeps_the_file() {
+    TemporaryDirectory directory;
+    fs::path path;
+    {
+        auto run = TempRunFile::create(directory.path());
+        write_text(run.path(), "kept");
+        path = run.release();
+        require(run.path().empty(), "release did not empty the owner");
+        require(run.release().empty(), "a second release returned a path");
+    }
+    require(read_text(path) == "kept", "a released file was removed or changed");
+}
+
 void test_remove_idempotence_and_absent_file() {
     TemporaryDirectory directory;
     fs::path path;
@@ -267,6 +281,7 @@ int main() {
         {"move construction transfers ownership", test_move_constructor_transfers_ownership},
         {"move assignment and self move", test_move_assignment_and_self_move},
         {"idempotent removal and absent file", test_remove_idempotence_and_absent_file},
+        {"release keeps the file", test_release_keeps_the_file},
         {"exception and early return cleanup", test_exception_and_early_return_cleanup},
         {"relative directory and cwd change", test_relative_directory_survives_cwd_change},
         {"invalid directories preserve existing files", test_invalid_directories_preserve_existing_files},

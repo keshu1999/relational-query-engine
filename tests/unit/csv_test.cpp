@@ -24,6 +24,10 @@
 #include <variant>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 // Budgeted memory uses aligned operator new, so counting the plain form measures what the scan allocates outside the budget.
 std::atomic<std::size_t> unbudgeted_bytes{0};
 
@@ -35,9 +39,9 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc{};
 }
 
-// GCC inlines these replacements into new-expressions and then takes the matching free for a mismatch, so that warning is off here.
+// GCC inlines these replacements into new-expressions anywhere in this file and then takes the matching free for a mismatch.
+// GCC 11 judges that warning where the inlined code lands, so it stays off for the rest of the file.
 #if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 #endif
 void operator delete(void* pointer) noexcept {
@@ -47,9 +51,6 @@ void operator delete(void* pointer) noexcept {
 void operator delete(void* pointer, std::size_t) noexcept {
     std::free(pointer);
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 namespace {
 
@@ -307,6 +308,109 @@ void test_readers_and_writers_check_options_alike() {
             "a rejected writer left files behind");
 }
 
+#if !defined(_WIN32)
+// Rows from a child plan, where one row first takes write access away from a folder and then fails or ends the input.
+class LockingPlan final : public Plan {
+public:
+    LockingPlan(std::unique_ptr<Plan> child, std::filesystem::path folder, std::size_t lock_at, bool fail)
+        : child_(std::move(child)), folder_(std::move(folder)), lock_at_(lock_at), fail_(fail) {}
+
+    const Schema& schema() const noexcept override {
+        return child_->schema();
+    }
+
+    std::unique_ptr<Iterator> make_iterator(ExecutionContext& context) const override {
+        return std::make_unique<LockingIterator>(child_->make_iterator(context), folder_, lock_at_, fail_);
+    }
+
+private:
+    class LockingIterator final : public Iterator {
+    public:
+        LockingIterator(std::unique_ptr<Iterator> child, std::filesystem::path folder, std::size_t lock_at, bool fail)
+            : child_(std::move(child)), folder_(std::move(folder)), lock_at_(lock_at), fail_(fail) {}
+
+        void open() override {
+            position_ = 0;
+            child_->open();
+        }
+
+        bool next(Row& output) override {
+            if (position_++ == lock_at_) {
+                std::filesystem::permissions(folder_, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+                if (fail_) {
+                    throw std::runtime_error("input failed");
+                }
+                return false;
+            }
+            return child_->next(output);
+        }
+
+        void close() override {
+            child_->close();
+        }
+
+    private:
+        std::unique_ptr<Iterator> child_;
+        std::filesystem::path folder_;
+        std::size_t lock_at_;
+        bool fail_;
+        std::size_t position_ = 0;
+    };
+
+    std::unique_ptr<Plan> child_;
+    std::filesystem::path folder_;
+    std::size_t lock_at_;
+    bool fail_;
+};
+#endif
+
+// A failed write removes its staging file, and names it when the system refuses, whether the input failed or publishing did.
+void test_failed_writes_name_a_staging_file_left_behind() {
+    // With the folder writable, a failed write leaves nothing and adds nothing to the input's error.
+    {
+        rqe::test::TemporaryDirectory directory;
+        ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+        const rqe::test::FailingPlan plan{std::make_unique<ScanPlan>(schema(), tricky_rows()), 2};
+        std::string message;
+        try {
+            (void)write_csv(plan, directory.path() / "result.csv", context);
+        } catch (const std::exception& error) {
+            message = error.what();
+        }
+        require(message == "input failed" && std::filesystem::is_empty(directory.path()), "a failed write left or named a staging file");
+    }
+#if !defined(_WIN32)
+    // Only a non-root user can be refused a removal, so the refused cases run for other users alone.
+    if (geteuid() == 0) {
+        return;
+    }
+    for (const bool input_fails : {true, false}) {
+        rqe::test::TemporaryDirectory directory;
+        const auto folder = directory.path() / "out";
+        std::filesystem::create_directory(folder);
+        ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+        const std::size_t lock_at = input_fails ? 2 : tricky_rows().size();
+        const LockingPlan plan{std::make_unique<ScanPlan>(schema(), tricky_rows()), folder, lock_at, input_fails};
+        std::string message;
+        try {
+            (void)write_csv(plan, folder / "result.csv", context);
+        } catch (const std::exception& error) {
+            message = error.what();
+        }
+        std::filesystem::permissions(folder, std::filesystem::perms::owner_all);
+        std::vector<std::string> left;
+        for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+            left.push_back(entry.path().filename().string());
+        }
+        require(left.size() == 1 && left[0] != "result.csv",
+                input_fails ? "a failed input did not leave its staging file" : "a failed publication did not leave its staging file");
+        require(message.find(input_fails ? "input failed" : "cannot publish") != std::string::npos, "the original error was lost");
+        require(message.find(left[0]) != std::string::npos && message.find("could not be removed") != std::string::npos,
+                input_fails ? "a failed input did not name its staging file" : "a failed publication did not name its staging file");
+    }
+#endif
+}
+
 void test_lifecycle_and_failed_writes() {
     rqe::test::TemporaryDirectory directory;
     const auto path = directory.path() / "data.csv";
@@ -346,5 +450,6 @@ int main() {
         {"failure keeps earlier rows", test_failure_keeps_earlier_rows},
         {"readers and writers check options alike", test_readers_and_writers_check_options_alike},
         {"lifecycle and failed writes", test_lifecycle_and_failed_writes},
+        {"failed writes name a staging file left behind", test_failed_writes_name_a_staging_file_left_behind},
     });
 }

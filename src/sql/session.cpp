@@ -7,11 +7,11 @@
 #include "rqe/operator/sort.hpp"
 #include "rqe/project/execution_options.hpp"
 #include "rqe/sql/expression.hpp"
-#include "rqe/sql/failure.hpp"
 #include "rqe/sql/operators.hpp"
 #include "rqe/sql/planner.hpp"
 #include "rqe/sql/text.hpp"
 #include "rqe/storage/csv.hpp"
+#include "rqe/storage/failure.hpp"
 #include "rqe/storage/publish_file.hpp"
 
 #include <algorithm>

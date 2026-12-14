@@ -44,6 +44,9 @@ public:
     // Idempotent even when the file is already absent, and never recursive.
     // A deletion failure throws filesystem_error and preserves the owned path.
     void remove();
+    // Stops owning the file without removing it and returns its path, or an empty path when nothing is owned.
+    // A caller whose last removal attempt failed uses it, so no later retry removes a file the caller has reported as left.
+    [[nodiscard]] std::filesystem::path release() noexcept;
 
 private:
     explicit TempRunFile(std::filesystem::path&& path) noexcept;

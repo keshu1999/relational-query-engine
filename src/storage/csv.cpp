@@ -1,5 +1,6 @@
 #include "rqe/storage/csv.hpp"
 #include "rqe/execution/budget_allocator.hpp"
+#include "rqe/storage/failure.hpp"
 #include "rqe/storage/result_writer.hpp"
 #include "rqe/storage/publish_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
@@ -188,39 +189,43 @@ std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destinati
     }
     const auto resolved = checked_destination(destination);
     auto staging = TempRunFile::create(resolved.parent_path());
-    errno = 0;
-#ifdef _WIN32
-    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{::_wfopen(staging.path().c_str(), L"wb"), &std::fclose};
-#else
-    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{std::fopen(staging.path().c_str(), "wb"), &std::fclose};
-#endif
-    if (!file) {
-        io_error("Cannot open CSV output", staging.path(), errno);
-    }
-    // The budgeted buffer replaces stdio's own, which would be memory outside the budget.
-    if (std::setvbuf(file.get(), nullptr, _IONBF, 0) != 0) {
-        io_error("Cannot disable implicit CSV buffering", staging.path(), errno);
-    }
-    const std::uint64_t rows = stream_csv(plan, context, options, buffer_bytes, [&](std::string_view bytes) {
-        errno = 0;
-        if (std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size()) {
-            io_error("Cannot write CSV output", staging.path(), errno);
-        }
-        context.stats().bytes_written += bytes.size();
-    });
-    errno = 0;
-    if (std::fclose(file.release()) != 0) {
-        io_error("Cannot close CSV output", staging.path(), errno);
-    }
-    // Publish atomically without replacing an existing destination, and leave the file under no other name.
     try {
+        errno = 0;
+#ifdef _WIN32
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{::_wfopen(staging.path().c_str(), L"wb"), &std::fclose};
+#else
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{std::fopen(staging.path().c_str(), "wb"), &std::fclose};
+#endif
+        if (!file) {
+            io_error("Cannot open CSV output", staging.path(), errno);
+        }
+        // The budgeted buffer replaces stdio's own, which would be memory outside the budget.
+        if (std::setvbuf(file.get(), nullptr, _IONBF, 0) != 0) {
+            io_error("Cannot disable implicit CSV buffering", staging.path(), errno);
+        }
+        const std::uint64_t rows = stream_csv(plan, context, options, buffer_bytes, [&](std::string_view bytes) {
+            errno = 0;
+            if (std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size()) {
+                io_error("Cannot write CSV output", staging.path(), errno);
+            }
+            context.stats().bytes_written += bytes.size();
+        });
+        errno = 0;
+        if (std::fclose(file.release()) != 0) {
+            io_error("Cannot close CSV output", staging.path(), errno);
+        }
+        // Publish atomically without replacing an existing destination, and leave the file under no other name.
         publish_new_file(staging.path(), resolved);
+        return rows;
     } catch (...) {
-        // The publication error is already on its way, and a staged file that stays is named nowhere else.
-        (void)discard_file(staging.path());
+        // The staged file is removed on any failure, and named in the error if the system refuses, since nothing else knows it is there.
+        // That attempt is the last, so the file stays where the error says, instead of a later retry by its owner removing it.
+        if (const std::error_code refusal = discard_file(staging.path())) {
+            const std::filesystem::path left = staging.release();
+            rethrow_adding(", and the staging file " + left.string() + " could not be removed: " + refusal.message());
+        }
         throw;
     }
-    return rows;
 }
 
 std::uint64_t write_csv(const Plan& plan, std::ostream& out, ExecutionContext& context, const CsvOptions& options,
