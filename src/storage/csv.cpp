@@ -222,7 +222,7 @@ std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destinati
         // That attempt is the last, so the file stays where the error says, instead of a later retry by its owner removing it.
         if (const std::error_code refusal = discard_file(staging.path())) {
             const std::filesystem::path left = staging.release();
-            rethrow_adding(", and the staging file " + left.string() + " could not be removed: " + refusal.message());
+            rethrow_adding(left_behind("staging file", left, refusal));
         }
         throw;
     }

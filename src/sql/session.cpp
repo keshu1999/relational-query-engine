@@ -6,6 +6,7 @@
 #include "rqe/operator/scan.hpp"
 #include "rqe/operator/sort.hpp"
 #include "rqe/project/execution_options.hpp"
+#include "rqe/sql/csv_schema.hpp"
 #include "rqe/sql/expression.hpp"
 #include "rqe/sql/operators.hpp"
 #include "rqe/sql/planner.hpp"
@@ -70,6 +71,33 @@ std::size_t column_index(const TableInfo& table, const std::string& name) {
         }
     }
     throw std::invalid_argument("table " + table.name + " has no column '" + name + "'");
+}
+
+// The table positions an INSERT writes, in the order its values come: every column when it lists none, or else the listed ones.
+// Throws for a column listed twice, and for a NOT NULL column the INSERT leaves out.
+std::vector<std::size_t> insert_targets(const TableInfo& table, const std::vector<std::string>& listed) {
+    const std::size_t width = table.schema.column_count();
+    std::vector<std::size_t> targets;
+    if (listed.empty()) {
+        for (std::size_t i = 0; i < width; i++) {
+            targets.push_back(i);
+        }
+    } else {
+        for (const auto& name : listed) {
+            const std::size_t index = column_index(table, name);
+            if (std::find(targets.begin(), targets.end(), index) != targets.end()) {
+                throw std::invalid_argument("column '" + name + "' is listed twice");
+            }
+            targets.push_back(index);
+        }
+    }
+    for (std::size_t i = 0; i < width; i++) {
+        if (!table.schema.column(i).nullable && std::find(targets.begin(), targets.end(), i) == targets.end()) {
+            throw std::invalid_argument("NOT NULL constraint failed for column " + table.schema.column(i).name +
+                                        ", which the INSERT leaves out");
+        }
+    }
+    return targets;
 }
 
 BoundPtr column_ref(std::size_t index, const Column& column) {
@@ -153,7 +181,7 @@ private:
 // Rethrows the failure being handled after a last removal of the statement's scratch file, naming the file if the system refuses.
 [[noreturn]] void rethrow_after_scratch(Scratch& scratch) {
     if (const std::error_code error = scratch.discard()) {
-        rethrow_adding(", and the scratch file " + scratch.path().string() + " could not be removed: " + error.message());
+        rethrow_adding(left_behind("scratch file", scratch.path(), error));
     }
     throw;
 }
@@ -431,26 +459,7 @@ StatementResult Session::create_table(const CreateTable& create) {
 StatementResult Session::insert(const Insert& insert) {
     const TableInfo table = catalog_.table(require_database(), insert.table);
     const std::size_t width = table.schema.column_count();
-    std::vector<std::size_t> targets;
-    if (insert.columns.empty()) {
-        for (std::size_t i = 0; i < width; i++) {
-            targets.push_back(i);
-        }
-    } else {
-        for (const auto& name : insert.columns) {
-            const std::size_t index = column_index(table, name);
-            if (std::find(targets.begin(), targets.end(), index) != targets.end()) {
-                throw std::invalid_argument("column '" + name + "' is listed twice");
-            }
-            targets.push_back(index);
-        }
-    }
-    for (std::size_t i = 0; i < width; i++) {
-        if (!table.schema.column(i).nullable && std::find(targets.begin(), targets.end(), i) == targets.end()) {
-            throw std::invalid_argument("NOT NULL constraint failed for column " + table.schema.column(i).name +
-                                        ", which the INSERT leaves out");
-        }
-    }
+    const std::vector<std::size_t> targets = insert_targets(table, insert.columns);
     std::unique_ptr<Plan> source;
     Scope source_scope;
     if (insert.query) {

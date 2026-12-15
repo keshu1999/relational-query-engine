@@ -105,6 +105,7 @@ add_library(rqe_sql
     src/sql/expression.cpp
     src/sql/operators.cpp
     src/sql/catalog.cpp
+    src/sql/csv_schema.cpp
     src/sql/checked_file.cpp
     src/sql/planner.cpp
     src/sql/session.cpp

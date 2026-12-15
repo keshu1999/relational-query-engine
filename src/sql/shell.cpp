@@ -1,5 +1,6 @@
 #include "rqe/sql/shell.hpp"
 #include "rqe/sql/checked_file.hpp"
+#include "rqe/sql/csv_schema.hpp"
 #include "rqe/sql/expression.hpp"
 #include "rqe/sql/parser.hpp"
 #include "rqe/storage/csv.hpp"
@@ -9,12 +10,12 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 namespace rqe::sql {
 
@@ -130,6 +131,23 @@ struct OutputFile {
     std::ostream stream{&buffer};
 };
 
+// Runs an output step whose failure must not fail anything else, returning false when it throws.
+// A step that returns whether it wrote, as one checking its stream's state, also returns false when it did not.
+// Prompts, confirmations, measurements, and warnings use it, while a failed write of a query's rows still fails the query.
+template <class Step>
+bool best_effort(const Step& step) noexcept {
+    try {
+        if constexpr (std::is_void_v<std::invoke_result_t<const Step&>>) {
+            step();
+            return true;
+        } else {
+            return step();
+        }
+    } catch (...) {
+        return false;
+    }
+}
+
 class Shell {
 public:
     Shell(const ShellOptions& options, std::ostream& out, std::ostream& err)
@@ -154,15 +172,9 @@ public:
                 }
                 line = std::move(typed->text);
             } else {
-                if (interactive_) {
-                    try {
-                        out_ << format_prompt(shown, color_) << std::flush;
-                    } catch (...) {
-                        try {
-                            out_ << shown << std::flush;
-                        } catch (...) {
-                        }
-                    }
+                // A prompt that cannot be formatted, as when memory runs out, falls back to the plain one.
+                if (interactive_ && !best_effort([&] { out_ << format_prompt(shown, color_) << std::flush; })) {
+                    best_effort([&] { out_ << shown << std::flush; });
                 }
                 if (!std::getline(in, line)) {
                     // A read that fails, as when memory runs out, is not the end of the input, so the rest is never silently skipped.
@@ -174,7 +186,7 @@ public:
                     break;
                 }
             }
-            // Looking for a dot-command copies nothing, so no allocation sits between one statement and the next.
+            // Looking for a dot-command copies nothing, since failing here for lack of memory would report a script as failed after its change finished.
             const auto first = line.find_first_not_of(" \t\r\n");
             if (buffer.empty() && first != std::string::npos && line[first] == '.') {
                 if (!command(trim(line)) && !interactive_) {
@@ -196,12 +208,9 @@ public:
         }
         // The line break after the last prompt is decoration, so failing to write it never fails statements that already ran.
         if (interactive_) {
-            try {
-                out_ << '\n';
-            } catch (...) {
-            }
+            best_effort([&] { out_ << '\n'; });
         }
-        // Text left after the last statement is checked without copying it, so a finished script cannot fail here.
+        // Text left after the last statement is checked without copying it, since failing here for lack of memory would report a finished change as failed.
         return buffer.find_first_not_of(" \t\r\n") == std::string::npos || statements(buffer) || interactive_;
     }
 
@@ -237,7 +246,7 @@ public:
     // Prints the time and measurements of a statement that already finished, so a failure here never reports the statement as failed.
     // The plans the session ran while planning or changing a table count with the plan of the shown rows, if there was one.
     void measure(std::chrono::steady_clock::time_point start, const ExecutionContext* shown, std::optional<std::uint64_t> rows) noexcept {
-        try {
+        const bool written = best_effort([&] {
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
             bool wrote = false;
             if (timer_) {
@@ -259,34 +268,29 @@ public:
                 }
             }
             // A stream that does not throw reports a failed write only through its state, which is checked here.
-            if (!wrote || out_.flush()) {
-                return;
-            }
-        } catch (...) {
+            return !wrote || static_cast<bool>(out_.flush());
+        });
+        if (!written) {
+            warn("the statement finished, but its measurements could not be shown");
         }
-        warn("the statement finished, but its measurements could not be shown");
     }
 
     // Writes the confirmation of a statement that already finished, so a failure here never reports the statement as failed.
     // A stream that throws, as when its caller enables exceptions, is caught too, and only a warning is attempted.
     template <class Write>
     void confirm(const Write& write) noexcept {
-        try {
+        const bool written = best_effort([&] {
             write(out_);
-            if (out_.flush()) {
-                return;
-            }
-        } catch (...) {
+            return static_cast<bool>(out_.flush());
+        });
+        if (!written) {
+            warn("the statement finished, but its confirmation could not be written");
         }
-        warn("the statement finished, but its confirmation could not be written");
     }
 
     // Writes a warning, ignoring a failure to write it, since nothing is left to report that to.
     void warn(const char* text) noexcept {
-        try {
-            err_ << "Warning: " << text << '\n';
-        } catch (...) {
-        }
+        best_effort([&] { err_ << "Warning: " << text << '\n'; });
     }
 
 private:
@@ -508,10 +512,7 @@ namespace {
 
 // Writes an error that ends the shell, ignoring a failure to write it, since nothing is left to report that to.
 void report_end(std::ostream& err, const char* text, const char* detail) noexcept {
-    try {
-        err << "Error: " << text << detail << '\n';
-    } catch (...) {
-    }
+    best_effort([&] { err << "Error: " << text << detail << '\n'; });
 }
 
 int run_sources(const ShellOptions& options, std::istream& in, std::ostream& out, std::ostream& err) {

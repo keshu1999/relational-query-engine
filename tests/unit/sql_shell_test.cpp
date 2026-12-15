@@ -140,8 +140,13 @@ void test_changes_and_constraints() {
                   "a duplicate key was inserted");
     require_error(run(directory.path(), use + "INSERT INTO t VALUES (4, NULL, 0);"), "NOT NULL constraint failed for column name",
                   "a NULL went into a NOT NULL column");
-    require_error(run(directory.path(), use + "INSERT INTO t (id) VALUES (4);"), "NOT NULL constraint failed for column name",
-                  "an INSERT leaving out a NOT NULL column succeeded");
+    require_error(run(directory.path(), use + "INSERT INTO t (id) VALUES (4);"),
+                  "NOT NULL constraint failed for column name, which the INSERT leaves out",
+                  "an INSERT leaving out a NOT NULL column was not refused for leaving it out");
+    require_error(run(directory.path(), use + "INSERT INTO t (id, name, id) VALUES (4, 'd', 5);"), "column 'id' is listed twice",
+                  "an INSERT listing a column twice succeeded");
+    require_error(run(directory.path(), use + "INSERT INTO t (id, nickname) VALUES (4, 'd');"), "table t has no column 'nickname'",
+                  "an INSERT naming an unknown column succeeded");
     require_error(run(directory.path(), use + "INSERT INTO t VALUES ('x', 'y', 0);"), "cannot take a TEXT value",
                   "a string went into an integer column");
     require_error(run(directory.path(), use + "UPDATE t SET id = 3 WHERE id = 1;"), "UNIQUE constraint failed",
@@ -578,6 +583,23 @@ void test_confirmations_through_throwing_streams() {
     require(file_bytes(exported) == "a\n1\n", "the export was not published");
 }
 
+// When only the output stream throws, a finished change still succeeds and its warning reaches the error stream.
+// The output takes USE's confirmation, so the INSERT's is the first write to fail, which every standard library reports by throwing.
+void test_thrown_confirmation_warns() {
+    rqe::test::TemporaryDirectory directory;
+    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER);").code == 0, "the table was not set up");
+    FillingBuffer taken{static_cast<std::streamsize>(std::string{"Using database d.\n"}.size())};
+    std::ostream out{&taken};
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    std::ostringstream err;
+    rqe::sql::ShellOptions options;
+    options.session.data_root = directory.path() / "data";
+    std::istringstream in{"USE d;\nINSERT INTO t VALUES (1);\n"};
+    require(rqe::sql::run_shell(options, in, out, err) == 0, "an INSERT was reported as failed because its confirmation threw");
+    require(err.str().find("confirmation could not be written") != std::string::npos, "a confirmation that threw gave no warning");
+    require_output(run(directory.path(), "USE d;\n.mode csv\nSELECT a FROM t;"), "Using database d.\na\n1\n", "the INSERT did not keep its row");
+}
+
 // Input that marks when it has been read to its end, and output that refuses every write from then on.
 // Together they fail only what the shell writes after its input ends.
 struct EndingInput : std::streambuf {
@@ -867,6 +889,42 @@ void test_output_files() {
     std::ostringstream errors;
     (void)rqe::sql::run_shell(prompt, typed, shown, errors);
     require(file_bytes(current) == "id\n1\n", "a refused .output moved the results away from the current destination");
+}
+
+// Empty text, NULL, commas, doubled quotes, and a line break inside quotes must read alike in schema inference and the table scan.
+// The first record holds them, since inference stops once every column has a type, and code gets one only from a quoted empty value.
+// An export and a second import must then give back the same table.
+void test_csv_round_trip() {
+    rqe::test::TemporaryDirectory directory;
+    write(directory.path() / "tricky.csv",
+          "id,word,note,code\r\n"
+          "1,\"say \"\"hi\"\", ok\",\"line one\r\nline two\",\r\n"
+          "2,\"\",\"a,b\",\r\n"
+          "3,,plain,\"\"\r\n"
+          "4,x,last,7\n");
+    const std::string types = "column,type,nullable,unique\nid,INTEGER,true,false\nword,TEXT,true,false\nnote,TEXT,true,false\n"
+                              "code,TEXT,true,false\n";
+    require_output(run(directory.path(), "CREATE DATABASE d; USE d;\nCREATE TABLE t FROM " + quoted(directory.path() / "tricky.csv") +
+                                             ";\n.mode csv\nDESCRIBE t;\n"),
+                   "Database d created.\nUsing database d.\nTable t created with 4 rows.\n" + types,
+                   "tricky CSV records did not load with the column types their first values give");
+    require_output(run(directory.path(), "USE d;\n.mode csv\n"
+                                         "SELECT id, word IS NULL AS no_word, LENGTH(word) AS word_length, LENGTH(note) AS note_length, "
+                                         "code IS NULL AS no_code, LENGTH(code) AS code_length FROM t ORDER BY id;\n"
+                                         "SELECT id FROM t WHERE (word = 'say \"hi\", ok' AND note LIKE 'line one__line two') OR note = 'a,b' "
+                                         "ORDER BY id;\n"),
+                   "Using database d.\nid,no_word,word_length,note_length,no_code,code_length\n1,false,12,18,true,\n2,false,0,3,true,\n"
+                   "3,true,,5,false,0\n4,false,1,4,false,1\nid\n1\n2\n",
+                   "loading the table changed a quoted value or lost the difference between empty text and NULL");
+    const auto exported = directory.path() / "out.csv";
+    const auto outcome = run(directory.path(), "USE d; SELECT * FROM t ORDER BY id INTO " + quoted(exported) + ";\n");
+    require(outcome.code == 0 && file_bytes(exported) == "id,word,note,code\n1,\"say \"\"hi\"\", ok\",\"line one\r\nline two\",\n"
+                                                         "2,\"\",\"a,b\",\n3,,plain,\"\"\n4,x,last,7\n",
+            "the export did not write tricky values in quoted CSV form");
+    require_output(run(directory.path(), "USE d; CREATE TABLE u FROM " + quoted(exported) + ";\n.mode csv\nDESCRIBE u;\n"
+                                         "SELECT * FROM t EXCEPT SELECT * FROM u;\nSELECT * FROM u EXCEPT SELECT * FROM t;\n"),
+                   "Using database d.\nTable u created with 4 rows.\n" + types + "id,word,note,code\nid,word,note,code\n",
+                   "importing the export again gave a different table");
 }
 
 }
@@ -1612,6 +1670,7 @@ int main() {
         {"dropped database cleanup", test_dropped_database_cleanup},
         {"unreadable scripts", test_unreadable_scripts},
         {"confirmations through throwing streams", test_confirmations_through_throwing_streams},
+        {"a thrown confirmation warns", test_thrown_confirmation_warns},
         {"prompt end through throwing streams", test_prompt_end_through_throwing_streams},
         {"unwritten measurements warn", test_unwritten_measurements_warn},
         {"errors through throwing streams", test_errors_through_throwing_streams},
@@ -1621,6 +1680,7 @@ int main() {
         {"append buffer budget", test_append_buffer_budget},
         {"INSERT measurements before the change", test_insert_stats_order},
         {"output files", test_output_files},
+        {"CSV round trip", test_csv_round_trip},
         {"aggregates, changes, and exports", test_aggregates_changes_and_exports},
         {"mixed DISTINCT aggregates", test_mixed_distinct_aggregates},
         {"LIKE aggregates differing only in ESCAPE", test_like_escape_aggregates},

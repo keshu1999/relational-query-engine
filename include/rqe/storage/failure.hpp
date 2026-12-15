@@ -2,8 +2,11 @@
 #define RQE_STORAGE_FAILURE_HPP
 
 #include <exception>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 
 namespace rqe {
 
@@ -18,6 +21,16 @@ namespace rqe {
     } catch (...) {
     }
     throw std::runtime_error(reason + detail);
+}
+
+// What a failure adds about a file the system refused to remove, naming the file and the refusal, or nothing when there was none.
+// A kind such as "scratch file" says what the file is, and an empty one names the path alone.
+[[nodiscard]] inline std::string left_behind(std::string_view kind, const std::filesystem::path& path, const std::error_code& refusal) {
+    if (!refusal) {
+        return {};
+    }
+    const std::string named = kind.empty() ? std::string{} : "the " + std::string{kind} + " ";
+    return ", and " + named + path.string() + " could not be removed: " + refusal.message();
 }
 
 }

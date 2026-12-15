@@ -6,9 +6,7 @@
 #include "rqe/sql/text.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
-#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -85,59 +83,6 @@ std::string csv_field(const std::string& text, char delimiter) {
         quoted += c == '"' ? std::string{"\"\""} : std::string(1, c);
     }
     return quoted + "\"";
-}
-
-// Reads one RFC 4180 record, returning false at the end of the input, and keeps whether each field was quoted.
-bool read_record(std::istream& in, char delimiter, std::vector<std::string>& fields, std::vector<bool>& quoted) {
-    fields.clear();
-    quoted.clear();
-    int c = in.get();
-    if (c == std::char_traits<char>::eof()) {
-        return false;
-    }
-    std::string field;
-    bool in_quotes = false;
-    bool was_quoted = false;
-    while (true) {
-        if (c == std::char_traits<char>::eof()) {
-            if (in_quotes) {
-                throw std::invalid_argument("unterminated quoted field");
-            }
-            break;
-        }
-        const char ch = static_cast<char>(c);
-        if (in_quotes) {
-            if (ch == '"') {
-                if (in.peek() == '"') {
-                    field.push_back('"');
-                    in.get();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push_back(ch);
-            }
-        } else if (ch == '"' && field.empty()) {
-            in_quotes = true;
-            was_quoted = true;
-        } else if (ch == delimiter) {
-            fields.push_back(std::move(field));
-            quoted.push_back(was_quoted);
-            field.clear();
-            was_quoted = false;
-        } else if (ch == '\n' || ch == '\r') {
-            if (ch == '\r' && in.peek() == '\n') {
-                in.get();
-            }
-            break;
-        } else {
-            field.push_back(ch);
-        }
-        c = in.get();
-    }
-    fields.push_back(std::move(field));
-    quoted.push_back(was_quoted);
-    return true;
 }
 
 // The names in a folder, read with POSIX calls where they exist.
@@ -222,12 +167,6 @@ void remove_folder(const fs::path& path) noexcept {
 #endif
 }
 
-
-// Names a file a failed statement created and could not remove, or nothing when it was removed.
-std::string leftover(const fs::path& path, const std::error_code& error) {
-    return error ? ", and " + path.string() + " could not be removed: " + error.message() : std::string{};
-}
-
 // Writes a whole file and checks it after closing, since a full disk may fail only when the last bytes are flushed.
 // It sets created to whether the file may exist, so a failed write still tells its caller whether there is a file to remove.
 // An open that throws counts as created, since libstdc++ creates the file before allocating the stream's buffer.
@@ -241,29 +180,6 @@ void write_file(const fs::path& path, std::ios::openmode mode, bool& created, Wr
     if (!out) {
         throw std::runtime_error("cannot write " + path.string());
     }
-}
-
-DataType value_type(const std::string& text) {
-    const std::string folded = lower_case(text);
-    if (folded == "true" || folded == "false") {
-        return DataType::Boolean;
-    }
-    const char* begin = text.data();
-    const char* end = text.data() + text.size();
-    std::int64_t integer = 0;
-    const auto whole = std::from_chars(begin, end, integer);
-    if (whole.ec == std::errc{} && whole.ptr == end) {
-        return DataType::Int64;
-    }
-    double real = 0;
-    const auto number = std::from_chars(begin, end, real);
-    const bool has_digit = std::any_of(text.begin(), text.end(), [](char c) {
-        return std::isdigit(static_cast<unsigned char>(c));
-    });
-    if (number.ec == std::errc{} && number.ptr == end && has_digit) {
-        return DataType::Double;
-    }
-    return DataType::String;
 }
 
 }
@@ -478,8 +394,8 @@ TableInfo Catalog::create_table(const std::string& database, const std::string& 
         const std::error_code schema_left = schema_published ? discard_file(schema_file) : std::error_code{};
         const std::error_code data_left = data_published ? discard_file(data) : std::error_code{};
         if (schema_left || data_left || schema_scratch_left || data_scratch_left) {
-            rethrow_adding(leftover(schema_file, schema_left) + leftover(data, data_left) + leftover(schema_scratch, schema_scratch_left) +
-                           leftover(data_scratch, data_scratch_left));
+            rethrow_adding(left_behind("", schema_file, schema_left) + left_behind("", data, data_left) +
+                           left_behind("", schema_scratch, schema_scratch_left) + left_behind("", data_scratch, data_scratch_left));
         }
         throw;
     }
@@ -495,7 +411,7 @@ fs::path Catalog::drop_table(const std::string& database, const std::string& tab
     const std::string name = checked_name(table, "Table");
     const fs::path schema_file = folder(database) / (name + ".schema");
     const fs::path data = folder(database) / (name + ".csv");
-    // Not const, so returning it moves rather than copies, and nothing allocates once the table is gone.
+    // Not const, so returning it moves instead of copying, since an allocation after the table is gone could report a finished DROP as failed.
     fs::path parked = scratch_path(database, name);
     // The data file moves aside first and the schema goes last, so the table is either still whole or gone.
     const bool has_data = fs::exists(data);
@@ -590,63 +506,6 @@ fs::path Catalog::scratch_path(const std::string& database, const std::string& t
         path = folder(database) / (".scratch-" + std::to_string(random()) + ".tmp");
     } while (fs::exists(fs::symlink_status(path)));
     return path;
-}
-
-char delimiter_for(const fs::path& file) {
-    return lower_case(file.extension().string()) == ".tsv" ? '\t' : ',';
-}
-
-Schema infer_schema(const fs::path& file) {
-    CheckedFileBuffer buffer{file};
-    if (!buffer.is_open()) {
-        throw std::invalid_argument("cannot open " + file.string());
-    }
-    // A failed read throws, rather than looking like the end of the file and inferring from part of it.
-    std::istream in{&buffer};
-    in.exceptions(std::ios::badbit);
-    // A UTF-8 byte-order mark, as spreadsheets often write, is not part of the first column's name.
-    std::array<char, 3> mark{};
-    in.read(mark.data(), mark.size());
-    if (in.gcount() != 3 || mark != std::array<char, 3>{'\xEF', '\xBB', '\xBF'}) {
-        in.clear();
-        in.seekg(0);
-    }
-    const char delimiter = delimiter_for(file);
-    std::vector<std::string> header;
-    std::vector<bool> quoted;
-    if (!read_record(in, delimiter, header, quoted) || (header.size() == 1 && header[0].empty())) {
-        throw std::invalid_argument(file.string() + " has no header line");
-    }
-    std::vector<std::optional<DataType>> types(header.size());
-    std::size_t typed = 0;
-    std::size_t rows = 0;
-    std::vector<std::string> fields;
-    while (typed < header.size() && read_record(in, delimiter, fields, quoted)) {
-        if (fields.size() == 1 && fields[0].empty() && !quoted[0]) {
-            continue;
-        }
-        rows++;
-        if (fields.size() != header.size()) {
-            throw std::invalid_argument(file.string() + " data row " + std::to_string(rows) + " has " +
-                                        std::to_string(fields.size()) + " fields, but the header has " +
-                                        std::to_string(header.size()));
-        }
-        for (std::size_t i = 0; i < fields.size(); i++) {
-            if (types[i] || (fields[i].empty() && !quoted[i])) {
-                continue;
-            }
-            types[i] = fields[i].empty() ? DataType::String : value_type(fields[i]);
-            typed++;
-        }
-    }
-    if (rows == 0) {
-        throw std::invalid_argument(file.string() + " has no data rows, so its column types cannot be inferred");
-    }
-    std::vector<Column> columns;
-    for (std::size_t i = 0; i < header.size(); i++) {
-        columns.emplace_back(header[i], types[i].value_or(DataType::String), true);
-    }
-    return Schema{std::move(columns)};
 }
 
 }
