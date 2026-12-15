@@ -16,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -72,8 +73,7 @@ void flatten(const Expr* expr, std::vector<const Expr*>& conjuncts) {
 std::optional<std::size_t> resolve(const Expr& column, const Scope& scope) {
     std::optional<std::size_t> found;
     for (std::size_t i = 0; i < scope.size(); i++) {
-        if (lower_case(scope[i].name) == lower_case(column.name) &&
-            (column.table.empty() || lower_case(scope[i].table) == lower_case(column.table))) {
+        if (same_name(scope[i].name, column.name) && (column.table.empty() || same_name(scope[i].table, column.table))) {
             if (found) {
                 fail_at(column, "column '" + column.name + "' is ambiguous, so qualify it as table." + column.name);
             }
@@ -126,6 +126,24 @@ bool resolves(const Expr& column, const Scope& scope) {
     } catch (const std::invalid_argument&) {
         return true;
     }
+}
+
+// Where a column reads in a scope, for comparing expressions by meaning, where an ambiguous name keeps its spelling and so matches no position.
+// Each column node is looked up once, since encoding a nested expression meets the same columns at every level.
+ColumnPosition position_in(std::shared_ptr<const Scope> scope) {
+    auto known = std::make_shared<std::unordered_map<const Expr*, std::optional<std::size_t>>>();
+    return [scope = std::move(scope), known](const Expr& column) -> std::optional<std::size_t> {
+        if (const auto found = known->find(&column); found != known->end()) {
+            return found->second;
+        }
+        std::optional<std::size_t> position;
+        try {
+            position = resolve(column, *scope);
+        } catch (const std::invalid_argument&) {
+        }
+        known->emplace(&column, position);
+        return position;
+    };
 }
 
 BoundPtr combine(const std::vector<BoundPtr>& conditions) {
@@ -840,22 +858,23 @@ private:
 
     // Collects aggregate calls once each, keeping each call's identity once so that many calls plan in linear time.
     // The left side of IN, ANY, or ALL belongs to this query and is searched, while a subquery's own clauses are planned on their own.
-    static void collect(const Expr& expr, std::vector<const Expr*>& calls, std::unordered_set<std::string>& seen, bool inside) {
+    static void collect(const Expr& expr, const ColumnPosition& position, std::vector<const Expr*>& calls, std::unordered_set<std::string>& seen,
+                        bool inside) {
         if (expr.kind == ExprKind::Function && is_aggregate_name(expr.name)) {
             if (inside) {
                 fail_at(expr, "aggregates cannot be nested");
             }
-            if (seen.insert(identity(expr)).second) {
+            if (seen.insert(identity(expr, position)).second) {
                 calls.push_back(&expr);
             }
             for (const auto& arg : expr.args) {
-                collect(*arg, calls, seen, true);
+                collect(*arg, position, calls, seen, true);
             }
             return;
         }
         for (const auto& arg : expr.args) {
             if (arg) {
-                collect(*arg, calls, seen, inside);
+                collect(*arg, position, calls, seen, inside);
             }
         }
     }
@@ -890,28 +909,28 @@ private:
     }
 
     Grouped group(const SelectCore& core, Relation input, const std::vector<OrderItem>* order) const {
+        auto shared_scope = std::make_shared<Scope>(input.scope);
+        const ColumnPosition position = position_in(shared_scope);
         std::vector<const Expr*> calls;
         std::unordered_set<std::string> seen;
         for (const auto& item : core.items) {
             if (item.star) {
                 throw std::invalid_argument("SELECT * cannot be combined with GROUP BY or aggregates");
             }
-            collect(*item.expr, calls, seen, false);
+            collect(*item.expr, position, calls, seen, false);
         }
         if (core.having) {
             // Aliases are checked before anything binds, so an aggregate's argument in HAVING gets this message too.
             reject_having_aliases(*core.having, core, input.scope);
-            collect(*core.having, calls, seen, false);
+            collect(*core.having, position, calls, seen, false);
         }
         if (order) {
             for (const auto& item : *order) {
-                collect(*item.expr, calls, seen, false);
+                collect(*item.expr, position, calls, seen, false);
             }
         }
-        auto shared_scope = std::make_shared<Scope>(input.scope);
         const BindHook plain = subquery_hook(*shared_scope, {});
-        // A GROUP BY number is a select item's position, and a name that is no input column but a select alias is that item.
-        // As in SQLite, the first item with the alias is the one used.
+        // A GROUP BY number is a select item's position, and a name that is no input column but a select alias is the first item with it, as in SQLite.
         std::vector<const Expr*> group_by;
         for (const auto& key : core.group_by) {
             const Expr* chosen = key.get();
@@ -953,7 +972,7 @@ private:
             if (call.args.size() != 1) {
                 fail_at(call, call.name + " takes one argument");
             }
-            distinct_argument = identity(*call.args[0]);
+            distinct_argument = identity(*call.args[0], position);
             append_argument(*call.args[0]);
         }
         std::vector<Aggregate> aggregates;
@@ -968,7 +987,7 @@ private:
             if (call->args.size() != 1) {
                 fail_at(*call, call->name + " takes one argument");
             }
-            if (call->distinct && identity(*call->args[0]) != distinct_argument) {
+            if (call->distinct && identity(*call->args[0], position) != distinct_argument) {
                 fail_at(*call, "DISTINCT aggregates must use the same expression");
             }
             const std::size_t column = call->distinct ? groups : append_argument(*call->args[0]);
@@ -1019,34 +1038,33 @@ private:
         auto post_scope = std::make_shared<Scope>(grouped.relation.scope);
         std::vector<std::string> call_keys;
         for (const auto* call : calls) {
-            call_keys.push_back(identity(*call));
+            call_keys.push_back(identity(*call, position));
         }
         std::vector<std::string> group_keys;
-        std::vector<std::optional<std::size_t>> group_columns;
+        std::vector<ExprKind> key_kinds;
         for (const auto* group_key : group_by) {
-            group_keys.push_back(identity(*group_key));
-            group_columns.push_back(group_key->kind == ExprKind::Column ? resolve(*group_key, *shared_scope) : std::nullopt);
+            group_keys.push_back(identity(*group_key, position));
+            key_kinds.push_back(group_key->kind);
         }
-        grouped.hook = [shared_scope, post_scope, call_keys, group_keys, group_columns, groups](const Expr& expr) -> BoundPtr {
-            if (expr.kind == ExprKind::Function && is_aggregate_name(expr.name)) {
-                const std::string key = identity(expr);
-                for (std::size_t i = 0; i < call_keys.size(); i++) {
+        grouped.hook = [shared_scope, post_scope, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
+            // Only an aggregate call or a node of a kind some group key has can match, so no other node pays to encode the columns below it.
+            const bool aggregate = expr.kind == ExprKind::Function && is_aggregate_name(expr.name);
+            if (aggregate || std::find(key_kinds.begin(), key_kinds.end(), expr.kind) != key_kinds.end()) {
+                const std::string key = identity(expr, position);
+                for (std::size_t i = 0; aggregate && i < call_keys.size(); i++) {
                     if (call_keys[i] == key) {
                         return column_ref(groups + i, (*post_scope)[groups + i]);
                     }
                 }
-            }
-            const std::string key = identity(expr);
-            const std::optional<std::size_t> resolved =
-                expr.kind == ExprKind::Column ? resolve(expr, *shared_scope) : std::nullopt;
-            for (std::size_t i = 0; i < group_keys.size(); i++) {
-                if (group_keys[i] == key || (resolved && group_columns[i] == resolved)) {
-                    return column_ref(i, (*post_scope)[i]);
+                for (std::size_t i = 0; i < group_keys.size(); i++) {
+                    if (group_keys[i] == key) {
+                        return column_ref(i, (*post_scope)[i]);
+                    }
                 }
             }
             if (expr.kind == ExprKind::Column) {
                 // A name that is no input column gets the usual unknown-column error, from binding it against the input.
-                if (!resolved) {
+                if (!resolve(expr, *shared_scope)) {
                     (void)bind_expression(expr, *shared_scope);
                 }
                 fail_at(expr, "column '" + expr.name + "' must appear in GROUP BY or inside an aggregate");

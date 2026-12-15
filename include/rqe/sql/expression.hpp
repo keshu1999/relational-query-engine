@@ -88,6 +88,13 @@ using BindHook = std::function<BoundPtr(const Expr&)>;
 // Two expressions share it only when they are the same tree, so the planner matches aggregates, GROUP BY keys, and ORDER BY items by it.
 [[nodiscard]] std::string identity(const Expr& expr);
 
+// Where a column reference reads in the input, or nothing for a name that does not resolve there.
+using ColumnPosition = std::function<std::optional<std::size_t>(const Expr&)>;
+
+// The same encoding, except that a column is encoded by its position in the input, or else by its lower-cased spelling.
+// So k, K, and h.k share it, while a subquery keeps its exact text, since its columns resolve against its own tables.
+[[nodiscard]] std::string identity(const Expr& expr, const ColumnPosition& position);
+
 // The SQL spelling of a column type, as DESCRIBE shows it.
 [[nodiscard]] std::string sql_type_name(DataType type);
 

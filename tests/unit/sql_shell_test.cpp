@@ -1392,6 +1392,44 @@ void test_damaged_schema_files() {
                   "a schema with CRLF line ends lost its NOT NULL column");
 }
 
+// A group key, an aggregate, or a DISTINCT argument matches however its columns are spelled, while different expressions stay apart.
+void test_grouping_matches_by_meaning() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, o1 INTEGER, s TEXT);"
+                                             "INSERT INTO h VALUES (1,0,2,'ab'),(2,0,1,'a%'),(3,1,0,'xb');");
+    require(setup.code == 0, setup.err.c_str());
+    const auto rows = [&](const std::string& query, const std::string& expected, const char* message) {
+        require_output(run(directory.path(), start + query), "Using database d.\n" + expected, message);
+    };
+    const auto error = [&](const std::string& query, const std::string& reason, const char* message) {
+        require_error(run(directory.path(), start + query), reason, message);
+    };
+    rows("SELECT k + 1 AS p, COUNT(*) AS n FROM h GROUP BY K + 1 ORDER BY 1;", "p,n\n1,2\n2,1\n",
+         "a group key in capitals did not match its select expression");
+    rows("SELECT h.k + 1 AS p, COUNT(*) AS n FROM h GROUP BY k + 1 ORDER BY 1;", "p,n\n1,2\n2,1\n",
+         "a select expression with its table did not match a plain group key");
+    rows("SELECT k + 1 AS p, COUNT(*) AS n FROM h GROUP BY h.k + 1 ORDER BY 1;", "p,n\n1,2\n2,1\n",
+         "a plain select expression did not match a group key with its table");
+    rows("SELECT k + 1 AS p, COUNT(*) AS n FROM h GROUP BY k + 1 HAVING H.K + 1 > 1;", "p,n\n2,1\n",
+         "a HAVING expression in another spelling did not match its group key");
+    rows("SELECT a.k + 1 AS p, COUNT(*) AS n FROM h a JOIN h b ON a.id = b.id GROUP BY A.K + 1 ORDER BY 1;", "p,n\n1,2\n2,1\n",
+         "a group key over a join did not match by meaning");
+    rows("SELECT COUNT(DISTINCT k) AS a, SUM(DISTINCT K) AS b FROM h;", "a,b\n2,1\n", "DISTINCT arguments in two cases were taken as different");
+    rows("SELECT COUNT(DISTINCT h.k) AS a, SUM(DISTINCT k) AS b FROM h;", "a,b\n2,1\n", "DISTINCT arguments with and without a table were taken as different");
+    rows("SELECT k, SUM(o1) AS a, SUM(O1) AS b FROM h GROUP BY k ORDER BY k;", "k,a,b\n0,3,3\n1,0,0\n", "one aggregate in two spellings was not matched");
+    // One aggregate in two spellings shares one accumulator, so it fits a budget that two accumulators would exceed.
+    rows(".memory 896\nSELECT SUM(o1) AS a, SUM(O1) AS b FROM h;", "a,b\n3,3\n", "one aggregate in two spellings took two accumulators");
+    // Different expressions stay apart, and a subquery keeps its own columns.
+    error("SELECT k + 2, COUNT(*) FROM h GROUP BY k + 1;", "must appear in GROUP BY", "k + 2 was matched to the group key k + 1");
+    error("SELECT o1, COUNT(*) FROM h GROUP BY k;", "must appear in GROUP BY", "o1 was matched to the group key k");
+    error("SELECT COUNT(DISTINCT k), SUM(DISTINCT o1) FROM h;", "DISTINCT aggregates must use the same expression",
+          "different DISTINCT arguments were taken as one");
+    error("SELECT s LIKE 'a%', COUNT(*) FROM h GROUP BY s LIKE 'a%' ESCAPE '!';", "must appear in GROUP BY", "LIKE with and without ESCAPE were taken as one");
+    rows("SELECT k, COUNT(*) AS n FROM h GROUP BY k HAVING COUNT(*) > (SELECT COUNT(*) FROM h WHERE k = 1) ORDER BY k;", "k,n\n0,2\n",
+         "a subquery's own column was taken for the outer group key");
+}
+
 void test_chained_hash_joins() {
     rqe::test::TemporaryDirectory directory;
     std::uint64_t state = 3;
@@ -1598,6 +1636,7 @@ int main() {
         {"GROUP BY positions", test_group_by_positions},
         {"empty subqueries", test_empty_subqueries},
         {"damaged schema files", test_damaged_schema_files},
+        {"grouping matches by meaning", test_grouping_matches_by_meaning},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},
         {"stats", test_stats},

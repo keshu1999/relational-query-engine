@@ -249,6 +249,12 @@ def scope_of(table, alias):
     return [(f"{alias}.{name}", kind) for name, kind in TABLES[table]]
 
 
+def other_spelling(text):
+    """The same expression with its column names in capitals, which SQL reads as the same columns."""
+    upper = lambda part: re.sub(r"\b[a-z]\.[a-z_][a-z0-9_]*\b", lambda match: match.group(0).upper(), part)
+    return upper(text) if isinstance(text, str) else (upper(text[0]), upper(text[1]))
+
+
 def alias_some(rng, items):
     """Gives about a third of the items distinct aliases and returns the aliased items with each item's alias or None."""
     names = rng.sample(ALIASES, len(items))
@@ -334,7 +340,8 @@ def make_query(gen):
                 for _ in range(rng.randint(1, 2))]
         if rng.random() < 0.25:
             over = gen.column(scope, "int")
-            aggregates = [gen.aggregate(scope, over) for _ in range(rng.randint(1, 2))]
+            # A later DISTINCT call may spell the shared argument in capitals, which is still the same argument.
+            aggregates = [gen.aggregate(scope, over if i == 0 or rng.random() < 0.5 else other_spelling(over)) for i in range(rng.randint(1, 2))]
             if rng.random() < 0.5:
                 aggregates.append(gen.aggregate(scope))
                 rng.shuffle(aggregates)
@@ -346,8 +353,8 @@ def make_query(gen):
                 having = both(" HAVING ", gen.aggregate(scope, numeric=True), f" {rng.choice(['>', '<', '<>', '>='])} ", str(rng.randint(-5, 40)))
         items = keys + aggregates
         named, aliases = alias_some(rng, items)
-        # The keys come first in the select list, so a key can also be written as its position.
-        written = [str(i + 1) if rng.random() < 0.3 else key for i, key in enumerate(keys)]
+        # The keys come first in the select list, so a key can also be written as its position, or with its column names in capitals.
+        written = [str(i + 1) if rng.random() < 0.3 else other_spelling(key) if rng.random() < 0.3 else key for i, key in enumerate(keys)]
         query = both("SELECT ", *sum(([i, ", "] for i in named), [])[:-1], " FROM ", source, where, " GROUP BY ",
                      *sum(([k, ", "] for k in written), [])[:-1], having)
         width = len(items)

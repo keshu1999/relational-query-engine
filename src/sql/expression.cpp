@@ -265,8 +265,7 @@ private:
         std::optional<std::size_t> found;
         for (std::size_t i = 0; i < scope_.size(); i++) {
             const auto& candidate = scope_[i];
-            if (lower_case(candidate.name) != lower_case(expr.name) ||
-                (!expr.table.empty() && lower_case(candidate.table) != lower_case(expr.table))) {
+            if (!same_name(candidate.name, expr.name) || (!expr.table.empty() && !same_name(candidate.table, expr.table))) {
                 continue;
             }
             if (found) {
@@ -923,17 +922,36 @@ std::string canonical(const Expr& expr) {
     return render(expr);
 }
 
-std::string identity(const Expr& expr) {
+namespace {
+
+// Encodes the tree node by node, and with a position, a column by where it reads or else by its lower-cased spelling.
+std::string encode(const Expr& expr, const ColumnPosition* position) {
+    if (position && expr.kind == ExprKind::Column) {
+        if (const std::optional<std::size_t> found = (*position)(expr)) {
+            return "[column " + std::to_string(*found) + "]";
+        }
+        return "[column " + quoted_identifier(lower_case(expr.table)) + " " + quoted_identifier(lower_case(expr.name)) + "]";
+    }
     std::string text = "[" + std::to_string(static_cast<int>(expr.kind)) + " " + literal_identity(expr.literal) + " " +
                        quoted_identifier(expr.table) + " " + quoted_identifier(expr.name) + " " + (expr.negated ? "n" : "-") +
                        (expr.distinct ? "d" : "-") + (expr.star ? "s" : "-") + (expr.all ? "a" : "-");
     for (const auto& arg : expr.args) {
-        text += arg ? " " + identity(*arg) : std::string{" _"};
+        text += arg ? " " + encode(*arg, position) : std::string{" _"};
     }
     if (expr.query) {
         text += " " + query_text(*expr.query, true);
     }
     return text + "]";
+}
+
+}
+
+std::string identity(const Expr& expr) {
+    return encode(expr, nullptr);
+}
+
+std::string identity(const Expr& expr, const ColumnPosition& position) {
+    return encode(expr, &position);
 }
 
 std::string sql_type_name(DataType type) {
