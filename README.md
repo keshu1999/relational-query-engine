@@ -42,7 +42,7 @@ ctest --test-dir build --output-on-failure
 | `InStream`: duplicate removal and grouping | Complete | `make query-5`, `query-6` | The same aggregates over input sorted on the key |
 | `MergeJoin`: inner, left, right, and full outer joins | Complete | `make demo-joins`, `query-1` ... `query-4` | NULL keys never match |
 | `MergeJoin`: left and right semi and anti joins | Complete | `make demo-joins` | Anti joins keep NULL keys, as `NOT EXISTS` does |
-| `MergeJoin`: intersection, union, and difference | Complete | `make demo-set-ops` | DISTINCT semantics. The ALL variants are not implemented |
+| `MergeJoin`: intersection, union, and difference | Complete | `make demo-set-ops` | DISTINCT semantics. The SQL shell also runs `UNION ALL` by concatenating its inputs, while `INTERSECT ALL` and `EXCEPT ALL` are not implemented |
 | `Witness` | Complete | `make demo-witness`, `test-witness` | Input/output checks for every operator, see [Runtime Verification](#runtime-verification) |
 | Queries 1 to 6 | Complete | `make query-1` ... `query-6` | Each with its own test file, see [Example Queries](#example-queries) |
 | CSV input and output, `run` command | Complete | `make demo-run` | One operation per invocation |
