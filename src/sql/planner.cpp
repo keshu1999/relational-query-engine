@@ -497,24 +497,20 @@ private:
         return scope;
     }
 
-    // FROM, joins and WHERE, with an outer scope for a correlated EXISTS whose outer conditions were already removed.
-    Relation from_where(const SelectCore& core, const std::vector<const Expr*>& where) const {
+    // The tables of a FROM clause, scanned, with where each one's columns begin in their combined scope.
+    struct FromTables {
         std::vector<Relation> sources;
         std::vector<std::size_t> begins;
         Scope combined;
-        const auto add = [&](const TableRef& ref) {
-            sources.push_back(scan(ref));
-            begins.push_back(combined.size());
-            combined.insert(combined.end(), sources.back().scope.begin(), sources.back().scope.end());
-        };
-        add(*core.from);
-        for (const auto& join : core.joins) {
-            add(join.table);
-        }
-        const auto owner = [&](std::size_t position) {
+        // Tables on the NULL-padded side of an outer join, which keep their WHERE conditions above the join.
+        std::vector<bool> padded;
+
+        std::size_t owner(std::size_t position) const {
             return static_cast<std::size_t>(std::upper_bound(begins.begin(), begins.end(), position) - begins.begin() - 1);
-        };
-        const auto tables_of = [&](const Expr& expr) {
+        }
+
+        // The tables an expression's columns come from, with the usual error for a column that none of them has.
+        std::set<std::size_t> tables_of(const Expr& expr) const {
             std::vector<const Expr*> columns;
             columns_in(expr, columns);
             std::set<std::size_t> tables;
@@ -527,26 +523,88 @@ private:
                 tables.insert(owner(*found));
             }
             return tables;
-        };
+        }
 
-        // Tables on the NULL-padded side of an outer join keep WHERE conditions above the join.
-        std::vector<bool> padded(sources.size(), false);
+        // The key an equality gives for joining table right onto the tables before it, as a position on each side.
+        std::optional<std::pair<std::size_t, std::size_t>> join_key(const Expr& conjunct, std::size_t right) const {
+            if (conjunct.kind != ExprKind::Binary || conjunct.name != "=" ||
+                conjunct.args[0]->kind != ExprKind::Column || conjunct.args[1]->kind != ExprKind::Column) {
+                return std::nullopt;
+            }
+            const auto a = resolve(*conjunct.args[0], combined);
+            const auto b = resolve(*conjunct.args[1], combined);
+            if (!a || !b) {
+                return std::nullopt;
+            }
+            const std::size_t right_begin = begins[right];
+            if (*a < right_begin && owner(*b) == right) {
+                return std::pair{*a, *b - right_begin};
+            }
+            if (*b < right_begin && owner(*a) == right) {
+                return std::pair{*b, *a - right_begin};
+            }
+            return std::nullopt;
+        }
+    };
+
+    // The WHERE conditions that apply above the joins, once each table's own conditions filter its scan.
+    struct PlacedWhere {
+        std::vector<const Expr*> conditions;
+        std::vector<const Expr*> subqueries;
+        std::vector<const Expr*> rownums;
+    };
+
+    // How one join matches rows, the condition its errors point to, and for an inner join the rest of its ON.
+    struct JoinKeys {
+        MergeJoinMode mode = MergeJoinMode::Inner;
+        std::vector<std::pair<std::size_t, std::size_t>> pairs;
+        const Expr* anchor = nullptr;
+        std::vector<const Expr*> residual;
+    };
+
+    // FROM, joins and WHERE, with an outer scope for a correlated EXISTS whose outer conditions were already removed.
+    Relation from_where(const SelectCore& core, const std::vector<const Expr*>& where) const {
+        FromTables from = from_tables(core);
+        PlacedWhere placed = place_where(where, from);
+        Relation result = std::move(from.sources[0]);
+        for (std::size_t k = 0; k < core.joins.size(); k++) {
+            result = join_next(std::move(result), core.joins[k], k, from, placed.conditions);
+        }
+        return finish_where(std::move(result), placed);
+    }
+
+    // Scans every table of FROM and marks the ones an outer join pads with NULLs.
+    FromTables from_tables(const SelectCore& core) const {
+        FromTables from;
+        const auto add = [&](const TableRef& ref) {
+            from.sources.push_back(scan(ref));
+            from.begins.push_back(from.combined.size());
+            from.combined.insert(from.combined.end(), from.sources.back().scope.begin(), from.sources.back().scope.end());
+        };
+        add(*core.from);
+        for (const auto& join : core.joins) {
+            add(join.table);
+        }
+        from.padded.assign(from.sources.size(), false);
         for (std::size_t k = 0; k < core.joins.size(); k++) {
             const JoinType type = core.joins[k].type;
             if (type == JoinType::Left || type == JoinType::Full) {
-                padded[k + 1] = true;
+                from.padded[k + 1] = true;
             }
             if (type == JoinType::Right || type == JoinType::Full) {
-                std::fill(padded.begin(), padded.begin() + static_cast<std::ptrdiff_t>(k + 1), true);
+                std::fill(from.padded.begin(), from.padded.begin() + static_cast<std::ptrdiff_t>(k + 1), true);
             }
         }
-        std::vector<std::vector<BoundPtr>> pushed(sources.size());
-        std::vector<const Expr*> where_conditions;
-        std::vector<const Expr*> subqueries;
-        std::vector<const Expr*> rownums;
+        return from;
+    }
+
+    // Sorts WHERE into ROWNUM bounds, IN and EXISTS that become joins, conditions on one table that filter its scan, and the rest.
+    PlacedWhere place_where(const std::vector<const Expr*>& where, FromTables& from) const {
+        PlacedWhere placed;
+        std::vector<std::vector<BoundPtr>> pushed(from.sources.size());
         for (const auto* conjunct : where) {
             if (contains(*conjunct, is_rownum)) {
-                rownums.push_back(conjunct);
+                placed.rownums.push_back(conjunct);
                 continue;
             }
             // IN and its = ANY and <> ALL forms join only with a column on the left, and otherwise test a list of values.
@@ -556,144 +614,137 @@ private:
                                      ((conjunct->name == "=" && !conjunct->all) || (conjunct->name == "<>" && conjunct->all)))) &&
                                    conjunct->args[0]->kind == ExprKind::Column);
             if (joinable) {
-                subqueries.push_back(conjunct);
+                placed.subqueries.push_back(conjunct);
                 continue;
             }
             if (contains(*conjunct, is_subquery)) {
-                where_conditions.push_back(conjunct);
+                placed.conditions.push_back(conjunct);
                 continue;
             }
-            const auto tables = tables_of(*conjunct);
-            if (tables.size() == 1 && !padded[*tables.begin()]) {
+            const auto tables = from.tables_of(*conjunct);
+            if (tables.size() == 1 && !from.padded[*tables.begin()]) {
                 const std::size_t t = *tables.begin();
-                pushed[t].push_back(bind_expression(*conjunct, sources[t].scope, subquery_hook(sources[t].scope, {})));
+                const Scope& scope = from.sources[t].scope;
+                pushed[t].push_back(bind_expression(*conjunct, scope, subquery_hook(scope, {})));
                 require_condition(*conjunct, *pushed[t].back());
             } else {
-                where_conditions.push_back(conjunct);
+                placed.conditions.push_back(conjunct);
             }
         }
-        for (std::size_t t = 0; t < sources.size(); t++) {
+        for (std::size_t t = 0; t < from.sources.size(); t++) {
             if (!pushed[t].empty()) {
-                sources[t].plan = filter(std::move(sources[t].plan), combine(pushed[t]));
+                from.sources[t].plan = filter(std::move(from.sources[t].plan), combine(pushed[t]));
             }
         }
+        return placed;
+    }
 
-        Relation result = std::move(sources[0]);
-        for (std::size_t k = 0; k < core.joins.size(); k++) {
-            const Join& join = core.joins[k];
-            Relation right = std::move(sources[k + 1]);
-            const std::size_t right_begin = begins[k + 1];
-            std::vector<std::pair<std::size_t, std::size_t>> keys;
-            const auto key_of = [&](const Expr& conjunct) -> std::optional<std::pair<std::size_t, std::size_t>> {
-                if (conjunct.kind != ExprKind::Binary || conjunct.name != "=" ||
-                    conjunct.args[0]->kind != ExprKind::Column || conjunct.args[1]->kind != ExprKind::Column) {
-                    return std::nullopt;
-                }
-                const auto a = resolve(*conjunct.args[0], combined);
-                const auto b = resolve(*conjunct.args[1], combined);
-                if (!a || !b) {
-                    return std::nullopt;
-                }
-                if (*a < right_begin && owner(*b) == k + 1) {
-                    return std::pair{*a, *b - right_begin};
-                }
-                if (*b < right_begin && owner(*a) == k + 1) {
-                    return std::pair{*b, *a - right_begin};
-                }
-                return std::nullopt;
-            };
-            MergeJoinMode mode = MergeJoinMode::Inner;
-            const Expr* anchor = nullptr;
-            std::vector<const Expr*> residual;
-            if (join.type == JoinType::Comma) {
-                for (auto it = where_conditions.begin(); it != where_conditions.end();) {
-                    if (auto key = key_of(**it)) {
-                        keys.push_back(*key);
-                        anchor = anchor ? anchor : *it;
-                        // A later outer join may pad these tables with NULLs, so the condition must still filter after every join.
-                        const auto tables = tables_of(**it);
-                        if (std::any_of(tables.begin(), tables.end(), [&](std::size_t t) { return padded[t]; })) {
-                            ++it;
-                        } else {
-                            it = where_conditions.erase(it);
-                        }
-                    } else {
-                        ++it;
-                    }
-                }
-                if (keys.empty()) {
-                    throw std::invalid_argument("joining " + join.table.name +
-                                                " needs a condition such as a.id = b.id in WHERE, since cross joins are not supported");
+    // Joins table k + 1 of FROM onto the tables before it.
+    Relation join_next(Relation left, const Join& join, std::size_t k, FromTables& from, std::vector<const Expr*>& conditions) const {
+        Relation right = std::move(from.sources[k + 1]);
+        const JoinKeys keys = join.type == JoinType::Comma ? comma_keys(join, k, from, conditions) : on_keys(join, k, from, left, right);
+        Relation result = this->join(std::move(left), std::move(right), keys.mode, keys.pairs, *keys.anchor);
+        // The rest of an inner ON filters right after its own join, so a later outer join still pads the rows it drops.
+        if (!keys.residual.empty()) {
+            std::vector<BoundPtr> residual;
+            for (const auto* conjunct : keys.residual) {
+                residual.push_back(bind_expression(*conjunct, result.scope));
+                require_condition(*conjunct, *residual.back());
+            }
+            result.plan = filter(std::move(result.plan), combine(residual));
+        }
+        return result;
+    }
+
+    // Takes a comma join's equalities out of WHERE, keeping those that must still filter after a later outer join.
+    static JoinKeys comma_keys(const Join& join, std::size_t k, const FromTables& from, std::vector<const Expr*>& conditions) {
+        JoinKeys keys;
+        for (auto it = conditions.begin(); it != conditions.end();) {
+            if (auto key = from.join_key(**it, k + 1)) {
+                keys.pairs.push_back(*key);
+                keys.anchor = keys.anchor ? keys.anchor : *it;
+                // A later outer join may pad these tables with NULLs, so the condition must still filter after every join.
+                const auto tables = from.tables_of(**it);
+                if (std::any_of(tables.begin(), tables.end(), [&](std::size_t t) { return from.padded[t]; })) {
+                    ++it;
+                } else {
+                    it = conditions.erase(it);
                 }
             } else {
-                mode = join.type == JoinType::Inner ? MergeJoinMode::Inner
-                     : join.type == JoinType::Left  ? MergeJoinMode::LeftOuter
-                     : join.type == JoinType::Right ? MergeJoinMode::RightOuter
-                                                    : MergeJoinMode::FullOuter;
-                anchor = join.on.get();
-                std::vector<const Expr*> on;
-                flatten(join.on.get(), on);
-                std::vector<BoundPtr> left_filters;
-                std::vector<BoundPtr> right_filters;
-                for (const auto* conjunct : on) {
-                    if (contains(*conjunct, is_subquery) || contains(*conjunct, is_rownum)) {
-                        fail_at(*conjunct, "subqueries and ROWNUM are not supported in ON");
-                    }
-                    if (auto key = key_of(*conjunct)) {
-                        keys.push_back(*key);
-                        continue;
-                    }
-                    const auto tables = tables_of(*conjunct);
-                    const bool right_only = tables.size() == 1 && *tables.begin() == k + 1;
-                    const bool left_only = !tables.empty() && *tables.rbegin() <= k;
-                    if (right_only && (mode == MergeJoinMode::Inner || mode == MergeJoinMode::LeftOuter)) {
-                        right_filters.push_back(bind_expression(*conjunct, right.scope));
-                        require_condition(*conjunct, *right_filters.back());
-                    } else if (left_only && (mode == MergeJoinMode::Inner || mode == MergeJoinMode::RightOuter)) {
-                        left_filters.push_back(bind_expression(*conjunct, result.scope));
-                        require_condition(*conjunct, *left_filters.back());
-                    } else if (mode == MergeJoinMode::Inner) {
-                        residual.push_back(conjunct);
-                    } else {
-                        fail_at(*conjunct, "this ON condition is not supported for an outer join, which needs equalities between its two sides");
-                    }
-                }
-                if (!left_filters.empty()) {
-                    result.plan = filter(std::move(result.plan), combine(left_filters));
-                }
-                if (!right_filters.empty()) {
-                    right.plan = filter(std::move(right.plan), combine(right_filters));
-                }
-                if (keys.empty()) {
-                    fail_at(*join.on, "a join needs at least one equality between its two sides, such as a.id = b.id");
-                }
-            }
-            result = this->join(std::move(result), std::move(right), mode, keys, *anchor);
-            // The rest of an inner ON filters right after its own join, so a later outer join still pads the rows it drops.
-            if (!residual.empty()) {
-                std::vector<BoundPtr> conditions;
-                for (const auto* conjunct : residual) {
-                    conditions.push_back(bind_expression(*conjunct, result.scope));
-                    require_condition(*conjunct, *conditions.back());
-                }
-                result.plan = filter(std::move(result.plan), combine(conditions));
+                ++it;
             }
         }
+        if (keys.pairs.empty()) {
+            throw std::invalid_argument("joining " + join.table.name +
+                                        " needs a condition such as a.id = b.id in WHERE, since cross joins are not supported");
+        }
+        return keys;
+    }
 
-        if (!where_conditions.empty()) {
+    // Splits an ON clause into key equalities, filters on one side that run before the join, and for an inner join the rest.
+    JoinKeys on_keys(const Join& join, std::size_t k, const FromTables& from, Relation& left, Relation& right) const {
+        JoinKeys keys;
+        keys.mode = join.type == JoinType::Inner ? MergeJoinMode::Inner
+                  : join.type == JoinType::Left  ? MergeJoinMode::LeftOuter
+                  : join.type == JoinType::Right ? MergeJoinMode::RightOuter
+                                                 : MergeJoinMode::FullOuter;
+        keys.anchor = join.on.get();
+        std::vector<const Expr*> on;
+        flatten(join.on.get(), on);
+        std::vector<BoundPtr> left_filters;
+        std::vector<BoundPtr> right_filters;
+        const MergeJoinMode mode = keys.mode;
+        for (const auto* conjunct : on) {
+            if (contains(*conjunct, is_subquery) || contains(*conjunct, is_rownum)) {
+                fail_at(*conjunct, "subqueries and ROWNUM are not supported in ON");
+            }
+            if (auto key = from.join_key(*conjunct, k + 1)) {
+                keys.pairs.push_back(*key);
+                continue;
+            }
+            const auto tables = from.tables_of(*conjunct);
+            const bool right_only = tables.size() == 1 && *tables.begin() == k + 1;
+            const bool left_only = !tables.empty() && *tables.rbegin() <= k;
+            if (right_only && (mode == MergeJoinMode::Inner || mode == MergeJoinMode::LeftOuter)) {
+                right_filters.push_back(bind_expression(*conjunct, right.scope));
+                require_condition(*conjunct, *right_filters.back());
+            } else if (left_only && (mode == MergeJoinMode::Inner || mode == MergeJoinMode::RightOuter)) {
+                left_filters.push_back(bind_expression(*conjunct, left.scope));
+                require_condition(*conjunct, *left_filters.back());
+            } else if (mode == MergeJoinMode::Inner) {
+                keys.residual.push_back(conjunct);
+            } else {
+                fail_at(*conjunct, "this ON condition is not supported for an outer join, which needs equalities between its two sides");
+            }
+        }
+        if (!left_filters.empty()) {
+            left.plan = filter(std::move(left.plan), combine(left_filters));
+        }
+        if (!right_filters.empty()) {
+            right.plan = filter(std::move(right.plan), combine(right_filters));
+        }
+        if (keys.pairs.empty()) {
+            fail_at(*join.on, "a join needs at least one equality between its two sides, such as a.id = b.id");
+        }
+        return keys;
+    }
+
+    // Applies what WHERE keeps above the joins: its remaining conditions, then IN and EXISTS as joins, then ROWNUM as a limit.
+    Relation finish_where(Relation result, const PlacedWhere& placed) const {
+        if (!placed.conditions.empty()) {
             std::vector<BoundPtr> conditions;
-            for (const auto* conjunct : where_conditions) {
+            for (const auto* conjunct : placed.conditions) {
                 conditions.push_back(bind_expression(*conjunct, result.scope, subquery_hook(result.scope, {})));
                 require_condition(*conjunct, *conditions.back());
             }
             result.plan = filter(std::move(result.plan), combine(conditions));
         }
-        for (const auto* conjunct : subqueries) {
+        for (const auto* conjunct : placed.subqueries) {
             result = semi_join(std::move(result), *conjunct);
         }
-        if (!rownums.empty()) {
+        if (!placed.rownums.empty()) {
             std::optional<std::uint64_t> limit;
-            for (const auto* conjunct : rownums) {
+            for (const auto* conjunct : placed.rownums) {
                 const std::uint64_t bound = rownum_limit(*conjunct);
                 limit = limit ? std::min(*limit, bound) : bound;
             }
