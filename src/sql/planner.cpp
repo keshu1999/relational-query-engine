@@ -959,9 +959,43 @@ private:
         }
     }
 
+    // The columns that grouping reads, computed from its input, and the aggregates over them.
+    struct GroupingInput {
+        std::vector<BoundPtr> expressions;
+        std::vector<Column> columns;
+        std::vector<Aggregate> aggregates;
+        bool distinct = false;
+        bool mixed = false;
+    };
+
     Grouped group(const SelectCore& core, Relation input, const std::vector<OrderItem>* order) const {
         auto shared_scope = std::make_shared<Scope>(input.scope);
         const ColumnPosition position = position_in(shared_scope);
+        const std::vector<const Expr*> calls = aggregate_calls(core, input.scope, position, order);
+        const BindHook plain = subquery_hook(*shared_scope, {});
+        const std::vector<const Expr*> group_by = resolve_group_by(core, *shared_scope);
+        const GroupingInput grouping = grouping_input(group_by, calls, *shared_scope, plain, position);
+
+        Grouped grouped;
+        grouped.relation.plan = grouping_plan(std::move(input.plan), grouping, group_by.size());
+        const Schema& schema = grouped.relation.plan->schema();
+        for (std::size_t i = 0; i < schema.column_count(); i++) {
+            grouped.relation.scope.push_back(ScopeColumn{"", schema.column(i).name, schema.column(i).type,
+                                                         schema.column(i).nullable});
+        }
+        auto post_scope = std::make_shared<Scope>(grouped.relation.scope);
+        grouped.hook = grouped_hook(shared_scope, post_scope, position, calls, group_by);
+        if (core.having) {
+            BoundPtr condition = bind_expression(*core.having, *post_scope, subquery_hook(*post_scope, grouped.hook));
+            require_condition(*core.having, *condition);
+            grouped.relation.plan = filter(std::move(grouped.relation.plan), condition);
+        }
+        return grouped;
+    }
+
+    // The aggregate calls of the select list, HAVING, and ORDER BY, each once, in the order they first appear.
+    static std::vector<const Expr*> aggregate_calls(const SelectCore& core, const Scope& input, const ColumnPosition& position,
+                                                    const std::vector<OrderItem>* order) {
         std::vector<const Expr*> calls;
         std::unordered_set<std::string> seen;
         for (const auto& item : core.items) {
@@ -972,7 +1006,7 @@ private:
         }
         if (core.having) {
             // Aliases are checked before anything binds, so an aggregate's argument in HAVING gets this message too.
-            reject_having_aliases(*core.having, core, input.scope);
+            reject_having_aliases(*core.having, core, input);
             collect(*core.having, position, calls, seen, false);
         }
         if (order) {
@@ -980,14 +1014,17 @@ private:
                 collect(*item.expr, position, calls, seen, false);
             }
         }
-        const BindHook plain = subquery_hook(*shared_scope, {});
-        // A GROUP BY number is a select item's position, and a name that is no input column but a select alias is the first item with it, as in SQLite.
+        return calls;
+    }
+
+    // A GROUP BY number is a select item's position, and a name that is no input column but a select alias is the first item with it, as in SQLite.
+    static std::vector<const Expr*> resolve_group_by(const SelectCore& core, const Scope& input) {
         std::vector<const Expr*> group_by;
         for (const auto& key : core.group_by) {
             const Expr* chosen = key.get();
             if (key->kind == ExprKind::Literal && std::holds_alternative<std::int64_t>(key->literal)) {
                 chosen = item_at(*key, core);
-            } else if (key->kind == ExprKind::Column && key->table.empty() && !resolves(*key, *shared_scope)) {
+            } else if (key->kind == ExprKind::Column && key->table.empty() && !resolves(*key, input)) {
                 for (const auto& item : core.items) {
                     if (item.expr && lower_case(item.alias) == lower_case(key->name)) {
                         chosen = item.expr.get();
@@ -997,28 +1034,35 @@ private:
             }
             group_by.push_back(chosen);
         }
-        std::vector<BoundPtr> expressions;
-        std::vector<Column> columns;
+        return group_by;
+    }
+
+    // Binds the group keys, then the one DISTINCT argument, then each other aggregate's argument, as columns computed from the input.
+    static GroupingInput grouping_input(const std::vector<const Expr*>& group_by, const std::vector<const Expr*>& calls,
+                                        const Scope& input, const BindHook& plain, const ColumnPosition& position) {
+        GroupingInput grouping;
+        auto& expressions = grouping.expressions;
+        auto& columns = grouping.columns;
         for (const auto* key : group_by) {
             if (has_aggregate(*key)) {
                 fail_at(*key, "GROUP BY cannot hold an aggregate");
             }
-            expressions.push_back(bind_expression(*key, *shared_scope, plain));
+            expressions.push_back(bind_expression(*key, input, plain));
             columns.emplace_back("g" + std::to_string(columns.size()), expressions.back()->type,
                                  expressions.back()->nullable);
         }
-        const std::size_t groups = core.group_by.size();
+        const std::size_t groups = group_by.size();
         const auto first_distinct = std::find_if(calls.begin(), calls.end(), [](const Expr* call) { return call->distinct; });
-        const bool distinct = first_distinct != calls.end();
-        const bool mixed = distinct && std::any_of(calls.begin(), calls.end(), [](const Expr* call) { return !call->distinct; });
+        grouping.distinct = first_distinct != calls.end();
+        grouping.mixed = grouping.distinct && std::any_of(calls.begin(), calls.end(), [](const Expr* call) { return !call->distinct; });
         const auto append_argument = [&](const Expr& argument) {
             const std::size_t column = columns.size();
-            expressions.push_back(bind_expression(argument, *shared_scope, plain));
+            expressions.push_back(bind_expression(argument, input, plain));
             columns.emplace_back("v" + std::to_string(column), expressions.back()->type, expressions.back()->nullable);
             return column;
         };
         std::string distinct_argument;
-        if (distinct) {
+        if (grouping.distinct) {
             const Expr& call = **first_distinct;
             if (call.args.size() != 1) {
                 fail_at(call, call.name + " takes one argument");
@@ -1026,7 +1070,7 @@ private:
             distinct_argument = identity(*call.args[0], position);
             append_argument(*call.args[0]);
         }
-        std::vector<Aggregate> aggregates;
+        auto& aggregates = grouping.aggregates;
         for (const auto* call : calls) {
             if (call->star) {
                 if (call->name != "COUNT") {
@@ -1053,19 +1097,22 @@ private:
                                : call->name == "MAX"   ? Aggregate::max(column, name)
                                                        : Aggregate::average(column, name));
         }
+        return grouping;
+    }
 
-        std::unique_ptr<Plan> plan = std::move(input.plan);
-        if (!columns.empty()) {
-            plan = std::make_unique<ComputePlan>(std::move(plan), Schema{columns}, expressions);
+    // Groups inside Sort when every aggregate is plain, and in a stream after DISTINCT arguments are removed otherwise.
+    std::unique_ptr<Plan> grouping_plan(std::unique_ptr<Plan> plan, const GroupingInput& grouping, std::size_t groups) const {
+        if (!grouping.columns.empty()) {
+            plan = std::make_unique<ComputePlan>(std::move(plan), Schema{grouping.columns}, grouping.expressions);
         }
         SortKey key;
         for (std::size_t i = 0; i < groups; i++) {
             key.emplace_back(i);
         }
-        if (distinct) {
+        if (grouping.distinct) {
             SortKey all = key;
             all.emplace_back(groups);
-            if (mixed) {
+            if (grouping.mixed) {
                 plan = witnessed_sort(std::move(plan), context_.options, all);
                 plan = std::make_unique<DistinctArgumentPlan>(std::move(plan), groups);
             } else {
@@ -1073,20 +1120,18 @@ private:
             }
         }
         if (groups > 0) {
-            plan = distinct ? witnessed_in_stream(std::move(plan), context_.options, key, Grouping::aggregate(aggregates))
-                            : witnessed_in_sort(std::move(plan), context_.options, key, Grouping::aggregate(aggregates));
+            plan = grouping.distinct ? witnessed_in_stream(std::move(plan), context_.options, key, Grouping::aggregate(grouping.aggregates))
+                                     : witnessed_in_sort(std::move(plan), context_.options, key, Grouping::aggregate(grouping.aggregates));
         } else {
-            plan = std::make_unique<GlobalAggregatePlan>(std::move(plan), aggregates);
+            plan = std::make_unique<GlobalAggregatePlan>(std::move(plan), grouping.aggregates);
         }
+        return plan;
+    }
 
-        Grouped grouped;
-        grouped.relation.plan = std::move(plan);
-        const Schema& schema = grouped.relation.plan->schema();
-        for (std::size_t i = 0; i < schema.column_count(); i++) {
-            grouped.relation.scope.push_back(ScopeColumn{"", schema.column(i).name, schema.column(i).type,
-                                                         schema.column(i).nullable});
-        }
-        auto post_scope = std::make_shared<Scope>(grouped.relation.scope);
+    // Binds an expression over the grouped rows: an aggregate call or a group key becomes its output column, and any other column is an error.
+    static BindHook grouped_hook(std::shared_ptr<const Scope> shared_scope, std::shared_ptr<const Scope> post_scope, const ColumnPosition& position,
+                                 const std::vector<const Expr*>& calls, const std::vector<const Expr*>& group_by) {
+        const std::size_t groups = group_by.size();
         std::vector<std::string> call_keys;
         for (const auto* call : calls) {
             call_keys.push_back(identity(*call, position));
@@ -1097,7 +1142,7 @@ private:
             group_keys.push_back(identity(*group_key, position));
             key_kinds.push_back(group_key->kind);
         }
-        grouped.hook = [shared_scope, post_scope, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
+        return [shared_scope, post_scope, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
             // Only an aggregate call or a node of a kind some group key has can match, so no other node pays to encode the columns below it.
             const bool aggregate = expr.kind == ExprKind::Function && is_aggregate_name(expr.name);
             if (aggregate || std::find(key_kinds.begin(), key_kinds.end(), expr.kind) != key_kinds.end()) {
@@ -1122,12 +1167,6 @@ private:
             }
             return nullptr;
         };
-        if (core.having) {
-            BoundPtr condition = bind_expression(*core.having, *post_scope, subquery_hook(*post_scope, grouped.hook));
-            require_condition(*core.having, *condition);
-            grouped.relation.plan = filter(std::move(grouped.relation.plan), condition);
-        }
-        return grouped;
     }
 
     Relation plan_core(const SelectCore& core, const std::vector<OrderItem>* order) const {
