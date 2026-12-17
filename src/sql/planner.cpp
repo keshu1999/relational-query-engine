@@ -1169,18 +1169,46 @@ private:
         };
     }
 
+    // The select list's columns: their bound expressions, the expressions they came from, and whether ORDER BY can name them.
+    // Only a column named by an alias, by *, or by table.* can be named in ORDER BY, as in SQLite, and another is found by its expression.
+    struct SelectList {
+        std::vector<BoundPtr> expressions;
+        std::vector<Column> columns;
+        std::vector<const Expr*> sources;
+        std::vector<bool> named;
+    };
+
     Relation plan_core(const SelectCore& core, const std::vector<OrderItem>* order) const {
-        Relation input;
+        Relation input = core_input(core);
+        BindHook hook;
+        if (aggregates(core, order)) {
+            Grouped grouped = group(core, std::move(input), order);
+            input = std::move(grouped.relation);
+            hook = std::move(grouped.hook);
+        }
+        auto scope = std::make_shared<Scope>(input.scope);
+        const BindHook full = subquery_hook(*scope, hook);
+        SelectList list = select_list(core, *scope, full);
+        const std::size_t visible = list.columns.size();
+        const SortKey key = order ? order_keys(*order, core, *scope, full, list) : SortKey{};
+        return finish_core(std::move(input.plan), std::move(list), visible, key, core.distinct);
+    }
+
+    // FROM and WHERE, or without FROM a single row with no columns.
+    Relation core_input(const SelectCore& core) const {
         if (core.from) {
             std::vector<const Expr*> where;
             flatten(core.where.get(), where);
-            input = from_where(core, where);
-        } else {
-            if (core.where || !core.group_by.empty() || core.having) {
-                throw std::invalid_argument("WHERE, GROUP BY and HAVING need a FROM clause");
-            }
-            input = constant_row();
+            return from_where(core, where);
         }
+        if (core.where || !core.group_by.empty() || core.having) {
+            throw std::invalid_argument("WHERE, GROUP BY and HAVING need a FROM clause");
+        }
+        return constant_row();
+    }
+
+    // Whether the query groups: it has GROUP BY or HAVING, or an aggregate in its select list or ORDER BY.
+    static bool aggregates(const SelectCore& core, const std::vector<OrderItem>* order) {
         bool aggregated = !core.group_by.empty() || core.having != nullptr;
         for (const auto& item : core.items) {
             aggregated = aggregated || (item.expr && has_aggregate(*item.expr));
@@ -1190,74 +1218,76 @@ private:
                 aggregated = aggregated || has_aggregate(*item.expr);
             }
         }
-        BindHook hook;
-        if (aggregated) {
-            Grouped grouped = group(core, std::move(input), order);
-            input = std::move(grouped.relation);
-            hook = std::move(grouped.hook);
-        }
-        auto scope = std::make_shared<Scope>(input.scope);
-        const BindHook full = subquery_hook(*scope, hook);
+        return aggregated;
+    }
 
-        std::vector<BoundPtr> expressions;
-        std::vector<Column> columns;
-        std::vector<const Expr*> sources;
-        // Only a column named by an alias or by table.* can be named in ORDER BY, as in SQLite, and another is found by its expression.
-        std::vector<bool> named;
+    // Binds each select item, expanding * and table.* into the columns they stand for.
+    static SelectList select_list(const SelectCore& core, const Scope& scope, const BindHook& full) {
+        SelectList list;
         for (const auto& item : core.items) {
             if (item.star) {
                 if (!core.from) {
                     throw std::invalid_argument("SELECT * needs a FROM clause");
                 }
                 bool any = false;
-                for (std::size_t i = 0; i < scope->size(); i++) {
-                    if (!item.star_table.empty() && lower_case((*scope)[i].table) != lower_case(item.star_table)) {
+                for (std::size_t i = 0; i < scope.size(); i++) {
+                    if (!item.star_table.empty() && lower_case(scope[i].table) != lower_case(item.star_table)) {
                         continue;
                     }
                     any = true;
-                    expressions.push_back(column_ref(i, (*scope)[i]));
-                    columns.emplace_back((*scope)[i].name, (*scope)[i].type, (*scope)[i].nullable);
-                    sources.push_back(nullptr);
-                    named.push_back(true);
+                    list.expressions.push_back(column_ref(i, scope[i]));
+                    list.columns.emplace_back(scope[i].name, scope[i].type, scope[i].nullable);
+                    list.sources.push_back(nullptr);
+                    list.named.push_back(true);
                 }
                 if (!any) {
                     throw std::invalid_argument("no table named '" + item.star_table + "' for " + item.star_table + ".*");
                 }
                 continue;
             }
-            expressions.push_back(bind_expression(*item.expr, *scope, full));
-            const auto& bound = *expressions.back();
-            columns.emplace_back(output_name(item), bound.type, bound.nullable || bound.untyped_null);
-            sources.push_back(item.expr.get());
-            named.push_back(!item.alias.empty());
+            list.expressions.push_back(bind_expression(*item.expr, scope, full));
+            const auto& bound = *list.expressions.back();
+            list.columns.emplace_back(output_name(item), bound.type, bound.nullable || bound.untyped_null);
+            list.sources.push_back(item.expr.get());
+            list.named.push_back(!item.alias.empty());
         }
-        const std::size_t visible = columns.size();
+        return list;
+    }
 
+    // The sort key for ORDER BY, where an item that is no visible column becomes a hidden column after them.
+    static SortKey order_keys(const std::vector<OrderItem>& order, const SelectCore& core, const Scope& scope, const BindHook& full,
+                              SelectList& list) {
+        const std::size_t visible = list.columns.size();
         SortKey key;
-        if (order) {
-            for (const auto& item : *order) {
-                // Only the visible columns can be named, so a hidden sort key never captures a later item.
-                std::optional<std::size_t> index =
-                    output_position(*item.expr, std::span<const Column>{columns.data(), visible}, named, sources);
+        for (const auto& item : order) {
+            // Only the visible columns can be named, so a hidden sort key never captures a later item.
+            std::optional<std::size_t> index =
+                output_position(*item.expr, std::span<const Column>{list.columns.data(), visible}, list.named, list.sources);
+            if (!index) {
+                // Binding comes first, so an ambiguous or unknown name reports itself even under DISTINCT.
+                BoundPtr bound = bind_expression(*item.expr, scope, full);
+                index = bound_position(*item.expr, *bound, std::span<const BoundPtr>{list.expressions.data(), visible}, list.sources);
                 if (!index) {
-                    // Binding comes first, so an ambiguous or unknown name reports itself even under DISTINCT.
-                    BoundPtr bound = bind_expression(*item.expr, *scope, full);
-                    index = bound_position(*item.expr, *bound, std::span<const BoundPtr>{expressions.data(), visible}, sources);
-                    if (!index) {
-                        if (core.distinct) {
-                            fail_at(*item.expr, "with SELECT DISTINCT, ORDER BY must name a selected column");
-                        }
-                        expressions.push_back(std::move(bound));
-                        columns.emplace_back("(sort key " + std::to_string(columns.size() - visible + 1) + ")", expressions.back()->type, true);
-                        index = columns.size() - 1;
+                    if (core.distinct) {
+                        fail_at(*item.expr, "with SELECT DISTINCT, ORDER BY must name a selected column");
                     }
+                    list.expressions.push_back(std::move(bound));
+                    list.columns.emplace_back("(sort key " + std::to_string(list.columns.size() - visible + 1) + ")",
+                                              list.expressions.back()->type, true);
+                    index = list.columns.size() - 1;
                 }
-                key.push_back(order_column(*index, item));
             }
+            key.push_back(order_column(*index, item));
         }
+        return key;
+    }
+
+    // Computes the select list, removes duplicates for DISTINCT, sorts, and drops the hidden sort columns.
+    Relation finish_core(std::unique_ptr<Plan> input, SelectList list, std::size_t visible, const SortKey& key, bool distinct) const {
+        std::vector<Column>& columns = list.columns;
         Relation result;
-        result.plan = std::make_unique<ComputePlan>(std::move(input.plan), Schema{columns}, expressions);
-        if (core.distinct) {
+        result.plan = std::make_unique<ComputePlan>(std::move(input), Schema{columns}, list.expressions);
+        if (distinct) {
             result.plan = witnessed_in_sort(std::move(result.plan), context_.options, every_column(columns.size()),
                                             Grouping::distinct());
         }
