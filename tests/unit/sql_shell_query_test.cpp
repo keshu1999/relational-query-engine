@@ -1,85 +1,29 @@
 #include "rqe/execution/execution_context.hpp"
 #include "rqe/execution/iterator.hpp"
 #include "rqe/operator/scan.hpp"
-#include "rqe/execution/memory_budget.hpp"
-#include "rqe/sql/catalog.hpp"
 #include "rqe/sql/expression.hpp"
 #include "rqe/sql/operators.hpp"
 #include "rqe/sql/parser.hpp"
 #include "rqe/sql/session.hpp"
-#include "rqe/sql/shell.hpp"
-#include "rqe/sql/statistics.hpp"
 #include "common/execution_helpers.hpp"
 #include "common/file_helpers.hpp"
+#include "common/sql_shell_helpers.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <new>
-#include <sstream>
 #include <string>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <sys/resource.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
 using rqe::test::require;
-
-struct Outcome {
-    int code = 0;
-    std::string out;
-    std::string err;
-};
-
-// Runs a script through the shell in this process, as `Test.exe sql` would read it from a pipe.
-Outcome run(const std::filesystem::path& root, const std::string& script, std::size_t memory = 64 * 1024 * 1024,
-            bool hash = false, bool witnessed = true) {
-    rqe::sql::ShellOptions options;
-    options.session.data_root = root / "data";
-    options.session.memory_bytes = memory;
-    options.session.hash_joins = hash;
-    options.session.witnessed = witnessed;
-    std::istringstream in{script};
-    std::ostringstream out;
-    std::ostringstream err;
-    Outcome outcome;
-    outcome.code = rqe::sql::run_shell(options, in, out, err);
-    outcome.out = out.str();
-    outcome.err = err.str();
-    return outcome;
-}
-
-void write(const std::filesystem::path& path, const std::string& text) {
-    std::ofstream out{path, std::ios::binary};
-    out << text;
-}
-
-std::string quoted(const std::filesystem::path& path) {
-    return "'" + path.string() + "'";
-}
-
-void require_output(const Outcome& outcome, const std::string& expected, const char* message) {
-    if (outcome.code != 0 || outcome.out != expected) {
-        throw std::runtime_error(std::string{message} + "\nexpected:\n" + expected + "got:\n" + outcome.out + outcome.err);
-    }
-}
-
-void require_error(const Outcome& outcome, const std::string& reason, const char* message) {
-    if (outcome.code != 1 || outcome.err.find(reason) == std::string::npos) {
-        throw std::runtime_error(std::string{message} + "\nexpected an error with: " + reason + "\ngot:\n" + outcome.out +
-                                 outcome.err);
-    }
-}
+using namespace rqe::test::shell;
 
 void test_inference() {
     rqe::test::TemporaryDirectory directory;
@@ -295,74 +239,6 @@ void test_small_budgets_and_conveniences() {
                    "ORDER BY a qualified column, GROUP BY an alias, or an INTEGER and DOUBLE join failed");
 }
 
-void test_shell_commands() {
-    rqe::test::TemporaryDirectory directory;
-    std::filesystem::create_directories(directory.path() / "with space");
-    write(directory.path() / "with space" / "t.csv", "k,v\n2,b\n1,a\n");
-    write(directory.path() / "script.sql", "USE d;\nSELECT COUNT(*) AS n FROM t;\n");
-    const auto output = directory.path() / "with space" / "out.csv";
-    const auto outcome = run(directory.path(),
-                             "CREATE DATABASE d; USE d;\n.import '" + (directory.path() / "with space" / "t.csv").string() + "' t\n"
-                             ".mode tsv\nSELECT * FROM t ORDER BY k;\n.join hash\n.witness off\n.memory 65536\n"
-                             "SELECT * FROM t ORDER BY k;\n.output '" + output.string() + "'\nSELECT v FROM t ORDER BY k;\n"
-                             ".output stdout\n.read " + (directory.path() / "script.sql").string() + "\n.timer on\nSELECT 1;\n"
-                             ".quit\nSELECT 2;\n");
-    require(outcome.code == 0, "the shell commands failed");
-    require(outcome.out.starts_with("Database d created.\nUsing database d.\nTable t created with 2 rows.\n"
-                                    "k\tv\n1\ta\n2\tb\nk\tv\n1\ta\n2\tb\nUsing database d.\nn\n2\n1\n1\nTime: "),
-            ("the shell commands printed the wrong output:\n" + outcome.out).c_str());
-    // With the timer on, a statement run after .quit would print a second time.
-    require(outcome.out.find("Time: ") == outcome.out.rfind("Time: "), "a statement after .quit ran");
-    std::ifstream saved{output};
-    const std::string text{std::istreambuf_iterator<char>{saved}, {}};
-    require(text == "v\na\nb\n", "a quoted .output path did not receive the rows");
-    require_error(run(directory.path(), ".memory abc\n"), ".memory needs a positive number of bytes, not 'abc'",
-                  "a malformed .memory was accepted");
-}
-
-void test_clear_screen() {
-    rqe::test::TemporaryDirectory directory;
-    require_output(run(directory.path(), "CREATE DATABASE d;"), "Database d created.\n", "database setup failed");
-    const auto script = directory.path() / "clear.sql";
-    write(script, ".clear\nSELECT 42 AS answer;\n");
-    for (const bool terminal : {true, false}) {
-        rqe::sql::ShellOptions options;
-        options.session.data_root = directory.path() / "data";
-        options.interactive = true;
-        options.can_clear_screen = terminal;
-        std::istringstream in{"USE d;\n.mode csv\n.clear\n.read " + quoted(script) + "\n.quit\n"};
-        std::ostringstream out, err;
-        require(rqe::sql::run_shell(options, in, out, err) == 0 && err.str().empty(), ".clear command failed");
-        const std::string clear = "\x1b[2J\x1b[H";
-        require(out.str().ends_with("rqe(d)> " + (terminal ? clear : "") + "rqe(d)> answer\n42\nrqe(d)> "),
-                ".clear did not preserve the prompt and CSV mode or emitted terminal controls in script output");
-    }
-}
-
-void test_interactive_command_errors() {
-    rqe::test::TemporaryDirectory directory;
-    const auto script = directory.path() / "bad.sql";
-    write(script, ".memory invalid\nSELECT 'script continued';\n");
-    const std::string commands = ".tables\n.mode csv\n.read " + quoted(script) +
-                                 "\nSELECT 42 AS answer;\n.quit\n";
-
-    rqe::sql::ShellOptions options;
-    options.session.data_root = directory.path() / "data";
-    options.interactive = true;
-    std::istringstream in{commands};
-    std::ostringstream out, err;
-    require(rqe::sql::run_shell(options, in, out, err) == 0, "interactive .quit returned an error");
-    require(err.str().find("no database selected") != std::string::npos &&
-            err.str().find(".memory needs a positive number") != std::string::npos,
-            "the shell did not report both command errors");
-    require(out.str().find("answer\n42\n") != std::string::npos, "command error ended the interactive session");
-    require(out.str().find("script continued") == std::string::npos, ".read continued past a failing command");
-
-    const auto batch = run(directory.path(), commands);
-    require_error(batch, "no database selected", "batch input continued past .tables");
-    require(batch.out.empty(), "batch input executed commands after the error");
-}
-
 void test_expressions_and_null_logic() {
     rqe::test::TemporaryDirectory directory;
     require_output(run(directory.path(), ".mode csv\n"
@@ -401,295 +277,6 @@ void test_errors() {
                   "an unknown table was accepted");
 }
 
-std::string file_bytes(const std::filesystem::path& path) {
-    std::ifstream in{path, std::ios::binary};
-    std::ostringstream bytes;
-    bytes << in.rdbuf();
-    return bytes.str();
-}
-
-// A CSV already in the database folder under a new table's name is never replaced, even when it is the import's own source.
-void test_existing_data_file_kept() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d;").code == 0, "the database was not set up");
-    const auto file = directory.path() / "data" / "d" / "people.csv";
-    write(file, "id\n1\n1\n");
-    std::filesystem::permissions(file, std::filesystem::perms::owner_read);
-    const auto imported = run(directory.path(), "USE d;\nCREATE TABLE people (id INTEGER UNIQUE) FROM " + quoted(file) + ";");
-    const auto created = run(directory.path(), "USE d;\nCREATE TABLE people (id INTEGER);");
-    std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    require_error(imported, "will not replace", "an import over its own source was accepted");
-    require_error(created, "will not replace", "a CREATE TABLE over an existing data file was accepted");
-    require(file_bytes(file) == "id\n1\n1\n", "a CREATE TABLE changed or removed an existing data file");
-    require(!std::filesystem::exists(directory.path() / "data" / "d" / "people.schema"), "a refused CREATE TABLE published a schema");
-}
-
-// The copy buffer is charged before the table changes, so a budget one byte short refuses the append and leaves the table as it was.
-void test_append_buffer_budget() {
-    rqe::test::TemporaryDirectory directory;
-    const auto from = directory.path() / "new.csv";
-    const auto to = directory.path() / "table.csv";
-    write(from, "v\n2\n3\n");
-    write(to, "v\n1\n");
-    rqe::MemoryBudget short_budget{255};
-    rqe::test::require_throws<std::bad_alloc>([&] { rqe::sql::append_rows(from, to, short_budget, 256); },
-                                              "an append ran without charging its copy buffer");
-    require(file_bytes(to) == "v\n1\n", "an append refused for memory changed the table");
-    rqe::MemoryBudget budget{256};
-    rqe::sql::append_rows(from, to, budget, 256);
-    require(file_bytes(to) == "v\n1\n2\n3\n" && budget.used_bytes() == 0, "an append did not copy its rows or kept its buffer charged");
-    // A header longer than the buffer is skipped, and only the rows after it are copied.
-    write(from, std::string(32768, 'h') + "\n4\n");
-    rqe::sql::append_rows(from, to, budget, 256);
-    require(file_bytes(to) == "v\n1\n2\n3\n4\n", "a long header was copied or lost the rows after it");
-}
-
-// An INSERT records its own measurements before it changes the table, so its sort appears before the constraint check's.
-void test_insert_stats_order() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE src (n INTEGER); INSERT INTO src VALUES (5),(3),(4);"
-                                  "CREATE TABLE dst (n INTEGER UNIQUE); INSERT INTO dst VALUES (9),(8);").code == 0,
-            "the tables were not set up");
-    const auto outcome = run(directory.path(), "USE d;\n.stats on\nINSERT INTO dst SELECT n FROM src ORDER BY n;");
-    require(outcome.code == 0, outcome.err.c_str());
-    const auto source = outcome.out.find("  Sort 1       3 rows");
-    const auto check = outcome.out.find("  Sort 2       5 rows");
-    require(source != std::string::npos && check != std::string::npos,
-            ("the INSERT's sort was not measured before its constraint check:\n" + outcome.out).c_str());
-}
-
-// DROP DATABASE removes nested folders too, and the shell never deletes a folder it did not just drop, whatever its name.
-void test_dropped_database_cleanup() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);").code == 0,
-            "the database was not set up");
-    const auto data = directory.path() / "data";
-    std::filesystem::create_directories(data / "d" / "nested" / "deeper");
-    write(data / "d" / "nested" / "deeper" / "file.txt", "x");
-    // Hidden folders that merely look like an interrupted drop belong to someone else, even one named exactly as the engine names its own.
-    std::filesystem::create_directories(data / ".dropped-project-backup");
-    write(data / ".dropped-project-backup" / "notes.txt", "keep me\n");
-    std::filesystem::create_directories(data / ".rqe-dropped-1234" / "inner");
-    write(data / ".rqe-dropped-1234" / "inner" / "t.csv", "a\n1\n");
-    require_output(run(directory.path(), "DROP DATABASE d;"), "Database d dropped.\n", "a database holding nested folders was not dropped");
-    require_output(run(directory.path(), ".mode csv\nSHOW DATABASES;"), "database\n", "a hidden folder was listed as a database");
-    std::vector<std::string> left;
-    for (const auto& entry : std::filesystem::directory_iterator(data)) {
-        left.push_back(entry.path().filename().string());
-    }
-    std::sort(left.begin(), left.end());
-    require(left == std::vector<std::string>{".dropped-project-backup", ".rqe-dropped-1234"},
-            "DROP DATABASE left something behind or removed a folder it did not drop");
-    require(file_bytes(data / ".dropped-project-backup" / "notes.txt") == "keep me\n" &&
-                file_bytes(data / ".rqe-dropped-1234" / "inner" / "t.csv") == "a\n1\n",
-            "opening the shell or dropping a database changed a folder it did not drop");
-}
-
-// A script that cannot be read to its end, such as a directory, fails instead of running as an empty script.
-void test_unreadable_scripts() {
-    rqe::test::TemporaryDirectory directory;
-    rqe::sql::ShellOptions options;
-    options.session.data_root = directory.path() / "data";
-    options.scripts = {directory.path().string()};
-    std::istringstream in;
-    std::ostringstream out;
-    std::ostringstream err;
-    // POSIX opens a directory and fails to read it, while Windows refuses to open it.
-    const auto refused = [](const std::string& errors) {
-        return errors.find("could not be read") != std::string::npos || errors.find("cannot open") != std::string::npos;
-    };
-    require(rqe::sql::run_shell(options, in, out, err) == 1 && refused(err.str()), "a directory given as a script ran as an empty script");
-    const auto read = run(directory.path(), ".read " + directory.path().string() + "\n");
-    require(read.code == 1 && refused(read.err), ".read of a directory ran as an empty script");
-}
-
-#if !defined(_WIN32)
-// A link at a new table's schema name, even to a directory or to nothing, belongs to someone else and is never replaced.
-void test_schema_entry_kept() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d;").code == 0, "the database was not set up");
-    const auto database = directory.path() / "data" / "d";
-    std::filesystem::create_directories(directory.path() / "elsewhere");
-    std::filesystem::create_directory_symlink(directory.path() / "elsewhere", database / "linked.schema");
-    std::filesystem::create_symlink(directory.path() / "missing", database / "dangling.schema");
-    for (const std::string name : {"linked", "dangling"}) {
-        const auto link = database / (name + ".schema");
-        const auto target = std::filesystem::read_symlink(link);
-        require_error(run(directory.path(), "USE d;\nCREATE TABLE " + name + " (a INTEGER);"), "will not replace",
-                      "a CREATE TABLE over a link at its schema name was accepted");
-        require(std::filesystem::is_symlink(link) && std::filesystem::read_symlink(link) == target,
-                "a CREATE TABLE replaced a link at its schema name");
-        require(!std::filesystem::exists(std::filesystem::symlink_status(database / (name + ".csv"))), "a refused CREATE TABLE left a data file");
-    }
-}
-#endif
-
-// A buffer that takes the first bytes it allows and fails every write after them, as a disk that fills does.
-struct FillingBuffer : std::streambuf {
-    explicit FillingBuffer(std::streamsize allowed) : allowed(allowed) {}
-
-    int_type overflow(int_type c) override {
-        if (traits_type::eq_int_type(c, traits_type::eof())) {
-            return traits_type::not_eof(c);
-        }
-        if (allowed == 0) {
-            return traits_type::eof();
-        }
-        allowed--;
-        return c;
-    }
-
-    std::streamsize xsputn(const char*, std::streamsize size) override {
-        const std::streamsize taken = std::min(size, allowed);
-        allowed -= taken;
-        return taken;
-    }
-
-    std::streamsize allowed;
-};
-
-// Runs a script whose output stream takes only USE's confirmation, through streams that throw on a failed write as a caller may set them to.
-// Each statement's own output is then the first write to fail, which every standard library reports by throwing.
-int run_through_throwing_streams(const std::filesystem::path& root, const std::string& script) {
-    FillingBuffer taken{static_cast<std::streamsize>(std::string{"Using database d.\n"}.size())};
-    FillingBuffer refused{0};
-    std::ostream out{&taken};
-    std::ostream err{&refused};
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    err.exceptions(std::ios::badbit | std::ios::failbit);
-    rqe::sql::ShellOptions options;
-    options.session.data_root = root / "data";
-    std::istringstream in{script};
-    try {
-        return rqe::sql::run_shell(options, in, out, err);
-    } catch (...) {
-        return -1;
-    }
-}
-
-// A finished change is never reported as failed because its confirmation, its export notice, or its timing cannot be written.
-void test_confirmations_through_throwing_streams() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER);").code == 0, "the table was not set up");
-    require(run_through_throwing_streams(directory.path(), "USE d;\nINSERT INTO t VALUES (1);\n") == 0,
-            "an INSERT was reported as failed because its confirmation could not be written");
-    const auto exported = directory.path() / "exported.csv";
-    require(run_through_throwing_streams(directory.path(), "USE d;\nSELECT a FROM t INTO " + quoted(exported) + ";\n") == 0,
-            "an export was reported as failed because its notice could not be written");
-    require(run_through_throwing_streams(directory.path(), "USE d;\n.timer on\nINSERT INTO t VALUES (2);\n") == 0,
-            "an INSERT was reported as failed because its timing could not be written");
-    require_output(run(directory.path(), "USE d;\n.mode csv\nSELECT a FROM t ORDER BY a;"), "Using database d.\na\n1\n2\n",
-                   "an INSERT did not keep exactly its one row");
-    require(file_bytes(exported) == "a\n1\n", "the export was not published");
-}
-
-// When only the output stream throws, a finished change still succeeds and its warning reaches the error stream.
-// The output takes USE's confirmation, so the INSERT's is the first write to fail, which every standard library reports by throwing.
-void test_thrown_confirmation_warns() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER);").code == 0, "the table was not set up");
-    FillingBuffer taken{static_cast<std::streamsize>(std::string{"Using database d.\n"}.size())};
-    std::ostream out{&taken};
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    std::ostringstream err;
-    rqe::sql::ShellOptions options;
-    options.session.data_root = directory.path() / "data";
-    std::istringstream in{"USE d;\nINSERT INTO t VALUES (1);\n"};
-    require(rqe::sql::run_shell(options, in, out, err) == 0, "an INSERT was reported as failed because its confirmation threw");
-    require(err.str().find("confirmation could not be written") != std::string::npos, "a confirmation that threw gave no warning");
-    require_output(run(directory.path(), "USE d;\n.mode csv\nSELECT a FROM t;"), "Using database d.\na\n1\n", "the INSERT did not keep its row");
-}
-
-// Input that marks when it has been read to its end, and output that refuses every write from then on.
-// Together they fail only what the shell writes after its input ends.
-struct EndingInput : std::streambuf {
-    EndingInput(std::string text, bool& ended) : text(std::move(text)), ended(ended) {
-        setg(this->text.data(), this->text.data(), this->text.data() + this->text.size());
-    }
-
-    int_type underflow() override {
-        ended = true;
-        return traits_type::eof();
-    }
-
-    std::string text;
-    bool& ended;
-};
-
-struct RefusingAfterEnd : std::streambuf {
-    explicit RefusingAfterEnd(const bool& ended) : ended(ended) {}
-
-    int_type overflow(int_type c) override {
-        return ended ? traits_type::eof() : traits_type::not_eof(c);
-    }
-
-    std::streamsize xsputn(const char*, std::streamsize size) override {
-        return ended ? 0 : size;
-    }
-
-    const bool& ended;
-};
-
-// At a prompt, the shell's last decorative write after its input ends cannot fail statements that already ran.
-void test_prompt_end_through_throwing_streams() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER);").code == 0, "the table was not set up");
-    bool ended = false;
-    EndingInput typed{"USE d;\nINSERT INTO t VALUES (1);\n", ended};
-    RefusingAfterEnd refusing{ended};
-    std::istream in{&typed};
-    std::ostream out{&refusing};
-    std::ostream err{&refusing};
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    err.exceptions(std::ios::badbit | std::ios::failbit);
-    rqe::sql::ShellOptions options;
-    options.session.data_root = directory.path() / "data";
-    options.interactive = true;
-    int code = -1;
-    try {
-        code = rqe::sql::run_shell(options, in, out, err);
-    } catch (...) {
-        code = -2;
-    }
-    require(ended, "the input was not read to its end");
-    require(code == 0, "a write after the input ended failed an INSERT that already ran");
-    require_output(run(directory.path(), "USE d;\n.mode csv\nSELECT a FROM t;"), "Using database d.\na\n1\n", "the INSERT did not keep exactly one row");
-}
-
-// An error whose message cannot be written, through streams that throw, still ends the shell with status 1 instead of an exception.
-void test_errors_through_throwing_streams() {
-    rqe::test::TemporaryDirectory directory;
-    FillingBuffer refused{0};
-    std::ostream out{&refused};
-    std::ostream err{&refused};
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    err.exceptions(std::ios::badbit | std::ios::failbit);
-    rqe::sql::ShellOptions options;
-    options.session.data_root = directory.path() / "data";
-    std::istringstream in{"SELECT * FROM missing;\n"};
-    int code = -1;
-    try {
-        code = rqe::sql::run_shell(options, in, out, err);
-    } catch (...) {
-        code = -2;
-    }
-    require(code == 1, "an error that could not be reported escaped the shell as an exception");
-}
-
-// A stream that does not throw reports a failed timing only through its state, and the shell still says so.
-void test_unwritten_measurements_warn() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER);").code == 0, "the table was not set up");
-    FillingBuffer taken{static_cast<std::streamsize>(std::string{"Using database d.\n1 row inserted.\n"}.size())};
-    std::ostream out{&taken};
-    std::ostringstream err;
-    rqe::sql::ShellOptions options;
-    options.session.data_root = directory.path() / "data";
-    std::istringstream in{"USE d;\n.timer on\nINSERT INTO t VALUES (1);\n"};
-    require(rqe::sql::run_shell(options, in, out, err) == 0, "a statement failed because its timing could not be written");
-    require(err.str().find("measurements could not be shown") != std::string::npos, "a timing that could not be written gave no warning");
-}
-
 // A table name near the file name limit still leaves room for the scratch files its changes use.
 void test_long_table_names() {
     rqe::test::TemporaryDirectory directory;
@@ -714,181 +301,6 @@ void test_zero_row_insert() {
                        "Using database d.\n0 rows inserted.\n", "an INSERT of no rows failed");
         require(file_bytes(table) == stored, "an INSERT of no rows changed the table");
     }
-}
-
-#if !defined(_WIN32)
-// Runs a script while regular files may grow to at most limit bytes, with SIGXFSZ ignored so a write past it fails.
-Outcome run_with_file_limit(const std::filesystem::path& root, const std::string& script, rlim_t limit,
-                            std::size_t memory = 64 * 1024 * 1024) {
-    rlimit saved{};
-    require(getrlimit(RLIMIT_FSIZE, &saved) == 0, "cannot read the file size limit");
-    rlimit lowered = saved;
-    lowered.rlim_cur = limit;
-    const auto handler = std::signal(SIGXFSZ, SIG_IGN);
-    require(setrlimit(RLIMIT_FSIZE, &lowered) == 0, "cannot lower the file size limit");
-    Outcome outcome;
-    try {
-        outcome = run(root, script, memory);
-    } catch (...) {
-        (void)setrlimit(RLIMIT_FSIZE, &saved);
-        std::signal(SIGXFSZ, handler);
-        throw;
-    }
-    require(setrlimit(RLIMIT_FSIZE, &saved) == 0, "cannot restore the file size limit");
-    std::signal(SIGXFSZ, handler);
-    return outcome;
-}
-
-// A write that fails partway reports the failure and leaves the table, or the catalog, exactly as it was.
-void test_failed_writes_change_nothing() {
-    rqe::test::TemporaryDirectory directory;
-    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (s TEXT);"
-                                             "INSERT INTO t VALUES ('" + std::string(620, 'a') + "');");
-    require(setup.code == 0, setup.err.c_str());
-    const auto table = directory.path() / "data" / "d" / "t.csv";
-    const std::string before = file_bytes(table);
-    require(before.size() == 623, "the table did not hold the expected bytes");
-    require_error(run_with_file_limit(directory.path(), "USE d;\nINSERT INTO t VALUES ('" + std::string(160, 'b') + "');", 655),
-                  "cannot append rows", "a partial INSERT was reported as a success");
-    require(file_bytes(table) == before, "a failed INSERT left part of its row in the table");
-    // A write that stops after several full buffers must also be caught, which a stream check alone can miss.
-    require(run(directory.path(), "USE d; CREATE TABLE big (s TEXT); INSERT INTO big VALUES ('" + std::string(65536, 'c') + "');").code == 0,
-            "the large table was not set up");
-    const auto big = directory.path() / "data" / "d" / "big.csv";
-    const std::string big_before = file_bytes(big);
-    // A 256 KiB budget gives a 16 KiB copy buffer, so the same INSERT also stops partway through a run of buffers.
-    for (const std::size_t memory : {std::size_t{64} * 1024 * 1024, std::size_t{256} * 1024}) {
-        require_error(run_with_file_limit(directory.path(), "USE d;\nINSERT INTO big VALUES ('" + std::string(35000, 'd') + "');",
-                                          big_before.size() + 16384, memory),
-                      "cannot append rows", "a short multi-buffer INSERT was reported as a success");
-        require(file_bytes(big) == big_before, "a short multi-buffer INSERT left part of its row in the table");
-    }
-    const auto database = directory.path() / "data" / "d";
-    require_error(run_with_file_limit(directory.path(), "USE d;\nCREATE TABLE candidate (a INTEGER, b INTEGER);", 19),
-                  "cannot write", "a partial CREATE TABLE was reported as a success");
-    require(!std::filesystem::exists(database / "candidate.csv") && !std::filesystem::exists(database / "candidate.schema"),
-            "a failed CREATE TABLE published one of its files");
-    // A directory in the way makes one publication fail, and whatever was already published must be taken back at once.
-    for (const std::string blocker : {"blocked.csv", "blocked.schema"}) {
-        std::filesystem::create_directories(database / blocker / "inside");
-        require_error(run(directory.path(), "USE d;\nCREATE TABLE blocked (a INTEGER);"), "cannot publish",
-                      "a CREATE TABLE did not reach publication, or its failed publication was reported as a success");
-        require(std::filesystem::exists(database / blocker / "inside"), "a failed CREATE TABLE removed a directory it did not make");
-        // Only a schema file names a table, so every lookup agrees that the directory is not one.
-        require_error(run(directory.path(), "USE d;\nDESCRIBE blocked;"), "unknown table", "a directory was described as a table");
-        require(!std::filesystem::is_regular_file(database / "blocked.csv") &&
-                    !std::filesystem::is_regular_file(database / "blocked.schema"),
-                "a CREATE TABLE whose publication failed left one of its files published");
-        for (const auto& entry : std::filesystem::directory_iterator(database)) {
-            require(entry.path().extension() != ".tmp", "a failed publication left a scratch file");
-        }
-        std::filesystem::remove_all(database / blocker);
-        require(run(directory.path(), "USE d;\nCREATE TABLE blocked (a INTEGER);\nDROP TABLE blocked;").code == 0,
-                "a CREATE TABLE could not be retried after a failed publication");
-    }
-    require_output(run(directory.path(), "USE d;\n.mode csv\nCREATE TABLE candidate (a INTEGER, b INTEGER);\nSELECT b FROM candidate;"),
-                   "Using database d.\nTable candidate created.\nb\n", "a failed CREATE TABLE left a table behind");
-    for (const auto& entry : std::filesystem::directory_iterator(directory.path() / "data" / "d")) {
-        require(entry.path().extension() != ".tmp", "a failed write left a scratch file");
-    }
-}
-// A file the engine cannot read makes the statement fail before it changes anything.
-// Permissions cannot stop the superuser from reading, so this check runs only for other users.
-void test_unreadable_files_change_nothing() {
-    if (geteuid() == 0) {
-        return;
-    }
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (7);").code == 0,
-            "the table was not set up");
-    const auto database = directory.path() / "data" / "d";
-    const std::string before = file_bytes(database / "t.csv");
-    // New files become write-only, so the INSERT's staging file cannot be read back.
-    const mode_t mask = umask(0444);
-    const auto staged = run(directory.path(), "USE d;\nINSERT INTO t VALUES (8);");
-    const auto created = run(directory.path(), "USE d;\nCREATE TABLE u (a INTEGER);");
-    umask(mask);
-    require_error(staged, "cannot append rows", "an unreadable staging file was reported as an INSERT");
-    require(file_bytes(database / "t.csv") == before, "an unreadable staging file changed the table");
-    // A results file that such a mask creates write-only is still written, through the handle that created it.
-    const auto streamed = directory.path() / "streamed.csv";
-    const mode_t output_mask = umask(0444);
-    const auto exported = run(directory.path(), "USE d;\n.mode csv\n.output " + streamed.string() + "\nSELECT v FROM t;\n");
-    umask(output_mask);
-    require(exported.code == 0 && std::filesystem::exists(streamed), ".output failed on a file it created write-only");
-    std::filesystem::permissions(streamed, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    require(file_bytes(streamed) == "v\n7\n", ".output did not write its rows to a file it created write-only");
-    require_error(created, "u", "a CREATE TABLE whose schema could not be read back was reported as a success");
-    require(!std::filesystem::exists(database / "u.csv") && !std::filesystem::exists(database / "u.schema"),
-            "a CREATE TABLE that failed to read back left its files");
-    require(run(directory.path(), "USE d;\nCREATE TABLE u (a INTEGER);").code == 0, "a failed CREATE TABLE could not be retried");
-    // A dropped database whose files the system refuses to delete is still dropped, and the confirmation names where they remain.
-    require(run(directory.path(), "CREATE DATABASE kept; USE kept; CREATE TABLE r (a INTEGER); INSERT INTO r VALUES (5);").code == 0,
-            "the second database was not set up");
-    const auto data = directory.path() / "data";
-    std::filesystem::permissions(data / "kept", std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
-    const auto dropped = run(directory.path(), "DROP DATABASE kept;");
-    std::filesystem::path left;
-    for (const auto& entry : std::filesystem::directory_iterator(data)) {
-        if (entry.path().filename().string().starts_with(".rqe-dropped-")) {
-            left = entry.path();
-        }
-    }
-    if (!left.empty()) {
-        std::filesystem::permissions(left, std::filesystem::perms::owner_all);
-    }
-    require(dropped.code == 0 && dropped.out.starts_with("Database kept dropped, but some of its files could not be removed: ") &&
-                !left.empty() && dropped.out.find(left.filename().string()) != std::string::npos,
-            ("a drop whose files could not all be removed was not reported where they remain:\n" + dropped.out + dropped.err).c_str());
-    require(file_bytes(left / "r.csv") == "a\n5\n", "a file the system would not remove was changed");
-    require(run(directory.path(), "USE kept;").code == 1, "a dropped database could still be used");
-    // A zero-row INSERT reads neither the table nor its constraints, so even an unreadable UNIQUE table accepts it.
-    require(run(directory.path(), "USE d; CREATE TABLE keys (k INTEGER UNIQUE); INSERT INTO keys VALUES (1),(2);").code == 0,
-            "the keyed table was not set up");
-    const std::string keys_before = file_bytes(database / "keys.csv");
-    std::filesystem::permissions(database / "keys.csv", std::filesystem::perms::owner_write);
-    const auto empty = run(directory.path(), "USE d;\nINSERT INTO keys SELECT v FROM t WHERE v > 100;");
-    std::filesystem::permissions(database / "keys.csv", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    require_output(empty, "Using database d.\n0 rows inserted.\n", "a zero-row INSERT read an unreadable table");
-    require(file_bytes(database / "keys.csv") == keys_before, "a zero-row INSERT changed the table");
-    // A table whose last byte cannot be read must not gain a blank record.
-    std::filesystem::permissions(database / "t.csv", std::filesystem::perms::owner_write);
-    const auto appended = run(directory.path(), "USE d;\nINSERT INTO t VALUES (9);");
-    std::filesystem::permissions(database / "t.csv", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    require_error(appended, "cannot append rows", "an INSERT into an unreadable table was reported as a success");
-    require(file_bytes(database / "t.csv") == before, "an INSERT into an unreadable table changed it");
-}
-#endif
-
-void test_output_files() {
-    rqe::test::TemporaryDirectory directory;
-    write(directory.path() / "t.csv", "id,name\n1,a\n2,b\n");
-    const auto into = directory.path() / "into.csv";
-    const auto output = directory.path() / "output.csv";
-    const auto outcome = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t FROM " + quoted(directory.path() / "t.csv") +
-                                                   ";\nSELECT name FROM t ORDER BY id INTO " + quoted(into) + ";\n.output " +
-                                                   output.string() + "\nSELECT id FROM t WHERE id = 2;\n.output stdout\n");
-    require(outcome.code == 0 && outcome.out.find("2 rows written to") != std::string::npos, "INTO did not report its rows");
-    std::ifstream first{into};
-    std::ifstream second{output};
-    const std::string a{std::istreambuf_iterator<char>{first}, {}};
-    const std::string b{std::istreambuf_iterator<char>{second}, {}};
-    require(a == "name\na\nb\n" && b == "id\n2\n", "the output files hold the wrong rows");
-    require_error(run(directory.path(), "USE d; SELECT * FROM t INTO " + quoted(into) + ";"), "already exists",
-                  "INTO replaced an existing file");
-    require_error(run(directory.path(), ".output " + output.string() + "\n"), "already exists", ".output accepted an existing file");
-    std::ifstream kept{output};
-    require(std::string{std::istreambuf_iterator<char>{kept}, {}} == "id\n2\n", ".output truncated an existing file");
-    // A destination that cannot be opened leaves the current one in place, which a prompt shows since its errors do not stop it.
-    const auto current = directory.path() / "current.csv";
-    rqe::sql::ShellOptions prompt;
-    prompt.session.data_root = directory.path() / "data";
-    prompt.interactive = true;
-    std::istringstream typed{"USE d;\n.output " + current.string() + "\n.output " + output.string() + "\nSELECT id FROM t WHERE id = 1;\n"};
-    std::ostringstream shown;
-    std::ostringstream errors;
-    (void)rqe::sql::run_shell(prompt, typed, shown, errors);
-    require(file_bytes(current) == "id\n1\n", "a refused .output moved the results away from the current destination");
 }
 
 // Empty text, NULL, commas, doubled quotes, and a line break inside quotes must read alike in schema inference and the table scan.
@@ -925,8 +337,6 @@ void test_csv_round_trip() {
                                          "SELECT * FROM t EXCEPT SELECT * FROM u;\nSELECT * FROM u EXCEPT SELECT * FROM t;\n"),
                    "Using database d.\nTable u created with 4 rows.\n" + types + "id,word,note,code\nid,word,note,code\n",
                    "importing the export again gave a different table");
-}
-
 }
 
 void test_aggregates_changes_and_exports() {
@@ -1424,32 +834,6 @@ void test_empty_subqueries() {
          "an aggregate beside ALL in the select list was rejected");
 }
 
-// A schema file holds only the flags the catalog writes, so a damaged one is reported instead of quietly changing constraints.
-void test_damaged_schema_files() {
-    rqe::test::TemporaryDirectory directory;
-    require(run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE p (id INTEGER UNIQUE, name TEXT NOT NULL); INSERT INTO p VALUES (1, 'a');")
-                    .code == 0,
-            "the table was not set up");
-    const auto schema = directory.path() / "data" / "d" / "p.schema";
-    const auto damaged = [&](const std::string& text, const char* message) {
-        write(schema, text);
-        require_error(run(directory.path(), "USE d; DESCRIBE p;"), "has a malformed line", message);
-        require_error(run(directory.path(), "USE d; SELECT * FROM p;"), "has a malformed line", message);
-    };
-    damaged("id\tint64\tnullable\tunique\nname\tstring\tmaybe\t-\n", "a schema with an unknown nullability was accepted");
-    damaged("id\tint64\tNULLABLE\tunique\nname\tstring\tnot null\t-\n", "a schema with a nullability in capitals was accepted");
-    damaged("id\tint64\tnullable\tuniq\nname\tstring\tnot null\t-\n", "a schema with an unknown uniqueness was accepted");
-    damaged("id\tint64\tnullable\tunique\nname\tstring\tnot null\tx\n", "a schema with an unknown uniqueness mark was accepted");
-    damaged("id\tint64\tnullable\tunique\t\nname\tstring\tnot null\t-\n", "a schema line with a trailing tab was accepted");
-    damaged("id\tint64\tnullable\tunique\t\r\nname\tstring\tnot null\t-\r\n", "a CRLF schema line with a trailing tab was accepted");
-    // A schema saved with CRLF line ends keeps both constraints.
-    write(schema, "id\tint64\tnullable\tunique\r\nname\tstring\tnot null\t-\r\n");
-    require_error(run(directory.path(), "USE d; INSERT INTO p VALUES (1, 'b');"), "UNIQUE constraint failed",
-                  "a schema with CRLF line ends lost its UNIQUE column");
-    require_error(run(directory.path(), "USE d; INSERT INTO p VALUES (2, NULL);"), "NOT NULL constraint failed",
-                  "a schema with CRLF line ends lost its NOT NULL column");
-}
-
 // A group key, an aggregate, or a DISTINCT argument matches however its columns are spelled, while different expressions stay apart.
 void test_grouping_matches_by_meaning() {
     rqe::test::TemporaryDirectory directory;
@@ -1589,61 +973,6 @@ void test_grouping_over_join_budgets() {
     }
 }
 
-void test_stats() {
-    rqe::test::TemporaryDirectory directory;
-    write(directory.path() / "t.csv", "k,v\n3,c\n1,a\n2,b\n");
-    const auto outcome = run(directory.path(), "CREATE DATABASE d; USE d;\nCREATE TABLE t FROM " + quoted(directory.path() / "t.csv") +
-                                                   ";\n.stats on\n.mode csv\nUSE d;\nSELECT v FROM t ORDER BY k;\n.stats off\nSELECT v FROM t ORDER BY k;\n");
-    require(outcome.code == 0, "the statements with .stats failed");
-    const std::string& out = outcome.out;
-    // USE runs no plan, so only the first query prints measurements, and without color when not writing to a terminal.
-    require(out.starts_with("Database d created.\nUsing database d.\nTable t created with 3 rows.\nUsing database d.\nv\na\nb\nc\nStats\n  Time  "),
-            ("the measurements did not follow the rows:\n" + out).c_str());
-    require(out.find("Stats\n") == out.rfind("Stats\n"), ".stats off did not stop the measurements");
-    require(out.find("  Rows         3 scanned, 3 returned\n") != std::string::npos, "the row counts were wrong");
-    require(out.find("  Sort 1       3 rows, in memory, at least 3 comparisons by log2(N!)\n") != std::string::npos,
-            ("the sort line was wrong:\n" + out).c_str());
-    require(out.find('\x1b') == std::string::npos, "measurements were colored outside a terminal");
-}
-
-void test_stats_format() {
-    rqe::sql::StatsReport report;
-    report.budget_bytes = 1 << 20;
-    report.stats.peak_bytes = 1 << 19;
-    report.rows_returned = 5;
-    report.milliseconds = 1.5;
-    report.stats.execution.rows_scanned = 1234567;
-    rqe::SortMetrics sort;
-    sort.input_rows = sort.output_rows = 100;
-    sort.initial_run_count = 2;
-    sort.initial_run_rows = 100;
-    sort.initial_run_bytes = 4096;
-    sort.final_fan_in = 2;
-    report.stats.execution.sort_metrics.push_back(sort);
-    rqe::HashJoinMetrics join;
-    join.probe_rows = 10;
-    join.build_rows = 4;
-    join.partitions = 8;
-    join.spilled_partitions = 2;
-    join.spilled_rows = 6;
-    join.partition_passes = join.deepest_pass = 1;
-    report.stats.execution.hash_join_metrics.push_back(join);
-    const std::string plain = rqe::sql::format_stats(report, false);
-    require(plain == "Stats\n"
-                     "  Time         1.5 ms\n"
-                     "  Rows         1,234,567 scanned, 5 returned\n"
-                     "  Comparisons  0 rows, 0 key columns\n"
-                     "  I/O          0 B read, 0 B written\n"
-                     "  Memory       512.0 KiB peak of a 1.0 MiB budget (50%)\n"
-                     "  Sort 1       100 rows, spilled 2 runs averaging 50 rows (4.0 KiB), final fan-in 2, at least 525 comparisons by log2(N!)\n"
-                     "  Hash join 1  10 probe and 4 build rows, 8 partitions, 2 spilled with 6 rows, 1 later pass, deepest 1\n",
-            ("the plain measurements were laid out wrongly:\n" + plain).c_str());
-    const std::string colored = rqe::sql::format_stats(report, true);
-    require(colored.find("\x1b[35mTime         \x1b[0m\x1b[35m1.5 ms\x1b[0m") != std::string::npos,
-            "the timing label or value lacked its terminal color");
-    require(colored.find("\x1b[36mRows         \x1b[0m") != std::string::npos && colored.find("\x1b[33mspilled 2 runs\x1b[0m") != std::string::npos &&
-                colored.find("\x1b[32m(50%)\x1b[0m") != std::string::npos,
-            "the colored measurements lacked their colors");
 }
 
 int main() {
@@ -1655,31 +984,10 @@ int main() {
         {"subquery rules", test_subquery_rules},
         {"loading and appending", test_loading_and_appending},
         {"small budgets and conveniences", test_small_budgets_and_conveniences},
-        {"shell commands", test_shell_commands},
-        {"clear screen", test_clear_screen},
-        {"interactive command errors", test_interactive_command_errors},
         {"expressions and NULL logic", test_expressions_and_null_logic},
         {"errors", test_errors},
         {"zero-row INSERT", test_zero_row_insert},
-#if !defined(_WIN32)
-        {"failed writes change nothing", test_failed_writes_change_nothing},
-        {"unreadable files change nothing", test_unreadable_files_change_nothing},
-#endif
         {"long table names", test_long_table_names},
-        {"existing data file kept", test_existing_data_file_kept},
-        {"dropped database cleanup", test_dropped_database_cleanup},
-        {"unreadable scripts", test_unreadable_scripts},
-        {"confirmations through throwing streams", test_confirmations_through_throwing_streams},
-        {"a thrown confirmation warns", test_thrown_confirmation_warns},
-        {"prompt end through throwing streams", test_prompt_end_through_throwing_streams},
-        {"unwritten measurements warn", test_unwritten_measurements_warn},
-        {"errors through throwing streams", test_errors_through_throwing_streams},
-#if !defined(_WIN32)
-        {"schema entry kept", test_schema_entry_kept},
-#endif
-        {"append buffer budget", test_append_buffer_budget},
-        {"INSERT measurements before the change", test_insert_stats_order},
-        {"output files", test_output_files},
         {"CSV round trip", test_csv_round_trip},
         {"aggregates, changes, and exports", test_aggregates_changes_and_exports},
         {"mixed DISTINCT aggregates", test_mixed_distinct_aggregates},
@@ -1695,11 +1003,8 @@ int main() {
         {"ORDER BY names", test_order_by_names},
         {"GROUP BY positions", test_group_by_positions},
         {"empty subqueries", test_empty_subqueries},
-        {"damaged schema files", test_damaged_schema_files},
         {"grouping matches by meaning", test_grouping_matches_by_meaning},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},
-        {"stats", test_stats},
-        {"stats format", test_stats_format},
     });
 }
