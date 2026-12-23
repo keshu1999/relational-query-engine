@@ -193,6 +193,7 @@ The two join inputs are sorted first, the grouping sort merges five joined rows 
 
 - **NULL order:** `ORDER BY` treats NULL as the smallest value, as SQLite does, so NULLs come first ascending and last descending unless `NULLS FIRST` or `LAST` says otherwise. The C++ `Sort` keeps its own default of NULLs last.
 - **ORDER BY names:** `ORDER BY` can use a select alias, even one that reuses a column's name, as in SQLite. So `SELECT name, salary * 12 AS salary FROM employees ORDER BY salary` sorts by the yearly amount. If both joined tables have a column with the name you sort by, add the table, as in `ORDER BY e.dept`. With `SELECT DISTINCT`, sort only by selected columns.
+- **ORDER BY after a set operation:** After `UNION`, `INTERSECT`, or `EXCEPT`, `ORDER BY` names a result column by its position or by the name the first `SELECT` gives it, as in `SELECT dept FROM employees UNION SELECT dept FROM departments ORDER BY dept`. A name from a later `SELECT`, a table prefix, or an expression is not accepted there.
 - **NULL matching:** NULL keys never match in a join. Grouping, `DISTINCT`, and set operations treat NULLs as equal, and `COUNT(column)` skips NULLs.
 - **Arithmetic:** Integer division truncates, and division by zero gives `NULL`, as in SQLite.
 - **Text:** `LIKE` matches case. `ROWNUM` numbers rows before `ORDER BY`, as in Oracle. Set operations apply left to right.

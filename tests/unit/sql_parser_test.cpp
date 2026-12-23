@@ -133,6 +133,22 @@ void test_precedence_and_predicates() {
     require(items[7].expr->kind == ExprKind::Rownum && items[8].expr->name == "||", "ROWNUM or || parsed wrongly");
 }
 
+void test_signs() {
+    const auto statement = only("SELECT -9223372036854775808, - -9223372036854775808, -9223372036854775809, -+5, +7, +k FROM t");
+    const auto& items = query_of(statement).cores.front().items;
+    const auto literal = [&](std::size_t i) -> const Literal& { return items[i].expr->literal; };
+    require(std::holds_alternative<std::int64_t>(literal(0)) && std::get<std::int64_t>(literal(0)) == INT64_MIN,
+            "the smallest integer was not read as an integer");
+    require(std::holds_alternative<double>(literal(1)) && std::get<double>(literal(1)) == 9223372036854775808.0 &&
+                std::holds_alternative<double>(literal(2)),
+            "an integer beyond 64 bits was not read as a decimal");
+    require(items[3].expr->kind == ExprKind::Literal && std::get<std::int64_t>(literal(3)) == -5 &&
+                items[4].expr->kind == ExprKind::Literal && std::get<std::int64_t>(literal(4)) == 7,
+            "a sign did not fold into a literal");
+    require(items[5].expr->kind == ExprKind::Unary && items[5].expr->name == "+" && items[5].expr->args[0]->kind == ExprKind::Column,
+            "a plus sign on a column was dropped");
+}
+
 void test_set_operations() {
     const auto statement = only("SELECT a FROM t UNION SELECT a FROM u UNION ALL (SELECT a FROM v) EXCEPT SELECT a FROM w "
                                 "INTERSECT SELECT a FROM x ORDER BY 1");
@@ -173,6 +189,7 @@ int main() {
         {"changes", test_changes},
         {"select clauses", test_select_clauses},
         {"precedence and predicates", test_precedence_and_predicates},
+        {"signs", test_signs},
         {"set operations", test_set_operations},
         {"errors name the position", test_errors_name_the_position},
         {"statement end", test_statement_end},

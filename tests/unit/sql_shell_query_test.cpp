@@ -793,6 +793,65 @@ void test_group_by_positions() {
     error("SELECT o1, COUNT(*) FROM h GROUP BY k;", "column 'o1' must appear in GROUP BY or inside an aggregate", "an ungrouped column lost its message");
 }
 
+// A plus sign changes no value, so ORDER BY +k reads an input column k before an alias k, and every other clause reads through it.
+void test_unary_plus() {
+    rqe::test::TemporaryDirectory directory;
+    std::string values = "v\n";
+    for (int v = 0; v <= 10000; v++) {
+        values += std::to_string(v) + "\n";
+    }
+    write(directory.path() / "big.csv", values);
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, o1 INTEGER);"
+                                             "INSERT INTO h VALUES (1,0,2),(2,0,1),(3,1,0);"
+                                             "CREATE TABLE t (id INTEGER, k INTEGER); INSERT INTO t VALUES (1,9),(2,0);"
+                                             "CREATE TABLE big FROM " + quoted(directory.path() / "big.csv") + ";");
+    require(setup.code == 0, setup.err.c_str());
+    const auto rows = [&](const std::string& query, const std::string& expected, const char* message) {
+        require_output(run(directory.path(), start + query), "Using database d.\n" + expected, message);
+    };
+    rows("SELECT id AS k FROM h ORDER BY +k, h.o1 LIMIT 1;", "k\n2\n", "ORDER BY +k sorted by the alias k");
+    rows("SELECT id FROM h ORDER BY +1 DESC LIMIT 1;", "id\n3\n", "ORDER BY +1 was not a position");
+    rows("SELECT DISTINCT k FROM h ORDER BY +k DESC;", "k\n1\n0\n", "DISTINCT did not find k through a plus sign");
+    rows("SELECT k, COUNT(*) AS n FROM h GROUP BY +k ORDER BY +k DESC;", "k,n\n1,1\n0,2\n", "GROUP BY +k did not group k");
+    rows("SELECT b.id, a.id FROM h a RIGHT JOIN h b ON a.k = +b.id ORDER BY 1;", "id,id\n1,3\n2,\n3,\n",
+         "an outer join did not find its key through a plus sign");
+    // An IN subquery of over 10,000 rows runs only as a semi join, which needs its column found through the plus sign.
+    rows("SELECT id FROM h WHERE +k IN (SELECT v FROM big) ORDER BY id;", "id\n1\n2\n3\n", "IN did not join through a plus sign");
+    rows("SELECT id FROM h a WHERE EXISTS (SELECT 1 FROM h b WHERE +b.id = a.k) ORDER BY id;", "id\n3\n",
+         "a correlated EXISTS did not find its key through a plus sign");
+    rows("SELECT id FROM h WHERE +ROWNUM <= 2;", "id\n1\n2\n", "ROWNUM under a plus sign did not limit the rows");
+    rows("SELECT id FROM h WHERE +(k = 0 AND id IN (SELECT v FROM big)) ORDER BY id;", "id\n1\n2\n",
+         "conditions under a plus sign were not split at AND");
+    rows("SELECT -9223372036854775808 + 1 AS m;", "m\n-9223372036854775807\n", "the smallest integer was not an integer");
+    rows("SELECT id FROM h WHERE ROWNUM < -9223372036854775808;", "id\n", "ROWNUM below the smallest integer kept rows");
+    // An alias under a plus sign still names its column when no input column has that name.
+    rows("SELECT id AS g FROM h ORDER BY +g DESC;", "g\n3\n2\n1\n", "ORDER BY +g lost the alias g");
+    rows("SELECT k AS g, COUNT(*) AS n FROM h GROUP BY k ORDER BY +g DESC;", "g,n\n1,1\n0,2\n", "a grouped ORDER BY +g lost the alias g");
+    rows("SELECT k AS g, COUNT(*) AS n FROM h GROUP BY +g ORDER BY 1;", "g,n\n0,2\n1,1\n", "GROUP BY +g lost the alias g");
+    require_error(run(directory.path(), start + "SELECT o1 AS k, COUNT(*) FROM h GROUP BY o1 ORDER BY +k;"),
+                  "column 'k' must appear in GROUP BY", "a grouped ORDER BY +k took the alias over the input column k");
+    // Inside a subquery, ORDER BY +k and ORDER BY k can pick different rows, so the two are different aggregate arguments.
+    rows("SELECT SUM((SELECT id AS k FROM t ORDER BY k LIMIT 1)) AS a, SUM((SELECT id AS k FROM t ORDER BY +k LIMIT 1)) AS b FROM h;",
+         "a,b\n3,6\n", "two subqueries apart only by a plus sign shared one aggregate");
+    rows("SELECT SUM((SELECT id AS k FROM t ORDER BY +k LIMIT 1)) AS b, SUM((SELECT id AS k FROM t ORDER BY k LIMIT 1)) AS a FROM h;",
+         "b,a\n6,3\n", "two subqueries apart only by a plus sign shared one aggregate in the other order");
+    // A plus sign also renames a selected column, so a subquery that fails alone fails beside its twin without one, in either order.
+    const std::string named = "(SELECT k FROM h UNION ALL SELECT 99 ORDER BY k LIMIT 1)";
+    const std::string unnamed = "(SELECT +k FROM h UNION ALL SELECT 99 ORDER BY k LIMIT 1)";
+    const std::string reason = "ORDER BY after a set operation must name an output column";
+    require_error(run(directory.path(), start + "SELECT SUM(" + named + "), SUM(" + unnamed + ") FROM h;"), reason,
+                  "a subquery selecting +k borrowed the sum of one selecting k");
+    require_error(run(directory.path(), start + "SELECT SUM(" + unnamed + "), SUM(" + named + ") FROM h;"), reason,
+                  "a subquery selecting +k borrowed the sum of one selecting k in the other order");
+    require_error(run(directory.path(), start + "SELECT DISTINCT " + named + " AS a FROM h ORDER BY " + unnamed + ";"), reason,
+                  "DISTINCT accepted a subquery selecting +k as one selecting k");
+    const std::string sum = "(SELECT k + 0 FROM h UNION ALL SELECT 99 ORDER BY \"k + 0\" LIMIT 1)";
+    const std::string nested = "(SELECT +k + 0 FROM h UNION ALL SELECT 99 ORDER BY \"k + 0\" LIMIT 1)";
+    require_error(run(directory.path(), start + "SELECT SUM(" + sum + "), SUM(" + nested + ") FROM h;"), reason,
+                  "a subquery selecting +k + 0 borrowed the sum of one selecting k + 0");
+}
+
 // An empty subquery decides ALL, ANY, and NOT IN alone, but their left side is still checked, so a mistake never passes as a match.
 void test_empty_subqueries() {
     rqe::test::TemporaryDirectory directory;
@@ -1002,6 +1061,7 @@ int main() {
         {"ORDER BY hidden keys", test_order_by_hidden_keys},
         {"ORDER BY names", test_order_by_names},
         {"GROUP BY positions", test_group_by_positions},
+        {"unary plus", test_unary_plus},
         {"empty subqueries", test_empty_subqueries},
         {"grouping matches by meaning", test_grouping_matches_by_meaning},
         {"chained hash joins", test_chained_hash_joins},

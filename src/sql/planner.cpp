@@ -62,6 +62,7 @@ void flatten(const Expr* expr, std::vector<const Expr*>& conjuncts) {
     if (!expr) {
         return;
     }
+    expr = &without_plus(*expr);
     if (expr->kind == ExprKind::Binary && expr->name == "AND") {
         flatten(expr->args[0].get(), conjuncts);
         flatten(expr->args[1].get(), conjuncts);
@@ -527,12 +528,16 @@ private:
 
         // The key an equality gives for joining table right onto the tables before it, as a position on each side.
         std::optional<std::pair<std::size_t, std::size_t>> join_key(const Expr& conjunct, std::size_t right) const {
-            if (conjunct.kind != ExprKind::Binary || conjunct.name != "=" ||
-                conjunct.args[0]->kind != ExprKind::Column || conjunct.args[1]->kind != ExprKind::Column) {
+            if (conjunct.kind != ExprKind::Binary || conjunct.name != "=") {
                 return std::nullopt;
             }
-            const auto a = resolve(*conjunct.args[0], combined);
-            const auto b = resolve(*conjunct.args[1], combined);
+            const Expr& left = without_plus(*conjunct.args[0]);
+            const Expr& right_side = without_plus(*conjunct.args[1]);
+            if (left.kind != ExprKind::Column || right_side.kind != ExprKind::Column) {
+                return std::nullopt;
+            }
+            const auto a = resolve(left, combined);
+            const auto b = resolve(right_side, combined);
             if (!a || !b) {
                 return std::nullopt;
             }
@@ -612,7 +617,7 @@ private:
                                   ((conjunct->kind == ExprKind::InQuery ||
                                     (conjunct->kind == ExprKind::Quantified &&
                                      ((conjunct->name == "=" && !conjunct->all) || (conjunct->name == "<>" && conjunct->all)))) &&
-                                   conjunct->args[0]->kind == ExprKind::Column);
+                                   without_plus(*conjunct->args[0]).kind == ExprKind::Column);
             if (joinable) {
                 placed.subqueries.push_back(conjunct);
                 continue;
@@ -761,7 +766,7 @@ private:
 
     // ROWNUM <= n, ROWNUM < n and ROWNUM = 1 stop after that many rows, as Oracle numbers rows before sorting.
     static std::uint64_t rownum_limit(const Expr& conjunct) {
-        const bool shape = conjunct.kind == ExprKind::Binary && conjunct.args[0]->kind == ExprKind::Rownum &&
+        const bool shape = conjunct.kind == ExprKind::Binary && without_plus(*conjunct.args[0]).kind == ExprKind::Rownum &&
                            conjunct.args[1]->kind == ExprKind::Literal &&
                            std::holds_alternative<std::int64_t>(conjunct.args[1]->literal);
         if (!shape) {
@@ -772,7 +777,7 @@ private:
             return static_cast<std::uint64_t>(std::max<std::int64_t>(n, 0));
         }
         if (conjunct.name == "<") {
-            return static_cast<std::uint64_t>(std::max<std::int64_t>(n - 1, 0));
+            return n <= 1 ? 0 : static_cast<std::uint64_t>(n - 1);
         }
         if (conjunct.name == "=") {
             return n == 1 ? 1 : 0;
@@ -786,7 +791,7 @@ private:
             return exists(std::move(outer), conjunct);
         }
         const bool negated = conjunct.kind == ExprKind::Quantified ? conjunct.all : conjunct.negated;
-        const Expr& left = *conjunct.args[0];
+        const Expr& left = without_plus(*conjunct.args[0]);
         if (left.kind != ExprKind::Column) {
             fail_at(left, "IN with a subquery needs a column on its left");
         }
@@ -874,16 +879,19 @@ private:
                 continue;
             }
             const bool equality = part->kind == ExprKind::Binary && part->name == "=" &&
-                                  part->args[0]->kind == ExprKind::Column && part->args[1]->kind == ExprKind::Column;
+                                  without_plus(*part->args[0]).kind == ExprKind::Column &&
+                                  without_plus(*part->args[1]).kind == ExprKind::Column;
             if (!equality) {
                 fail_at(*part, "a correlated EXISTS condition must be an equality between an inner and an outer column");
             }
-            const auto a_inner = resolve(*part->args[0], inner_scope);
-            const auto b_inner = resolve(*part->args[1], inner_scope);
+            const Expr& a = without_plus(*part->args[0]);
+            const Expr& b = without_plus(*part->args[1]);
+            const auto a_inner = resolve(a, inner_scope);
+            const auto b_inner = resolve(b, inner_scope);
             if (a_inner && !b_inner) {
-                keys.emplace_back(*resolve(*part->args[1], outer.scope), *a_inner);
+                keys.emplace_back(*resolve(b, outer.scope), *a_inner);
             } else if (b_inner && !a_inner) {
-                keys.emplace_back(*resolve(*part->args[0], outer.scope), *b_inner);
+                keys.emplace_back(*resolve(a, outer.scope), *b_inner);
             } else {
                 fail_at(*part, "a correlated EXISTS condition must compare an inner column with an outer one");
             }
@@ -905,6 +913,7 @@ private:
     struct Grouped {
         Relation relation;
         BindHook hook;
+        std::shared_ptr<const Scope> input;
     };
 
     // Collects aggregate calls once each, keeping each call's identity once so that many calls plan in linear time.
@@ -990,6 +999,7 @@ private:
             require_condition(*core.having, *condition);
             grouped.relation.plan = filter(std::move(grouped.relation.plan), condition);
         }
+        grouped.input = shared_scope;
         return grouped;
     }
 
@@ -1024,9 +1034,9 @@ private:
             const Expr* chosen = key.get();
             if (key->kind == ExprKind::Literal && std::holds_alternative<std::int64_t>(key->literal)) {
                 chosen = item_at(*key, core);
-            } else if (key->kind == ExprKind::Column && key->table.empty() && !resolves(*key, input)) {
+            } else if (const Expr& named = without_plus(*key); named.kind == ExprKind::Column && named.table.empty() && !resolves(named, input)) {
                 for (const auto& item : core.items) {
-                    if (item.expr && lower_case(item.alias) == lower_case(key->name)) {
+                    if (item.expr && lower_case(item.alias) == lower_case(named.name)) {
                         chosen = item.expr.get();
                         break;
                     }
@@ -1140,7 +1150,7 @@ private:
         std::vector<ExprKind> key_kinds;
         for (const auto* group_key : group_by) {
             group_keys.push_back(identity(*group_key, position));
-            key_kinds.push_back(group_key->kind);
+            key_kinds.push_back(without_plus(*group_key).kind);
         }
         return [shared_scope, post_scope, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
             // Only an aggregate call or a node of a kind some group key has can match, so no other node pays to encode the columns below it.
@@ -1181,16 +1191,22 @@ private:
     Relation plan_core(const SelectCore& core, const std::vector<OrderItem>* order) const {
         Relation input = core_input(core);
         BindHook hook;
+        // ORDER BY +g needs the columns before grouping, to tell an input column g from an alias g.
+        std::shared_ptr<const Scope> from;
         if (aggregates(core, order)) {
             Grouped grouped = group(core, std::move(input), order);
             input = std::move(grouped.relation);
             hook = std::move(grouped.hook);
+            from = std::move(grouped.input);
         }
         auto scope = std::make_shared<Scope>(input.scope);
+        if (!from) {
+            from = scope;
+        }
         const BindHook full = subquery_hook(*scope, hook);
         SelectList list = select_list(core, *scope, full);
         const std::size_t visible = list.columns.size();
-        const SortKey key = order ? order_keys(*order, core, *scope, full, list) : SortKey{};
+        const SortKey key = order ? order_keys(*order, core, *from, *scope, full, list) : SortKey{};
         return finish_core(std::move(input.plan), std::move(list), visible, key, core.distinct);
     }
 
@@ -1255,14 +1271,17 @@ private:
     }
 
     // The sort key for ORDER BY, where an item that is no visible column becomes a hidden column after them.
-    static SortKey order_keys(const std::vector<OrderItem>& order, const SelectCore& core, const Scope& scope, const BindHook& full,
-                              SelectList& list) {
+    static SortKey order_keys(const std::vector<OrderItem>& order, const SelectCore& core, const Scope& from, const Scope& scope,
+                              const BindHook& full, SelectList& list) {
         const std::size_t visible = list.columns.size();
         SortKey key;
         for (const auto& item : order) {
+            // ORDER BY +g reads an input column g if there is one, and otherwise names the alias g, as in SQLite.
+            const Expr& inner = without_plus(*item.expr);
+            const bool alias = &inner != item.expr.get() && inner.kind == ExprKind::Column && inner.table.empty() && !resolves(inner, from);
             // Only the visible columns can be named, so a hidden sort key never captures a later item.
             std::optional<std::size_t> index =
-                output_position(*item.expr, std::span<const Column>{list.columns.data(), visible}, list.named, list.sources);
+                output_position(alias ? inner : *item.expr, std::span<const Column>{list.columns.data(), visible}, list.named, list.sources);
             if (!index) {
                 // Binding comes first, so an ambiguous or unknown name reports itself even under DISTINCT.
                 BoundPtr bound = bind_expression(*item.expr, scope, full);

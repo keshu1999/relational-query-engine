@@ -85,8 +85,12 @@ using BindHook = std::function<BoundPtr(const Expr&)>;
 // A readable text form, used to name computed columns.
 [[nodiscard]] std::string canonical(const Expr& expr);
 // An encoding of the expression tree, with every node's kind, flags, names, typed literal, and bracketed children.
-// Two expressions share it only when they are the same tree, so the planner matches aggregates, GROUP BY keys, and ORDER BY items by it.
+// Two expressions share it only when they are the same tree apart from unary plus signs, which a subquery's text keeps.
+// So the planner matches aggregates, GROUP BY keys, and ORDER BY items by it.
 [[nodiscard]] std::string identity(const Expr& expr);
+
+// The expression under any unary plus signs, which change no value.
+[[nodiscard]] const Expr& without_plus(const Expr& expr) noexcept;
 
 // Where a column reference reads in the input, or nothing for a name that does not resolve there.
 using ColumnPosition = std::function<std::optional<std::size_t>(const Expr&)>;

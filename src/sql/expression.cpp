@@ -289,6 +289,10 @@ private:
 
     BoundPtr unary(const Expr& expr) {
         auto operand = bind_expression(*expr.args[0]);
+        // A plus sign changes no value of any type, as in SQLite.
+        if (expr.name == "+") {
+            return operand;
+        }
         if (expr.name == "NOT") {
             require_boolean(expr, *operand);
             auto bound = make(Bound::Kind::Not, DataType::Boolean, operand->nullable);
@@ -762,6 +766,7 @@ bool assignable(DataType from, DataType to) noexcept {
 namespace {
 
 std::string render(const Expr& expr);
+std::string encode(const Expr& expr, const ColumnPosition* position, bool keep_plus);
 
 // Quotes an identifier as SQL would, so a name that spells out syntax can never read as that syntax.
 std::string quoted_identifier(const std::string& name) {
@@ -798,7 +803,8 @@ std::string query_text(const Query& query, bool exact) {
     static constexpr const char* operations[] = {" UNION ", " UNION ALL ", " INTERSECT ", " EXCEPT "};
     const auto name = [exact](const std::string& text) { return exact ? quoted_identifier(text) : text; };
     const auto table = [&](const TableRef& ref) { return ref.alias.empty() ? name(ref.name) : name(ref.name) + " " + name(ref.alias); };
-    const auto expression = [exact](const Expr& expr) { return exact ? identity(expr) : render(expr); };
+    // The exact form keeps every plus sign, since inside a subquery +k can name another column than k.
+    const auto expression = [exact](const Expr& expr) { return exact ? encode(expr, nullptr, true) : render(expr); };
     std::string text = "(";
     for (std::size_t c = 0; c < query.cores.size(); c++) {
         const SelectCore& core = query.cores[c];
@@ -866,7 +872,7 @@ std::string render(const Expr& expr) {
         case ExprKind::Rownum:
             return "ROWNUM";
         case ExprKind::Unary:
-            return expr.name == "NOT" ? "NOT " + render(*expr.args[0]) : "-" + render(*expr.args[0]);
+            return (expr.name == "NOT" ? "NOT " : expr.name) + render(*expr.args[0]);
         case ExprKind::Binary:
             return "(" + render(*expr.args[0]) + " " + expr.name + " " + render(*expr.args[1]) + ")";
         case ExprKind::Function: {
@@ -925,7 +931,11 @@ std::string canonical(const Expr& expr) {
 namespace {
 
 // Encodes the tree node by node, and with a position, a column by where it reads or else by its lower-cased spelling.
-std::string encode(const Expr& expr, const ColumnPosition* position) {
+std::string encode(const Expr& expr, const ColumnPosition* position, bool keep_plus) {
+    // A plus sign is left out, since +k means k everywhere except as an ORDER BY name.
+    if (!keep_plus && expr.kind == ExprKind::Unary && expr.name == "+") {
+        return encode(*expr.args[0], position, false);
+    }
     if (position && expr.kind == ExprKind::Column) {
         if (const std::optional<std::size_t> found = (*position)(expr)) {
             return "[column " + std::to_string(*found) + "]";
@@ -936,7 +946,7 @@ std::string encode(const Expr& expr, const ColumnPosition* position) {
                        quoted_identifier(expr.table) + " " + quoted_identifier(expr.name) + " " + (expr.negated ? "n" : "-") +
                        (expr.distinct ? "d" : "-") + (expr.star ? "s" : "-") + (expr.all ? "a" : "-");
     for (const auto& arg : expr.args) {
-        text += arg ? " " + encode(*arg, position) : std::string{" _"};
+        text += arg ? " " + encode(*arg, position, keep_plus) : std::string{" _"};
     }
     if (expr.query) {
         text += " " + query_text(*expr.query, true);
@@ -946,12 +956,20 @@ std::string encode(const Expr& expr, const ColumnPosition* position) {
 
 }
 
+const Expr& without_plus(const Expr& expr) noexcept {
+    const Expr* inner = &expr;
+    while (inner->kind == ExprKind::Unary && inner->name == "+") {
+        inner = inner->args[0].get();
+    }
+    return *inner;
+}
+
 std::string identity(const Expr& expr) {
-    return encode(expr, nullptr);
+    return encode(expr, nullptr, false);
 }
 
 std::string identity(const Expr& expr, const ColumnPosition& position) {
-    return encode(expr, &position);
+    return encode(expr, &position, false);
 }
 
 std::string sql_type_name(DataType type) {

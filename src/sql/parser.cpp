@@ -6,6 +6,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -639,23 +640,40 @@ private:
     ExprPtr unary() {
         if (is_symbol("-") || is_symbol("+")) {
             const Token at = advance();
-            ExprPtr operand = unary();
-            if (at.text == "+") {
-                return operand;
+            // The smallest integer's digits overflow on their own, so a minus sign reads them together with its sign.
+            if (at.text == "-" && peek().kind == TokenKind::Integer) {
+                std::int64_t value = 0;
+                const std::string text = "-" + peek().text;
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+                if (error == std::errc{} && end == text.data() + text.size()) {
+                    advance();
+                    auto expr = node(ExprKind::Literal, at);
+                    expr->literal = value;
+                    return expr;
+                }
             }
-            // A minus sign folds into a numeric literal, so the smallest integer can be written.
+            ExprPtr operand = unary();
+            // A sign folds into a literal, so +1 stays a position, and negating the smallest integer gives a decimal, as in SQLite.
             if (operand->kind == ExprKind::Literal) {
+                if (at.text == "+") {
+                    return operand;
+                }
                 if (auto* real = std::get_if<double>(&operand->literal)) {
                     *real = -*real;
                     return operand;
                 }
                 if (auto* integer = std::get_if<std::int64_t>(&operand->literal)) {
-                    *integer = -*integer;
+                    if (*integer == std::numeric_limits<std::int64_t>::min()) {
+                        operand->literal = -static_cast<double>(*integer);
+                    } else {
+                        *integer = -*integer;
+                    }
                     return operand;
                 }
             }
+            // A plus sign stays in the tree, so ORDER BY +k reads an input column k before an alias named k.
             auto expr = node(ExprKind::Unary, at);
-            expr->name = "-";
+            expr->name = at.text;
             expr->args.push_back(std::move(operand));
             return expr;
         }
