@@ -893,6 +893,67 @@ void test_empty_subqueries() {
          "an aggregate beside ALL in the select list was rejected");
 }
 
+// A subquery that selects a bare NULL fits a value of any type, as the NULL literal itself does, while other mismatches stay errors.
+void test_bare_null_subqueries() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, s TEXT);"
+                                             "INSERT INTO h VALUES (1,1,'a'),(2,NULL,'b'),(3,3,NULL); CREATE TABLE t (v INTEGER);"
+                                             "INSERT INTO t VALUES (1); CREATE TABLE w (a INTEGER, b TEXT, c DOUBLE NOT NULL);");
+    require(setup.code == 0, setup.err.c_str());
+    const auto rows = [&](const std::string& query, const std::string& expected, const char* message, bool hash = false) {
+        require_output(run(directory.path(), start + query, 64 * 1024 * 1024, hash), "Using database d.\n" + expected, message);
+    };
+    const auto error = [&](const std::string& query, const std::string& reason, const char* message) {
+        require_error(run(directory.path(), start + query), reason, message);
+    };
+    // In WHERE these become semi and anti joins, so both join modes run them.
+    for (const bool hash : {false, true}) {
+        rows("SELECT id FROM h WHERE k IN (SELECT NULL);", "id\n", "IN a bare NULL was not empty", hash);
+        rows("SELECT id FROM h WHERE k NOT IN (SELECT NULL);", "id\n", "NOT IN a bare NULL was not empty", hash);
+        rows("SELECT id FROM h WHERE k NOT IN (SELECT NULL FROM t WHERE v = 99);", "id\n1\n2\n3\n", "NOT IN an empty bare NULL was not true", hash);
+        rows("SELECT id FROM h WHERE k IN (SELECT NULL UNION ALL SELECT 3);", "id\n3\n", "IN a NULL beside a number missed the number", hash);
+        rows("SELECT id FROM h WHERE k IN (SELECT NULL UNION SELECT NULL);", "id\n", "IN two bare NULLs was not empty", hash);
+        rows("SELECT id FROM h WHERE k IN (SELECT (SELECT NULL));", "id\n", "IN a subquery of a bare NULL was not empty", hash);
+        rows("SELECT id FROM h WHERE k IN (SELECT NULL FROM h GROUP BY 1);", "id\n", "IN a bare NULL group key was not empty", hash);
+        rows("SELECT id FROM h WHERE k NOT IN (SELECT NULL FROM h WHERE id = 9 GROUP BY 1);", "id\n1\n2\n3\n",
+             "NOT IN an empty bare NULL group key was not true", hash);
+    }
+    rows("SELECT id, k IN (SELECT NULL) AS i, k = ANY (SELECT NULL) AS a, k > ALL (SELECT NULL) AS l, k IN (SELECT 1 UNION SELECT NULL) AS u "
+         "FROM h ORDER BY id;",
+         "id,i,a,l,u\n1,,,,true\n2,,,,\n3,,,,\n", "a bare NULL subquery in the select list was not NULL");
+    rows("SELECT (SELECT NULL) + 1 AS a, (SELECT NULL) || 'x' AS b, k = (SELECT NULL) AS c FROM h WHERE id = 1;", "a,b,c\n,,\n",
+         "a bare NULL as a value did not fit a number, a string, and a comparison");
+    // A bare NULL that is also the group key stays untyped when the select list reads it from the key.
+    rows("SELECT (SELECT NULL FROM h GROUP BY 1) + 1 AS a, (SELECT NULL AS n FROM h GROUP BY n) || 'x' AS b;", "a,b\n,\n",
+         "a bare NULL group key as a value did not fit a number and a string");
+    rows("SELECT k FROM h UNION SELECT NULL FROM h GROUP BY 1 ORDER BY 1;", "k\n\n1\n3\n", "a UNION with a bare NULL group key was rejected");
+    rows("SELECT k FROM h UNION SELECT NULL ORDER BY 1;", "k\n\n1\n3\n", "a UNION with a bare NULL was rejected");
+    rows("SELECT NULL UNION ALL SELECT NULL;", "NULL\n\n\n", "a UNION ALL of bare NULLs was rejected");
+    // INSERT and UPDATE take a bare NULL into a column of any type.
+    rows("INSERT INTO w SELECT NULL, NULL, 1.5; INSERT INTO w (c, a) SELECT 2, NULL UNION ALL SELECT 3, 7;"
+         "UPDATE w SET a = (SELECT NULL) WHERE c = 3; INSERT INTO w SELECT NULL, 'z', 4 FROM h GROUP BY 1;"
+         "INSERT INTO w VALUES (42, 'y', 5); UPDATE w SET a = (SELECT NULL FROM h GROUP BY 1) WHERE c >= 4; SELECT * FROM w ORDER BY c;",
+         "1 row inserted.\n2 rows inserted.\n1 row updated.\n1 row inserted.\n1 row inserted.\n2 rows updated.\na,b,c\n,,1.5\n,,2\n,,3\n,z,4\n,y,5\n",
+         "a bare NULL was not written into typed columns");
+    // A bare NULL beside a typed value takes that type, so other mismatches are still reported.
+    error("SELECT k FROM h UNION SELECT NULL UNION SELECT 'x';", "set operation column 1 mixes INTEGER and TEXT",
+          "a NULL beside a number then took a string");
+    error("SELECT id FROM h WHERE k IN (SELECT 'a' UNION SELECT NULL);", "join keys k and 'a' have different types",
+          "IN a string beside a NULL compared it with a number");
+    error("SELECT id FROM h WHERE k IN (SELECT NULL UNION SELECT 'a');", "join keys k and NULL have different types",
+          "IN a NULL then a string compared them with a number");
+    error("SELECT id, k IN (SELECT NULL UNION SELECT 'a') FROM h;", "cannot compare INTEGER with TEXT",
+          "IN a NULL then a string in the select list compared them with a number");
+    error("SELECT id, k IN (SELECT s FROM h) FROM h;", "cannot compare INTEGER with TEXT", "IN a string column compared it with a number");
+    error("SELECT (SELECT 'a') + 1;", "'+' needs numbers, not TEXT", "a string subquery was added to a number");
+    error("SELECT (SELECT s FROM h WHERE id = 3 GROUP BY 1) + 1;", "'+' needs numbers, not TEXT",
+          "a TEXT column holding only NULL was added to a number");
+    error("SELECT (SELECT NULL FROM h) + 1;", "a subquery used as a value returned more than one row", "a bare NULL subquery returned two rows as a value");
+    error("INSERT INTO w (a, c) SELECT 'x', 1;", "column a is INTEGER, so it cannot take TEXT values", "a string went into a number column");
+    error("INSERT INTO w (c) SELECT NULL;", "NOT NULL constraint failed for column c", "a bare NULL went into a NOT NULL column");
+}
+
 // A group key, an aggregate, or a DISTINCT argument matches however its columns are spelled, while different expressions stay apart.
 void test_grouping_matches_by_meaning() {
     rqe::test::TemporaryDirectory directory;
@@ -1063,6 +1124,7 @@ int main() {
         {"GROUP BY positions", test_group_by_positions},
         {"unary plus", test_unary_plus},
         {"empty subqueries", test_empty_subqueries},
+        {"bare NULL in subqueries", test_bare_null_subqueries},
         {"grouping matches by meaning", test_grouping_matches_by_meaning},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},

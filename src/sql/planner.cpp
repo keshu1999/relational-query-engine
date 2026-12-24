@@ -35,10 +35,16 @@ using queries::witnessed_sort;
     throw std::invalid_argument(located(Token{TokenKind::End, "", expr.line, expr.column}, message));
 }
 
+// A column that only selects a bare NULL is untyped, so like the NULL literal it fits any type, and is marked in untyped_nulls.
 struct Relation {
     std::unique_ptr<Plan> plan;
     Scope scope;
+    std::vector<bool> untyped_nulls;
 };
+
+bool untyped_null(const Relation& relation, std::size_t column) {
+    return column < relation.untyped_nulls.size() && relation.untyped_nulls[column];
+}
 
 Scope scope_of(const Schema& schema, const std::string& table) {
     Scope scope;
@@ -116,8 +122,11 @@ bool is_rownum(const Expr& expr) {
     return expr.kind == ExprKind::Rownum;
 }
 
-BoundPtr column_ref(std::size_t index, const ScopeColumn& column) {
-    return bind_column(index, column.type, column.nullable);
+// A reference to a column that holds only bare NULLs stays untyped, as the NULL it reads would be.
+BoundPtr column_ref(std::size_t index, const ScopeColumn& column, bool untyped = false) {
+    auto bound = std::const_pointer_cast<Bound>(bind_column(index, column.type, column.nullable));
+    bound->untyped_null = untyped;
+    return bound;
 }
 
 // Whether a column resolves in a scope, where an ambiguous name counts as resolved because it names a column there.
@@ -379,6 +388,9 @@ private:
                 if (rows.size() > 1) {
                     fail_at(expr, "a subquery used as a value returned more than one row");
                 }
+                if (untyped_null(relation, 0)) {
+                    return bind_untyped_null();
+                }
                 return bind_literal(rows.empty() ? Value::null(relation.scope[0].type) : std::move(rows[0][0]));
             }
             if (expr.kind == ExprKind::Exists) {
@@ -396,14 +408,19 @@ private:
         };
     }
 
+    // A value compares with a subquery's column of the same type, or of any type when either side is an untyped NULL.
+    static void check_comparable(const Bound& left, const Relation& subquery, const Expr& at) {
+        const DataType type = subquery.scope[0].type;
+        if (!(left.untyped_null || untyped_null(subquery, 0) || left.type == type || (numeric(left.type) && numeric(type)))) {
+            fail_at(at, "cannot compare " + sql_type_name(left.type) + " with " + sql_type_name(type));
+        }
+    }
+
     // x IN (subquery) as a list of the subquery's values, for where a semi join cannot go.
     BoundPtr in_list(const Expr& expr, bool negated, const Scope& scope, const BindHook& next) const {
         Relation relation = subquery_relation(expr, *expr.query);
         auto left = bind_expression(*expr.args[0], scope, subquery_hook(scope, next));
-        const DataType type = relation.scope[0].type;
-        if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
-            fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
-        }
+        check_comparable(*left, relation, expr);
         // These values live in the plan, outside the budget, so the list is kept small, and the AND form joins instead.
         constexpr std::size_t most = 10000;
         auto rows = context_.run(*relation.plan, most + 1);
@@ -439,12 +456,9 @@ private:
             return in_list(expr, expr.all, scope, next);
         }
         Relation relation = subquery_relation(expr, *expr.query);
-        const DataType type = relation.scope[0].type;
         // The left side is bound and checked first, so a misspelled name or a mismatched type is reported even when the subquery is empty.
         BoundPtr left = bind_expression(*expr.args[0], scope, subquery_hook(scope, next));
-        if (!(left->untyped_null || left->type == type || (numeric(left->type) && numeric(type)))) {
-            fail_at(expr, "cannot compare " + sql_type_name(left->type) + " with " + sql_type_name(type));
-        }
+        check_comparable(*left, relation, expr);
         std::vector<Aggregate> facts{Aggregate::count_rows("n"), Aggregate::count(0, "values"), Aggregate::min(0, "low"),
                                      Aggregate::max(0, "high")};
         const GlobalAggregatePlan summary{std::move(relation.plan), facts};
@@ -805,7 +819,12 @@ private:
         }
         Relation inner = subquery_relation(conjunct, *conjunct.query);
         // The key types are checked first, so a mismatch is reported even when an empty subquery decides NOT IN alone.
-        check_join_key(outer.scope[*position], inner.scope[0], conjunct);
+        // A column of bare NULLs takes the left side's type instead.
+        if (untyped_null(inner, 0)) {
+            inner = widen(std::move(inner), {outer.scope[*position].type});
+        } else {
+            check_join_key(outer.scope[*position], inner.scope[0], conjunct);
+        }
         if (negated) {
             // NOT IN over a subquery without rows is TRUE for every row, NULLs included.
             Relation probe = subquery_relation(conjunct, *conjunct.query);
@@ -991,9 +1010,10 @@ private:
         for (std::size_t i = 0; i < schema.column_count(); i++) {
             grouped.relation.scope.push_back(ScopeColumn{"", schema.column(i).name, schema.column(i).type,
                                                          schema.column(i).nullable});
+            grouped.relation.untyped_nulls.push_back(i < group_by.size() && grouping.expressions[i]->untyped_null);
         }
         auto post_scope = std::make_shared<Scope>(grouped.relation.scope);
-        grouped.hook = grouped_hook(shared_scope, post_scope, position, calls, group_by);
+        grouped.hook = grouped_hook(shared_scope, post_scope, grouped.relation.untyped_nulls, position, calls, group_by);
         if (core.having) {
             BoundPtr condition = bind_expression(*core.having, *post_scope, subquery_hook(*post_scope, grouped.hook));
             require_condition(*core.having, *condition);
@@ -1139,8 +1159,8 @@ private:
     }
 
     // Binds an expression over the grouped rows: an aggregate call or a group key becomes its output column, and any other column is an error.
-    static BindHook grouped_hook(std::shared_ptr<const Scope> shared_scope, std::shared_ptr<const Scope> post_scope, const ColumnPosition& position,
-                                 const std::vector<const Expr*>& calls, const std::vector<const Expr*>& group_by) {
+    static BindHook grouped_hook(std::shared_ptr<const Scope> shared_scope, std::shared_ptr<const Scope> post_scope, std::vector<bool> untyped_keys,
+                                 const ColumnPosition& position, const std::vector<const Expr*>& calls, const std::vector<const Expr*>& group_by) {
         const std::size_t groups = group_by.size();
         std::vector<std::string> call_keys;
         for (const auto* call : calls) {
@@ -1152,7 +1172,7 @@ private:
             group_keys.push_back(identity(*group_key, position));
             key_kinds.push_back(without_plus(*group_key).kind);
         }
-        return [shared_scope, post_scope, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
+        return [shared_scope, post_scope, untyped_keys, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
             // Only an aggregate call or a node of a kind some group key has can match, so no other node pays to encode the columns below it.
             const bool aggregate = expr.kind == ExprKind::Function && is_aggregate_name(expr.name);
             if (aggregate || std::find(key_kinds.begin(), key_kinds.end(), expr.kind) != key_kinds.end()) {
@@ -1164,7 +1184,7 @@ private:
                 }
                 for (std::size_t i = 0; i < group_keys.size(); i++) {
                     if (group_keys[i] == key) {
-                        return column_ref(i, (*post_scope)[i]);
+                        return column_ref(i, (*post_scope)[i], untyped_keys[i]);
                     }
                 }
             }
@@ -1321,8 +1341,9 @@ private:
             result.plan = std::make_unique<ProjectPlan>(std::move(result.plan), kept);
             columns.erase(columns.begin() + static_cast<std::ptrdiff_t>(visible), columns.end());
         }
-        for (const auto& column : columns) {
-            result.scope.push_back(ScopeColumn{"", column.name, column.type, column.nullable});
+        for (std::size_t i = 0; i < columns.size(); i++) {
+            result.scope.push_back(ScopeColumn{"", columns[i].name, columns[i].type, columns[i].nullable});
+            result.untyped_nulls.push_back(list.expressions[i]->untyped_null);
         }
         return result;
     }
@@ -1411,10 +1432,15 @@ private:
                                         std::to_string(left.scope.size()) + " and " + std::to_string(right.scope.size()) + ")");
         }
         std::vector<DataType> types;
+        std::vector<bool> untyped;
         for (std::size_t i = 0; i < left.scope.size(); i++) {
             const DataType a = left.scope[i].type;
             const DataType b = right.scope[i].type;
-            if (a == b) {
+            // A column of bare NULLs takes the other side's type, and stays untyped only when both sides are.
+            untyped.push_back(untyped_null(left, i) && untyped_null(right, i));
+            if (untyped_null(left, i) || untyped_null(right, i)) {
+                types.push_back(untyped_null(left, i) ? b : a);
+            } else if (a == b) {
                 types.push_back(a);
             } else if (numeric(a) && numeric(b)) {
                 types.push_back(DataType::Double);
@@ -1442,6 +1468,7 @@ private:
                                          context_.options);
         }
         refresh(result);
+        result.untyped_nulls = std::move(untyped);
         return result;
     }
 
@@ -1474,6 +1501,13 @@ PlannedQuery plan_query(const Query& query, const PlannerContext& context) {
     Planner planner{context};
     Relation relation = planner.query(query);
     return PlannedQuery{std::move(relation.plan), query.into};
+}
+
+InsertSource plan_insert_source(const Query& query, const PlannerContext& context) {
+    Planner planner{context};
+    Relation relation = planner.query(query);
+    relation.untyped_nulls.resize(relation.scope.size());
+    return InsertSource{std::move(relation.plan), std::move(relation.untyped_nulls)};
 }
 
 BoundPtr bind_with_subqueries(const Expr& expr, const Scope& scope, const PlannerContext& context) {

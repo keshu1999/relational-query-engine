@@ -35,10 +35,19 @@ struct PlannedQuery {
     std::string into;
 };
 
+// The rows of INSERT ... SELECT, and which of their columns hold only a bare NULL, which fits a column of any type.
+struct InsertSource {
+    std::unique_ptr<Plan> plan;
+    std::vector<bool> untyped_nulls;
+};
+
 // Builds a physical plan over the engine's operators, throwing invalid_argument with the position of the first unsupported or wrong part.
 // Joins and IN or EXISTS conditions need equality keys, and WHERE conditions on one table move below the joins.
 // ORDER BY puts NULLs first ascending and last descending, as in SQLite.
 [[nodiscard]] PlannedQuery plan_query(const Query& query, const PlannerContext& context);
+
+// Plans the query of INSERT ... SELECT, as plan_query does, and marks its columns that hold only a bare NULL.
+[[nodiscard]] InsertSource plan_insert_source(const Query& query, const PlannerContext& context);
 
 // Binds an expression whose subqueries run once now and become values, as UPDATE and DELETE need before they rewrite a table.
 [[nodiscard]] BoundPtr bind_with_subqueries(const Expr& expr, const Scope& scope, const PlannerContext& context);

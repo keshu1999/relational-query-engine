@@ -462,8 +462,11 @@ StatementResult Session::insert(const Insert& insert) {
     const std::vector<std::size_t> targets = insert_targets(table, insert.columns);
     std::unique_ptr<Plan> source;
     Scope source_scope;
+    std::vector<bool> untyped_nulls;
     if (insert.query) {
-        source = plan_query(*insert.query, planner_context()).plan;
+        InsertSource planned = plan_insert_source(*insert.query, planner_context());
+        source = std::move(planned.plan);
+        untyped_nulls = std::move(planned.untyped_nulls);
         const Schema& schema = source->schema();
         for (std::size_t i = 0; i < schema.column_count(); i++) {
             source_scope.push_back(ScopeColumn{"", schema.column(i).name, schema.column(i).type, schema.column(i).nullable});
@@ -514,7 +517,8 @@ StatementResult Session::insert(const Insert& insert) {
         }
         const std::size_t position = static_cast<std::size_t>(found - targets.begin());
         const auto& from = source_scope[position];
-        if (!assignable(from.type, table.schema.column(i).type)) {
+        const bool untyped = position < untyped_nulls.size() && untyped_nulls[position];
+        if (!untyped && !assignable(from.type, table.schema.column(i).type)) {
             throw std::invalid_argument("column " + table.schema.column(i).name + " is " +
                                         sql_type_name(table.schema.column(i).type) + ", so it cannot take " +
                                         sql_type_name(from.type) + " values");

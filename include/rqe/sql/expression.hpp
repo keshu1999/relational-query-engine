@@ -30,7 +30,7 @@ struct Bound;
 using BoundPtr = std::shared_ptr<const Bound>;
 
 // An expression whose columns are resolved to input positions and whose result type is known.
-// An untyped NULL literal takes the type of whatever it meets, so it fits any column.
+// An untyped NULL, from a bare NULL literal or a column holding only one, takes the type of whatever it meets, so it fits any column.
 struct Bound {
     enum class Kind { Literal, Column, Rownum, Not, Negate, And, Or, Arithmetic, Concat, Compare, IsNull, Between, InList,
                       Like, Case, Function };
@@ -59,6 +59,9 @@ using BindHook = std::function<BoundPtr(const Expr&)>;
 
 // A literal bound expression, used where a subquery's result replaces it.
 [[nodiscard]] BoundPtr bind_literal(Value value);
+
+// An untyped NULL literal, as a bare NULL binds, used where a subquery of bare NULLs replaces it.
+[[nodiscard]] BoundPtr bind_untyped_null();
 
 // A bound reference to an input column of the given type.
 [[nodiscard]] BoundPtr bind_column(std::size_t index, DataType type, bool nullable);

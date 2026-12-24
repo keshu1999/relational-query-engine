@@ -562,6 +562,13 @@ BoundPtr bind_literal(Value value) {
     return bound;
 }
 
+BoundPtr bind_untyped_null() {
+    auto bound = make(Bound::Kind::Literal, DataType::String, true);
+    bound->untyped_null = true;
+    bound->literal = Value::null(DataType::String);
+    return bound;
+}
+
 BoundPtr bind_column(std::size_t index, DataType type, bool nullable) {
     auto bound = make(Bound::Kind::Column, type, nullable);
     bound->column = index;
