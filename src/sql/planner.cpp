@@ -1101,6 +1101,7 @@ private:
             append_argument(*call.args[0]);
         }
         auto& aggregates = grouping.aggregates;
+        const Expr* different = nullptr;
         for (const auto* call : calls) {
             if (call->star) {
                 if (call->name != "COUNT") {
@@ -1112,8 +1113,11 @@ private:
             if (call->args.size() != 1) {
                 fail_at(*call, call->name + " takes one argument");
             }
+            // A different DISTINCT argument is reported only after every argument binds, so an ambiguous name reports itself in any order.
             if (call->distinct && identity(*call->args[0], position) != distinct_argument) {
-                fail_at(*call, "DISTINCT aggregates must use the same expression");
+                (void)bind_expression(*call->args[0], input, plain);
+                different = different ? different : call;
+                continue;
             }
             const std::size_t column = call->distinct ? groups : append_argument(*call->args[0]);
             const DataType type = columns[column].type;
@@ -1126,6 +1130,9 @@ private:
                                : call->name == "MIN"   ? Aggregate::min(column, name)
                                : call->name == "MAX"   ? Aggregate::max(column, name)
                                                        : Aggregate::average(column, name));
+        }
+        if (different) {
+            fail_at(*different, "DISTINCT aggregates must use the same expression");
         }
         return grouping;
     }
@@ -1226,7 +1233,7 @@ private:
         const BindHook full = subquery_hook(*scope, hook);
         SelectList list = select_list(core, *scope, full);
         const std::size_t visible = list.columns.size();
-        const SortKey key = order ? order_keys(*order, core, *from, *scope, full, list) : SortKey{};
+        const SortKey key = order ? order_keys(*order, core, from, *scope, full, list) : SortKey{};
         return finish_core(std::move(input.plan), std::move(list), visible, key, core.distinct);
     }
 
@@ -1291,17 +1298,22 @@ private:
     }
 
     // The sort key for ORDER BY, where an item that is no visible column becomes a hidden column after them.
-    static SortKey order_keys(const std::vector<OrderItem>& order, const SelectCore& core, const Scope& from, const Scope& scope,
-                              const BindHook& full, SelectList& list) {
+    static SortKey order_keys(const std::vector<OrderItem>& order, const SelectCore& core, const std::shared_ptr<const Scope>& from,
+                              const Scope& scope, const BindHook& full, SelectList& list) {
         const std::size_t visible = list.columns.size();
+        const ColumnPosition position = position_in(from);
+        std::vector<std::optional<std::string>> source_keys(visible);
         SortKey key;
         for (const auto& item : order) {
             // ORDER BY +g reads an input column g if there is one, and otherwise names the alias g, as in SQLite.
             const Expr& inner = without_plus(*item.expr);
-            const bool alias = &inner != item.expr.get() && inner.kind == ExprKind::Column && inner.table.empty() && !resolves(inner, from);
+            const bool alias = &inner != item.expr.get() && inner.kind == ExprKind::Column && inner.table.empty() && !resolves(inner, *from);
             // Only the visible columns can be named, so a hidden sort key never captures a later item.
             std::optional<std::size_t> index =
                 output_position(alias ? inner : *item.expr, std::span<const Column>{list.columns.data(), visible}, list.named, list.sources);
+            if (!index && has_subquery(*item.expr)) {
+                index = subquery_position(*item.expr, position, list.sources, source_keys);
+            }
             if (!index) {
                 // Binding comes first, so an ambiguous or unknown name reports itself even under DISTINCT.
                 BoundPtr bound = bind_expression(*item.expr, scope, full);
@@ -1383,8 +1395,25 @@ private:
         return std::nullopt;
     }
 
+    // The visible column whose expression holding a subquery matches the item's identity in the input, found before binding runs it.
+    // That identity resolves the columns outside the subquery, so k and h.k match, and keeps the subquery's text.
+    // Each visible column's identity is encoded once, and stays empty when it holds no subquery.
+    static std::optional<std::size_t> subquery_position(const Expr& item, const ColumnPosition& position, const std::vector<const Expr*>& sources,
+                                                        std::vector<std::optional<std::string>>& source_keys) {
+        const std::string key = identity(item, position);
+        for (std::size_t i = 0; i < source_keys.size(); i++) {
+            if (!source_keys[i]) {
+                source_keys[i] = sources[i] && has_subquery(*sources[i]) ? identity(*sources[i], position) : std::string{};
+            }
+            if (*source_keys[i] == key) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    }
+
     // The visible column whose bound expression matches the item's, however each was spelled.
-    // Binding replaces a subquery with its current value, so an expression holding one is matched only by its spelling.
+    // Binding replaces a subquery with its current value, so an expression holding one is matched only by subquery_position.
     static std::optional<std::size_t> bound_position(const Expr& item, const Bound& bound, std::span<const BoundPtr> visible,
                                                      const std::vector<const Expr*>& sources) {
         if (has_subquery(item)) {

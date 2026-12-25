@@ -736,6 +736,7 @@ void test_order_by_names() {
     rows("SELECT CASE k WHEN 1 THEN 1 ELSE 0 END AS c FROM h ORDER BY CASE WHEN k = 1 THEN 0 ELSE 1 END, id;", "c\n1\n0\n0\n",
          "a simple CASE and a searched CASE shared a column");
     // Literals match bit for bit, and a subquery only by its spelling, since binding replaces it with its current value.
+    // The columns outside a subquery still match however they are spelled.
     rows("SELECT s, s || -0.0 AS label FROM labels ORDER BY s || 0.0 LIMIT 1;", "s,label\na/,a/-0\n",
          "an ORDER BY key with 0.0 reused a column with -0.0");
     error("SELECT DISTINCT 0 FROM labels ORDER BY (SELECT COUNT(*) FROM t);", "ORDER BY must name a selected column",
@@ -744,6 +745,21 @@ void test_order_by_names() {
           "DISTINCT accepted a constant that matched a selected subquery's value");
     rows("SELECT DISTINCT (SELECT COUNT(*) FROM t) AS c FROM labels ORDER BY (SELECT COUNT(*) FROM t);", "c\n0\n",
          "a repeated subquery did not find its column");
+    rows("SELECT DISTINCT k + (SELECT COUNT(*) FROM t) AS p FROM h ORDER BY h.k + (SELECT COUNT(*) FROM t) DESC;", "p\n1\n0\n",
+         "an expression holding a subquery did not find its column through another spelling of k");
+    rows("SELECT DISTINCT SUM(k + (SELECT COUNT(*) FROM t)) AS s FROM h ORDER BY SUM(H.K + (SELECT COUNT(*) FROM t));", "s\n1\n",
+         "an aggregate holding a subquery did not find its column through another spelling of k");
+    error("SELECT DISTINCT k + (SELECT COUNT(*) FROM t) FROM h ORDER BY o1 + (SELECT COUNT(*) FROM t);", "ORDER BY must name a selected column",
+          "DISTINCT matched a subquery beside a different column");
+    error("SELECT DISTINCT k + (SELECT COUNT(*) FROM t) FROM h ORDER BY k + (SELECT COUNT(*) + 0 FROM t);", "ORDER BY must name a selected column",
+          "DISTINCT matched a subquery with different text");
+    // A matching ORDER BY item reuses its column without running the subquery again, so h's 3 rows and labels' 2 are scanned once.
+    for (const std::string distinct : {"", "DISTINCT "}) {
+        const auto measured = run(directory.path(), start + ".stats on\nSELECT " + distinct +
+                                                        "k + (SELECT COUNT(*) FROM labels) AS p FROM h ORDER BY h.k + (SELECT COUNT(*) FROM labels);");
+        require(measured.code == 0, measured.err.c_str());
+        require(measured.out.find("  Rows         5 scanned,") != std::string::npos, "a matching ORDER BY item ran its subquery again");
+    }
     require(run(directory.path(), "USE d; INSERT INTO t VALUES (5);").code == 0, "the subquery's table did not take a row");
     error("SELECT DISTINCT 0 FROM labels ORDER BY (SELECT COUNT(*) FROM t);", "ORDER BY must name a selected column",
           "DISTINCT accepted a subquery once its table had a row");
@@ -987,6 +1003,19 @@ void test_grouping_matches_by_meaning() {
     error("SELECT o1, COUNT(*) FROM h GROUP BY k;", "must appear in GROUP BY", "o1 was matched to the group key k");
     error("SELECT COUNT(DISTINCT k), SUM(DISTINCT o1) FROM h;", "DISTINCT aggregates must use the same expression",
           "different DISTINCT arguments were taken as one");
+    // A later DISTINCT argument that cannot bind reports why, as the first one does.
+    error("SELECT COUNT(DISTINCT a.k), SUM(DISTINCT k) FROM h a JOIN h b ON a.id = b.id;", "column 'k' is ambiguous",
+          "a later ambiguous DISTINCT argument was reported as a different expression");
+    error("SELECT SUM(DISTINCT k), COUNT(DISTINCT a.k) FROM h a JOIN h b ON a.id = b.id;", "column 'k' is ambiguous",
+          "a first ambiguous DISTINCT argument was not reported");
+    error("SELECT COUNT(DISTINCT k), SUM(DISTINCT zz) FROM h;", "unknown column 'zz'",
+          "a later unknown DISTINCT argument was reported as a different expression");
+    error("SELECT COUNT(DISTINCT a.k), SUM(DISTINCT a.id), MAX(DISTINCT k) FROM h a JOIN h b ON a.id = b.id;", "column 'k' is ambiguous",
+          "an ambiguous DISTINCT argument after two different ones was not reported");
+    error("SELECT COUNT(DISTINCT k), SUM(DISTINCT o1) FROM h HAVING MAX(DISTINCT zz) > 0;", "unknown column 'zz'",
+          "an unknown DISTINCT argument in HAVING was not reported");
+    error("SELECT COUNT(DISTINCT k), SUM(DISTINCT o1), MAX(zz) FROM h;", "unknown column 'zz'",
+          "an unknown plain argument after different DISTINCT arguments was not reported");
     error("SELECT s LIKE 'a%', COUNT(*) FROM h GROUP BY s LIKE 'a%' ESCAPE '!';", "must appear in GROUP BY", "LIKE with and without ESCAPE were taken as one");
     rows("SELECT k, COUNT(*) AS n FROM h GROUP BY k HAVING COUNT(*) > (SELECT COUNT(*) FROM h WHERE k = 1) ORDER BY k;", "k,n\n0,2\n",
          "a subquery's own column was taken for the outer group key");
