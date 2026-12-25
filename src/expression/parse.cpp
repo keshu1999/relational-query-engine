@@ -201,42 +201,81 @@ public:
     ConditionParser(std::string_view text, const Schema& schema) : cursor_(tokenize(text), text), schema_(schema) {}
 
     Condition parse() {
-        auto condition = parse_or();
+        auto condition = parse_or().condition;
         cursor_.expect_end();
         return condition;
     }
 
 private:
-    Condition parse_or() {
-        auto condition = parse_and();
+    // A condition with the levels it nests as written.
+    struct Nested {
+        Condition condition;
+        std::size_t depth;
+    };
+
+    // Holds one level open while a parenthesis or NOT parses, so input nested too deeply stops before the stack runs out.
+    class Level {
+    public:
+        explicit Level(ConditionParser& parser) : parser_(parser) {
+            parser_.within_limit(parser_.open_ + 1);
+            parser_.open_++;
+        }
+
+        ~Level() {
+            parser_.open_--;
+        }
+
+        Level(const Level&) = delete;
+        Level& operator=(const Level&) = delete;
+
+    private:
+        ConditionParser& parser_;
+    };
+
+    // Passes the levels through, or rejects them past the limit without quoting the condition, which is long by nature.
+    std::size_t within_limit(std::size_t levels) const {
+        if (levels > max_condition_depth) {
+            reject("the condition is nested more than " + std::to_string(max_condition_depth) + " levels deep");
+        }
+        return levels;
+    }
+
+    Nested parse_or() {
+        auto left = parse_and();
         while (cursor_.keyword("or")) {
-            condition = condition || parse_and();
+            const auto right = parse_and();
+            left = {left.condition || right.condition, within_limit(std::max(left.depth, right.depth) + 1)};
         }
-        return condition;
+        return left;
     }
 
-    Condition parse_and() {
-        auto condition = parse_not();
+    Nested parse_and() {
+        auto left = parse_not();
         while (cursor_.keyword("and")) {
-            condition = condition && parse_not();
+            const auto right = parse_not();
+            left = {left.condition && right.condition, within_limit(std::max(left.depth, right.depth) + 1)};
         }
-        return condition;
+        return left;
     }
 
-    Condition parse_not() {
+    Nested parse_not() {
         if (cursor_.keyword("not")) {
-            return !parse_not();
+            const Level level{*this};
+            const auto inner = parse_not();
+            return {!inner.condition, within_limit(inner.depth + 1)};
         }
         return parse_primary();
     }
 
-    Condition parse_primary() {
+    Nested parse_primary() {
         if (cursor_.symbol("(")) {
-            auto condition = parse_or();
+            const Level level{*this};
+            auto inner = parse_or();
             if (!cursor_.symbol(")")) {
                 cursor_.fail("missing ')'");
             }
-            return condition;
+            inner.depth = within_limit(inner.depth + 1);
+            return inner;
         }
         const Operand left = parse_operand();
         if (cursor_.keyword("is")) {
@@ -248,20 +287,20 @@ private:
                 cursor_.fail("IS NULL needs a column");
             }
             const auto test = Condition::is_null(schema_, std::get<std::size_t>(left));
-            return negated ? !test : test;
+            return {negated ? !test : test, 1};
         }
         const Comparison op = parse_comparison();
         const Operand right = parse_operand();
         const auto* left_column = std::get_if<std::size_t>(&left);
         const auto* right_column = std::get_if<std::size_t>(&right);
         if (left_column && right_column) {
-            return Condition::compare_columns(schema_, *left_column, op, *right_column);
+            return {Condition::compare_columns(schema_, *left_column, op, *right_column), 1};
         }
         if (left_column) {
-            return Condition::compare(schema_, *left_column, op, literal(std::get<Token>(right), *left_column));
+            return {Condition::compare(schema_, *left_column, op, literal(std::get<Token>(right), *left_column)), 1};
         }
         if (right_column) {
-            return Condition::compare(schema_, *right_column, flipped(op), literal(std::get<Token>(left), *right_column));
+            return {Condition::compare(schema_, *right_column, flipped(op), literal(std::get<Token>(left), *right_column)), 1};
         }
         cursor_.fail("a comparison needs at least one column");
     }
@@ -352,6 +391,8 @@ private:
 
     Cursor cursor_;
     const Schema& schema_;
+    // The levels of the parentheses and NOTs still parsing, starting at one for the comparison every condition ends in.
+    std::size_t open_ = 1;
 };
 
 }

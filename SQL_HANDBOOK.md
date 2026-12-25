@@ -202,6 +202,7 @@ The two join inputs are sorted first, the grouping sort merges five joined rows 
 - **Aliases:** Use a select alias on its own in `GROUP BY` or `ORDER BY`. In `WHERE`, `HAVING`, or a larger expression, repeat what the alias stands for, as in `HAVING COUNT(*) > 1`.
 - **Joins:** A join needs at least one equality in `ON`, and an outer join only equalities. Cross joins and subqueries in `FROM` are not supported.
 - **Correlated subqueries:** A subquery that refers to the outer query works as `EXISTS` in the `WHERE` condition of a `SELECT`, joined by `AND`, without `GROUP BY`, `HAVING`, aggregates, or `LIMIT`.
+- **Nesting:** A statement can nest up to 500 levels deep. Each operator, function call, `CASE`, pair of parentheses, joined table, and `UNION`, `INTERSECT`, or `EXCEPT` adds a level, and each subquery adds 10. A chain such as `a = 1 OR a = 2 OR ...` adds a level for each `OR`, so write a long one as `a IN (1, 2, ...)`, which stays shallow however long the list is. A deeper statement fails with an error that gives its line and column.
 - **Memory outside the budget:** An `IN` list built from a subquery holds up to 10,000 values outside the budget, and strings a condition makes while it decides one row are not charged either.
 - **Not supported:** Transactions, indexes, concurrent access to one data folder, and a cost-based optimizer.
 

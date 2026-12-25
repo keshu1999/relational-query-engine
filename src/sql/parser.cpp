@@ -35,6 +35,32 @@ bool reserved(std::string_view word) {
     return std::find(words.begin(), words.end(), key) != words.end();
 }
 
+// The levels a query adds when planned and run, one for each set operation and joined table, plus its deepest expression.
+std::size_t depth(const Query& query) {
+    std::size_t deepest = 0;
+    const auto deeper = [&](const ExprPtr& expr, std::size_t joined) {
+        deepest = std::max(deepest, joined + (expr ? expr->height : 0));
+    };
+    for (const auto& core : query.cores) {
+        const std::size_t joined = core.joins.size();
+        deeper(core.where, joined);
+        deeper(core.having, joined);
+        for (const auto& item : core.items) {
+            deeper(item.expr, joined);
+        }
+        for (const auto& join : core.joins) {
+            deeper(join.on, joined);
+        }
+        for (const auto& key : core.group_by) {
+            deeper(key, joined);
+        }
+    }
+    for (const auto& item : query.order_by) {
+        deeper(item.expr, 0);
+    }
+    return query.ops.size() + deepest;
+}
+
 class Parser {
 public:
     explicit Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {}
@@ -154,6 +180,54 @@ private:
         expr->line = at.line;
         expr->column = at.column;
         return expr;
+    }
+
+    // Holds one level open while a nested construct parses, so input nested too deeply stops before the parser's own stack runs out.
+    class Level {
+    public:
+        explicit Level(Parser& parser) : parser_(parser) {
+            parser_.require_depth(parser_.open_ + 1);
+            parser_.open_++;
+        }
+
+        ~Level() {
+            parser_.open_--;
+        }
+
+        Level(const Level&) = delete;
+        Level& operator=(const Level&) = delete;
+
+    private:
+        Parser& parser_;
+    };
+
+    // Rejects a statement whose levels pass max_statement_depth, naming the position the parser has reached.
+    void require_depth(std::size_t levels) const {
+        if (levels > max_statement_depth) {
+            throw std::invalid_argument(
+                located(peek(), "the statement is nested more than " + std::to_string(max_statement_depth) + " levels deep"));
+        }
+    }
+
+    // Raises an expression's height to at least the given levels, rejecting a statement that grows too deep.
+    void deepen(Expr& expr, std::size_t levels) const {
+        require_depth(levels);
+        expr.height = std::max(expr.height, levels);
+    }
+
+    // Attaches an operand, which may be absent, one level below the expression that holds it.
+    void add(Expr& expr, ExprPtr operand) const {
+        if (operand) {
+            deepen(expr, operand->height + 1);
+        }
+        expr.args.push_back(std::move(operand));
+    }
+
+    // Parses the subquery an expression holds, which then counts subquery_levels above the subquery's own depth.
+    void subquery(Expr& expr) {
+        const Level level{*this};
+        expr.query = std::make_shared<Query>(query());
+        deepen(expr, subquery_levels + depth(*expr.query));
     }
 
     Statement statement() {
@@ -396,6 +470,7 @@ private:
         if (keyword("INTO")) {
             result.into = string_literal("an output file");
         }
+        require_depth(depth(result));
         return result;
     }
 
@@ -403,6 +478,7 @@ private:
     SelectCore select_core() {
         if (is_symbol("(") && (is_keyword("SELECT", 1) || is_symbol("(", 1))) {
             advance();
+            const Level level{*this};
             Query inner = query();
             expect_symbol(")");
             if (inner.cores.size() != 1 || !inner.order_by.empty() || inner.limit || !inner.into.empty()) {
@@ -505,14 +581,15 @@ private:
     }
 
     ExprPtr expression() {
+        const Level level{*this};
         return or_expression();
     }
 
     ExprPtr binary(std::string op, ExprPtr left, ExprPtr right, const Token& at) {
         auto expr = node(ExprKind::Binary, at);
         expr->name = std::move(op);
-        expr->args.push_back(std::move(left));
-        expr->args.push_back(std::move(right));
+        add(*expr, std::move(left));
+        add(*expr, std::move(right));
         return expr;
     }
 
@@ -539,7 +616,8 @@ private:
             const Token at = advance();
             auto expr = node(ExprKind::Unary, at);
             expr->name = "NOT";
-            expr->args.push_back(not_expression());
+            const Level level{*this};
+            add(*expr, not_expression());
             return expr;
         }
         return predicate();
@@ -552,7 +630,7 @@ private:
             auto expr = node(ExprKind::IsNull, at);
             expr->negated = keyword("NOT");
             expect_keyword("NULL");
-            expr->args.push_back(std::move(left));
+            add(*expr, std::move(left));
             return expr;
         }
         const bool negated = is_keyword("NOT") &&
@@ -563,10 +641,10 @@ private:
         if (keyword("BETWEEN")) {
             auto expr = node(ExprKind::Between, at);
             expr->negated = negated;
-            expr->args.push_back(std::move(left));
-            expr->args.push_back(additive());
+            add(*expr, std::move(left));
+            add(*expr, additive());
             expect_keyword("AND");
-            expr->args.push_back(additive());
+            add(*expr, additive());
             return expr;
         }
         if (keyword("IN")) {
@@ -574,16 +652,16 @@ private:
             if (is_keyword("SELECT")) {
                 auto expr = node(ExprKind::InQuery, at);
                 expr->negated = negated;
-                expr->args.push_back(std::move(left));
-                expr->query = std::make_shared<Query>(query());
+                add(*expr, std::move(left));
+                subquery(*expr);
                 expect_symbol(")");
                 return expr;
             }
             auto expr = node(ExprKind::InList, at);
             expr->negated = negated;
-            expr->args.push_back(std::move(left));
+            add(*expr, std::move(left));
             do {
-                expr->args.push_back(expression());
+                add(*expr, expression());
             } while (symbol(","));
             expect_symbol(")");
             return expr;
@@ -591,10 +669,10 @@ private:
         if (keyword("LIKE")) {
             auto expr = node(ExprKind::Like, at);
             expr->negated = negated;
-            expr->args.push_back(std::move(left));
-            expr->args.push_back(additive());
+            add(*expr, std::move(left));
+            add(*expr, additive());
             if (keyword("ESCAPE")) {
-                expr->args.push_back(additive());
+                add(*expr, additive());
             }
             return expr;
         }
@@ -609,8 +687,8 @@ private:
                 expr->all = upper(advance().text) == "ALL";
                 expr->name = op == "!=" ? "<>" : std::string{op};
                 expect_symbol("(");
-                expr->args.push_back(std::move(left));
-                expr->query = std::make_shared<Query>(query());
+                add(*expr, std::move(left));
+                subquery(*expr);
                 expect_symbol(")");
                 return expr;
             }
@@ -652,17 +730,22 @@ private:
                     return expr;
                 }
             }
+            const Level level{*this};
             ExprPtr operand = unary();
             // A sign folds into a literal, so +1 stays a position, and negating the smallest integer gives a decimal, as in SQLite.
+            // A folded sign still counts as the level it was written as.
             if (operand->kind == ExprKind::Literal) {
                 if (at.text == "+") {
+                    deepen(*operand, operand->height + 1);
                     return operand;
                 }
                 if (auto* real = std::get_if<double>(&operand->literal)) {
+                    deepen(*operand, operand->height + 1);
                     *real = -*real;
                     return operand;
                 }
                 if (auto* integer = std::get_if<std::int64_t>(&operand->literal)) {
+                    deepen(*operand, operand->height + 1);
                     if (*integer == std::numeric_limits<std::int64_t>::min()) {
                         operand->literal = -static_cast<double>(*integer);
                     } else {
@@ -674,7 +757,7 @@ private:
             // A plus sign stays in the tree, so ORDER BY +k reads an input column k before an alias named k.
             auto expr = node(ExprKind::Unary, at);
             expr->name = at.text;
-            expr->args.push_back(std::move(operand));
+            add(*expr, std::move(operand));
             return expr;
         }
         return primary();
@@ -717,12 +800,13 @@ private:
                 if (symbol("(")) {
                     if (is_keyword("SELECT")) {
                         auto expr = node(ExprKind::Subquery, at);
-                        expr->query = std::make_shared<Query>(query());
+                        subquery(*expr);
                         expect_symbol(")");
                         return expr;
                     }
                     ExprPtr inner = expression();
                     expect_symbol(")");
+                    deepen(*inner, inner->height + 1);
                     return inner;
                 }
                 fail("expected an expression");
@@ -749,7 +833,7 @@ private:
             auto expr = node(ExprKind::Exists, at);
             expr->negated = negated;
             expect_symbol("(");
-            expr->query = std::make_shared<Query>(query());
+            subquery(*expr);
             expect_symbol(")");
             return expr;
         }
@@ -769,16 +853,16 @@ private:
     ExprPtr case_expression() {
         const Token at = advance();
         auto expr = node(ExprKind::Case, at);
-        expr->args.push_back(is_keyword("WHEN") ? nullptr : expression());
+        add(*expr, is_keyword("WHEN") ? nullptr : expression());
         if (!is_keyword("WHEN")) {
             fail("expected WHEN");
         }
         while (keyword("WHEN")) {
-            expr->args.push_back(expression());
+            add(*expr, expression());
             expect_keyword("THEN");
-            expr->args.push_back(expression());
+            add(*expr, expression());
         }
-        expr->args.push_back(keyword("ELSE") ? expression() : nullptr);
+        add(*expr, keyword("ELSE") ? expression() : nullptr);
         expect_keyword("END");
         return expr;
     }
@@ -793,7 +877,7 @@ private:
         } else if (!is_symbol(")")) {
             expr->distinct = keyword("DISTINCT");
             do {
-                expr->args.push_back(expression());
+                add(*expr, expression());
             } while (symbol(","));
         }
         expect_symbol(")");
@@ -813,6 +897,8 @@ private:
 
     std::vector<Token> tokens_;
     std::size_t position_ = 0;
+    // The levels of the constructs still parsing, which Level counts.
+    std::size_t open_ = 0;
 };
 
 }

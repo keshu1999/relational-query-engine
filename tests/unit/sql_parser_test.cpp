@@ -2,9 +2,11 @@
 #include "rqe/sql/parser.hpp"
 #include "common/test_helpers.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -12,6 +14,7 @@ namespace {
 
 using namespace rqe;
 using namespace rqe::sql;
+using rqe::test::repeat;
 using rqe::test::require;
 using rqe::test::require_throws_with;
 
@@ -25,6 +28,66 @@ const Query& query_of(const Statement& statement) {
     require(std::holds_alternative<Select>(statement), "expected a SELECT");
     return *std::get<Select>(statement).query;
 }
+
+// Wraps an expression the given number of times, taking each form in turn, where @ marks the expression so far.
+std::string wrap(std::string expression, const std::vector<std::string_view>& forms, std::size_t times) {
+    for (std::size_t i = 0; i < times; i++) {
+        const auto form = forms[i % forms.size()];
+        const auto at = form.find('@');
+        expression = std::string{form.substr(0, at)} + expression + std::string{form.substr(at + 1)};
+    }
+    return expression;
+}
+
+// A sum of a + a + ..., which nests one level for each addition.
+std::string sum(std::size_t additions) {
+    return "a" + repeat(" + a", additions);
+}
+
+// A shape a statement nests in, and the most times the shape may repeat within max_statement_depth.
+struct Nesting {
+    const char* name;
+    std::string (*statement)(std::size_t times);
+    std::size_t most;
+};
+
+// Each form adds two levels, one for its operator and one for the parentheses around the expression it holds.
+// The forms holding a subquery come last, once the expression outgrows the subquery.
+const std::vector<std::string_view> every_operator{
+    "(@) IS NULL", "(@) BETWEEN 0 AND 1", "0 BETWEEN (@) AND 1", "0 BETWEEN 1 AND (@)", "(@) IN (1, 2)", "0 IN (1, (@))",
+    "(@) LIKE 'a'", "'a' LIKE (@)", "'a' LIKE 'b' ESCAPE (@)", "(@) = 1", "1 * (@)", "ABS((@))", "CASE (@) WHEN 1 THEN 2 END",
+    "CASE WHEN (@) THEN 1 END", "CASE WHEN 1 THEN (@) END", "CASE WHEN 1 THEN 2 ELSE (@) END", "NOT (@)", "-(@)", "+(@)",
+    "(@) IN (SELECT 1)", "(@) = ANY (SELECT 1)"};
+
+const Nesting nestings[] = {
+    {"parentheses", [](std::size_t n) { return "SELECT " + repeat("(", n) + "a" + repeat(")", n) + " FROM t"; }, 499},
+    {"NOT", [](std::size_t n) { return "SELECT a FROM t WHERE " + repeat("NOT ", n) + "a = 1"; }, 498},
+    {"signs", [](std::size_t n) { return "SELECT " + repeat("- ", n) + "a FROM t"; }, 499},
+    {"signs on a number", [](std::size_t n) { return "SELECT " + repeat("- ", n) + "1"; }, 500},
+    {"additions after signs on a number", [](std::size_t n) { return "SELECT " + repeat("- ", 250) + "1" + repeat(" + a", n) + " FROM t"; }, 250},
+    {"additions after signs on a decimal", [](std::size_t n) { return "SELECT " + repeat("- ", 250) + "1.5" + repeat(" + a", n) + " FROM t"; }, 249},
+    {"additions after plus signs on a number", [](std::size_t n) { return "SELECT " + repeat("+ ", 250) + "1" + repeat(" + a", n) + " FROM t"; }, 249},
+    {"function calls", [](std::size_t n) { return "SELECT " + repeat("ABS(", n) + "a" + repeat(")", n) + " FROM t"; }, 499},
+    {"CASE", [](std::size_t n) { return "SELECT " + wrap("a", {"CASE WHEN a = 1 THEN @ ELSE 0 END"}, n) + " FROM t"; }, 498},
+    {"additions", [](std::size_t n) { return "SELECT " + sum(n) + " FROM t"; }, 499},
+    {"OR", [](std::size_t n) { return "SELECT a FROM t WHERE a = 0" + repeat(" OR a = 1", n); }, 498},
+    {"AND", [](std::size_t n) { return "SELECT a FROM t WHERE a = 1" + repeat(" AND a = 1", n); }, 498},
+    {"every operator", [](std::size_t n) { return "SELECT " + wrap("a", every_operator, n) + " FROM t"; }, 249},
+    {"scalar subqueries", [](std::size_t n) { return "SELECT " + wrap("a", {"(SELECT @ FROM t)"}, n) + " FROM t"; }, 49},
+    {"IN subqueries", [](std::size_t n) { return wrap("SELECT a FROM t", {"SELECT a FROM t WHERE a IN (@)"}, n); }, 49},
+    {"ANY subqueries", [](std::size_t n) { return wrap("SELECT a FROM t", {"SELECT a FROM t WHERE a = ANY (@)"}, n); }, 49},
+    {"EXISTS", [](std::size_t n) { return wrap("SELECT a FROM t", {"SELECT a FROM t WHERE EXISTS (@)"}, n); }, 49},
+    {"parenthesized SELECTs", [](std::size_t n) { return repeat("(", n) + "SELECT 1" + repeat(")", n); }, 499},
+    {"UNION", [](std::size_t n) { return "SELECT 1" + repeat(" UNION SELECT 1", n); }, 499},
+    {"joins", [](std::size_t n) { return "SELECT a FROM t" + repeat(" JOIN t ON a = a", n); }, 498},
+    {"a select item beside a join", [](std::size_t n) { return "SELECT " + sum(n) + " FROM t JOIN t ON a = a"; }, 498},
+    {"ON beside a join", [](std::size_t n) { return "SELECT a FROM t JOIN t ON " + sum(n); }, 498},
+    {"WHERE beside a join", [](std::size_t n) { return "SELECT a FROM t JOIN t ON a = a WHERE " + sum(n); }, 498},
+    {"GROUP BY beside a join", [](std::size_t n) { return "SELECT a FROM t JOIN t ON a = a GROUP BY " + sum(n); }, 498},
+    {"HAVING beside a join", [](std::size_t n) { return "SELECT a FROM t JOIN t ON a = a GROUP BY a HAVING " + sum(n); }, 498},
+    {"a later SELECT after a UNION", [](std::size_t n) { return "SELECT a FROM t UNION SELECT " + sum(n) + " FROM t"; }, 498},
+    {"ORDER BY after a UNION", [](std::size_t n) { return "SELECT a FROM t UNION SELECT a FROM t ORDER BY " + sum(n); }, 498},
+};
 
 void test_tokens() {
     const auto tokens = tokenize("SELECT a1, 'it''s', \"Odd Name\", 42, 3.5e2, .5 -- note\n<> != >= || /* x */ ;");
@@ -180,6 +243,42 @@ void test_statement_end() {
             "an incomplete statement counted as complete");
 }
 
+// Each shape parses at its limit and fails one step past it, and deeper input stops the parser on its way in.
+void test_statement_depth() {
+    const std::string limit = "the statement is nested more than 500 levels deep";
+    for (const auto& nesting : nestings) {
+        try {
+            (void)parse_statements(nesting.statement(nesting.most));
+        } catch (const std::invalid_argument& error) {
+            throw std::runtime_error(std::string{nesting.name} + ": a statement at the limit was rejected: " + error.what());
+        }
+        require_throws_with<std::invalid_argument>([&] { (void)parse_statements(nesting.statement(nesting.most + 1)); }, limit,
+                                                   (std::string{nesting.name} + ": a statement past the limit was accepted").c_str());
+    }
+    require_throws_with<std::invalid_argument>(
+        [] { (void)parse_statements("SELECT " + repeat("(", 500) + "a" + repeat(")", 500) + " FROM t"); }, "line 1, column 508: " + limit,
+        "too many parentheses were not reported where the limit was passed");
+    const std::string unfinished[] = {"SELECT " + repeat("(", 500), "SELECT a FROM t WHERE " + repeat("NOT ", 500),
+                                      "SELECT " + repeat("- ", 500), repeat("(", 500) + "SELECT",
+                                      repeat("SELECT 1 FROM t WHERE EXISTS (", 300)};
+    for (const auto& text : unfinished) {
+        require_throws_with<std::invalid_argument>([&] { (void)parse_statements(text); }, limit,
+                                                   ("the parser read past the limit in " + text.substr(0, 40)).c_str());
+    }
+    const std::string far[] = {"SELECT " + repeat("(", 100000) + "a" + repeat(")", 100000) + " FROM t",
+                               "SELECT a FROM t WHERE " + repeat("NOT ", 100000) + "a = 1", "SELECT " + repeat("- ", 100000) + "1",
+                               "SELECT a" + repeat(" + a", 100000) + " FROM t", "SELECT a FROM t WHERE a = 0" + repeat(" OR a = 1", 100000),
+                               "SELECT 1" + repeat(" UNION SELECT 1", 100000), repeat("(", 100000) + "SELECT 1" + repeat(")", 100000),
+                               "SELECT " + wrap("a", {"(SELECT @ FROM t)"}, 1000) + " FROM t"};
+    for (const auto& text : far) {
+        require_throws_with<std::invalid_argument>([&] { (void)parse_statements(text); }, limit,
+                                                   ("far deeper input was not rejected: " + text.substr(0, 40)).c_str());
+    }
+    // Long flat lists stay shallow.
+    (void)parse_statements("SELECT a FROM t WHERE a IN (0" + repeat(", 0", 9999) + ")");
+    (void)parse_statements("SELECT CASE" + repeat(" WHEN a = 1 THEN 1", 10000) + " END FROM t");
+}
+
 }
 
 int main() {
@@ -193,5 +292,6 @@ int main() {
         {"set operations", test_set_operations},
         {"errors name the position", test_errors_name_the_position},
         {"statement end", test_statement_end},
+        {"statement depth", test_statement_depth},
     });
 }

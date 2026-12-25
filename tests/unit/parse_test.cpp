@@ -1,6 +1,7 @@
 #include "rqe/expression/parse.hpp"
 #include "common/test_helpers.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -9,6 +10,7 @@
 namespace {
 
 using namespace rqe;
+using rqe::test::repeat;
 using rqe::test::require;
 
 const Schema& schema() {
@@ -85,6 +87,47 @@ void test_condition_errors() {
     reject("id < score", "different types");
 }
 
+// Each AND, OR, NOT and pair of parentheses adds a level, and deeper input stops the parser on its way in.
+void test_condition_depth() {
+    const auto ann = row(1, "y", 2.0, true, 5);
+    const auto reject = [](const std::string& condition, const char* reason) {
+        require_rejected([&] { (void)parse_condition(condition, schema()); }, reason);
+    };
+    const char* limit = "the condition is nested more than 500 levels deep";
+    const auto parens = [](std::size_t n) { return repeat("(", n) + "id = 1" + repeat(")", n); };
+    const auto nots = [](std::size_t n) { return repeat("not ", n) + "id = 1"; };
+    const auto ors = [](std::size_t n) { return "id = 0" + repeat(" or id = 1", n); };
+    const auto ands = [](std::size_t n) { return "id = 1" + repeat(" and id = 1", n); };
+    const auto mixed = [](std::size_t n) {
+        std::string condition = "id = 1";
+        for (std::size_t i = 0; i < n; i++) {
+            condition = i % 2 == 0 ? "not (" + condition + ")" : "id = 0 or (" + condition + ")";
+        }
+        return condition;
+    };
+    const auto within = [&](const std::string& condition, Truth expected, const char* message) {
+        try {
+            require(eval(condition.c_str(), ann) == expected, message);
+        } catch (const std::invalid_argument& error) {
+            throw std::runtime_error(std::string{message} + ": " + error.what());
+        }
+    };
+    within(parens(499), Truth::True, "parentheses at the depth limit were misread");
+    within(nots(499), Truth::False, "NOTs at the depth limit were misread");
+    within(ors(499), Truth::True, "ORs at the depth limit were misread");
+    within(ands(499), Truth::True, "ANDs at the depth limit were misread");
+    within(mixed(249), Truth::False, "NOTs and ORs at the depth limit were misread");
+    within("((id = 1))" + repeat(" or ((id = 1))", 299), Truth::True, "parentheses side by side were counted as nested");
+    for (const auto& condition : {parens(500), nots(500), ors(500), ands(500), mixed(250)}) {
+        reject(condition, limit);
+    }
+    reject(repeat("(", 500) + "id = 1", limit);
+    reject(repeat("not ", 500) + "id = 'x'", limit);
+    for (const auto& condition : {parens(100000), nots(100000), ors(100000), ands(100000)}) {
+        reject(condition, limit);
+    }
+}
+
 void test_keys_columns_and_aggregates() {
     const auto key = parse_sort_key("id desc nulls first, name", schema());
     require(key.size() == 2 && key[0].index == 0 && key[0].direction == SortDirection::Descending &&
@@ -113,6 +156,7 @@ int main() {
         {"schemas", test_schemas},
         {"conditions", test_conditions},
         {"condition errors", test_condition_errors},
+        {"condition depth", test_condition_depth},
         {"keys, columns and aggregates", test_keys_columns_and_aggregates},
     });
 }

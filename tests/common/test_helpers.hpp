@@ -87,6 +87,17 @@ inline void check_rows(const std::vector<Row>& actual, const std::vector<Row>& e
     }
 }
 
+// The piece repeated the given number of times, to build input of a chosen size.
+inline std::string repeat(std::string_view piece, std::size_t times)
+{
+    std::string text;
+    text.reserve(piece.size() * times);
+    for (std::size_t i = 0; i < times; i++) {
+        text += piece;
+    }
+    return text;
+}
+
 struct TestCase {
     const char* name;
     void (*run)();

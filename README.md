@@ -156,7 +156,7 @@ PASS: sort
 | Option | Meaning |
 |---|---|
 | `--input FILE`, `--schema SPEC` | The input and its columns as `name:type`, with `int64`, `double`, `boolean`, or `string`, and a trailing `?` for nullable |
-| `--where CONDITION` | Keep rows where the condition is true, with `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`, and parentheses |
+| `--where CONDITION` | Keep rows where the condition is true, with `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`, and parentheses. Each `AND`, `OR`, `NOT`, and pair of parentheses adds a level, up to 500 |
 | `--sort KEYS` | Sort on columns, each optionally `asc` or `desc` and `nulls first` or `nulls last` |
 | `--distinct [KEYS]` | Keep the first row of each key, or of each distinct row |
 | `--group KEYS --agg AGGREGATES` | Group with `count(*)`, `count`, `sum`, `min`, `max`, and `avg`, each optionally `as name` |

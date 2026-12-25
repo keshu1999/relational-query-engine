@@ -15,12 +15,17 @@ namespace rqe {
 // Text forms of schemas, conditions, keys and aggregates, as the command-line driver accepts them.
 // Every parser throws invalid_argument naming the offending text, and column names resolve against the given schema.
 
+// The most levels a condition may nest, since evaluating it walks it recursively on the stack.
+// Each AND, OR, NOT and pair of parentheses adds one level.
+inline constexpr std::size_t max_condition_depth = 500;
+
 // A comma-separated list of name:type columns, where type is int64, double, boolean or string and a trailing ? makes the column nullable.
 [[nodiscard]] Schema parse_schema(std::string_view text);
 
 // A WHERE-style condition with =, !=, <>, <, <=, >, >=, IS [NOT] NULL, AND, OR, NOT and parentheses.
 // Literals are integers, decimals, 'quoted strings' with '' for a quote, true and false, and each takes its column's type.
 // Keywords ignore case, and AND binds tighter than OR, as in SQL.
+// A condition deeper than max_condition_depth is rejected.
 [[nodiscard]] Condition parse_condition(std::string_view text, const Schema& schema);
 
 // Comma-separated columns, each optionally followed by asc or desc and by nulls first or nulls last.

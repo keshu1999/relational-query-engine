@@ -22,6 +22,7 @@
 
 namespace {
 
+using rqe::test::repeat;
 using rqe::test::require;
 using namespace rqe::test::shell;
 
@@ -1194,6 +1195,39 @@ void test_grouping_over_join_budgets() {
     }
 }
 
+// The deepest statement of each kind plans and runs, and a deeper one fails with an error instead of running out of stack.
+void test_deep_statements() {
+    rqe::test::TemporaryDirectory directory;
+    const auto created = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1);");
+    require(created.code == 0, created.err.c_str());
+    std::string cases = "a";
+    std::string scalars = "a";
+    std::string in = "SELECT a FROM t";
+    std::string exists = "SELECT a FROM t";
+    std::string joins = "SELECT COUNT(*) AS n FROM t AS t0";
+    for (std::size_t i = 1; i <= 498; i++) {
+        cases = "CASE WHEN a = 1 THEN " + cases + " ELSE 0 END";
+        joins += " JOIN t AS t" + std::to_string(i) + " ON t" + std::to_string(i) + ".a = t" + std::to_string(i - 1) + ".a";
+    }
+    for (std::size_t i = 0; i < 49; i++) {
+        scalars = "(SELECT " + scalars + " FROM t)";
+        in = "SELECT a FROM t WHERE a IN (" + in + ")";
+        exists = "SELECT a FROM t WHERE EXISTS (" + exists + ")";
+    }
+    require_output(run(directory.path(), "USE d;\n.mode csv\nSELECT a" + repeat(" + a", 499) + " AS v FROM t;\nSELECT " + cases +
+                                             " AS v FROM t;\nSELECT " + repeat("ABS(", 498) + "-a" + repeat(")", 498) +
+                                             " AS v FROM t;\nSELECT a FROM t WHERE " + repeat("NOT ", 498) +
+                                             "a = 1;\nSELECT a FROM t WHERE a = 0" + repeat(" OR a = 1", 498) + ";\nSELECT " + scalars +
+                                             " AS v FROM t;\n" + in + ";\n" + exists + ";\nSELECT a FROM t" +
+                                             repeat(" UNION SELECT a FROM t", 499) + ";\n" + joins + ";\n"),
+                   "Using database d.\nv\n500\nv\n1\nv\n1\na\n1\na\n1\nv\n1\na\n1\na\n1\na\n1\nn\n1\n",
+                   "a statement at the nesting limit failed or gave a wrong answer");
+    for (const auto& deeper : {"SELECT a" + repeat(" + a", 500) + " FROM t;", "SELECT " + repeat("(", 100000) + "a" + repeat(")", 100000) + " FROM t;"}) {
+        require_error(run(directory.path(), "USE d;\n" + deeper), "the statement is nested more than 500 levels deep",
+                      "a statement past the nesting limit was not rejected");
+    }
+}
+
 }
 
 int main() {
@@ -1230,5 +1264,6 @@ int main() {
         {"grouping matches by meaning", test_grouping_matches_by_meaning},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},
+        {"statements at the nesting limit", test_deep_statements},
     });
 }

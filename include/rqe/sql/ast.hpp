@@ -56,6 +56,8 @@ struct Expr {
     bool all = false;
     std::size_t line = 0;
     std::size_t column = 0;
+    // The levels this expression nests as written, as the parser counts them against max_statement_depth.
+    std::size_t height = 1;
 };
 
 // A select-list entry: an expression with an optional alias, or * (optionally table.*).
