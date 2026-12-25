@@ -985,6 +985,63 @@ void test_bare_null_subqueries() {
     error("INSERT INTO w (c) SELECT NULL;", "NOT NULL constraint failed for column c", "a bare NULL went into a NOT NULL column");
 }
 
+// An expression that a bare NULL makes NULL, such as NULL + 1, CASE WHEN x THEN NULL END, or MAX(NULL), fits any type, as a bare NULL does.
+void test_bare_null_expressions() {
+    rqe::test::TemporaryDirectory directory;
+    const std::string start = "USE d;\n.mode csv\n";
+    const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, s TEXT);"
+                                             "INSERT INTO h VALUES (1,1,'a'),(2,NULL,'b'),(3,3,NULL); CREATE TABLE t (v INTEGER);"
+                                             "INSERT INTO t VALUES (1); CREATE TABLE w (a INTEGER, b TEXT, c DOUBLE NOT NULL);");
+    require(setup.code == 0, setup.err.c_str());
+    const auto rows = [&](const std::string& query, const std::string& expected, const char* message) {
+        require_output(run(directory.path(), start + query), "Using database d.\n" + expected, message);
+    };
+    const auto error = [&](const std::string& query, const std::string& reason, const char* message) {
+        require_error(run(directory.path(), start + query), reason, message);
+    };
+    rows("SELECT CASE WHEN id = 1 THEN NULL END + 1 AS c, COALESCE(NULL, NULL) + 1 AS d, NULLIF(NULL, 1) + 1 AS e FROM h WHERE id = 1;", "c,d,e\n,,\n",
+         "a CASE, COALESCE, or NULLIF of bare NULLs was typed TEXT");
+    rows("SELECT CASE WHEN 1 = 1 THEN NULL END IN (SELECT 1) AS c;", "c\n\n", "a CASE of bare NULLs could not be compared with a number");
+    rows("SELECT NULLIF(k, 1) + 1 AS n, COALESCE(NULL, k, 0) AS c FROM h ORDER BY id;", "n,c\n,1\n,0\n4,3\n",
+         "a NULLIF or COALESCE with a typed argument lost its type");
+    rows("SELECT SUM(NULL) AS s, AVG(NULL) AS a, MAX(NULL) + 1 AS m, MIN(NULL) || 'x' AS n, COUNT(NULL) AS c FROM h;", "s,a,m,n,c\n,,,,0\n",
+         "an aggregate over a bare NULL was rejected or typed");
+    rows("SELECT SUM(DISTINCT NULL) AS s, COUNT(*) AS n FROM h;", "s,n\n,3\n", "SUM(DISTINCT NULL) was rejected");
+    rows("SELECT SUM((SELECT NULL)) AS s, MAX(CASE WHEN id > 9 THEN NULL END) + 1 AS m FROM h;", "s,m\n,\n",
+         "an aggregate over an expression that is always NULL was rejected");
+    rows("SELECT k, SUM(NULL) + 1 AS s FROM h GROUP BY k HAVING AVG(NULL) IS NULL ORDER BY k;", "k,s\n,\n1,\n3,\n",
+         "a grouped aggregate over a bare NULL was rejected");
+    rows("SELECT id FROM h WHERE k IN (SELECT MAX(NULL) FROM t);", "id\n", "IN an aggregate over a bare NULL compared it with a number");
+    rows("SELECT id, k IN (SELECT MAX(NULL) FROM t) AS i FROM h ORDER BY id;", "id,i\n1,\n2,\n3,\n",
+         "IN an aggregate over a bare NULL in the select list compared it with a number");
+    rows("SELECT MAX(NULL) AS m FROM h UNION SELECT 7 ORDER BY 1;", "m\n\n7\n", "an aggregate over a bare NULL did not take a number's type in UNION");
+    rows("INSERT INTO w (a, b, c) SELECT SUM(NULL), MAX(NULL), 6 FROM h; INSERT INTO w VALUES (CASE WHEN 1 = 1 THEN NULL END, NULL, 7);"
+         "SELECT * FROM w ORDER BY c;", "1 row inserted.\n1 row inserted.\na,b,c\n,,6\n,,7\n", "an always-NULL value was not written into typed columns");
+    rows("SELECT (NULL + 1) IN (SELECT 'a') AS a, -NULL IN (SELECT 'a') AS b, (NULL = 1) + 1 AS c, (NULL || 'x') + 1 AS d, (NOT NULL) + 1 AS e;",
+         "a,b,c,d,e\n,,,,\n", "an operator over a bare NULL was typed");
+    rows("SELECT ABS(NULL) IN (SELECT 'a') AS a, LENGTH(NULL) IN (SELECT 'a') AS b, UPPER(NULL) + 1 AS c, ROUND(2.5, NULL) IN (SELECT 'a') AS d;",
+         "a,b,c,d\n,,,\n", "a function over a bare NULL was typed");
+    rows("SELECT (1 BETWEEN NULL AND NULL) + 1 AS a, (NULL BETWEEN 1 AND 2) + 1 AS b, (1 IN (NULL, NULL)) + 1 AS c, (NULL IN (1, 2)) + 1 AS d,"
+         " ('a' LIKE NULL) + 1 AS e, (NULL AND NULL) + 1 AS f, (NULL OR NULL) + 1 AS g;",
+         "a,b,c,d,e,f,g\n,,,,,,\n", "a condition that a bare NULL makes NULL was typed");
+    rows("SELECT NULL + 1 AS c UNION SELECT 'a' ORDER BY 1;", "c\n\na\n", "an operator over a bare NULL did not take a string's type in UNION");
+    rows("SELECT id FROM h WHERE s IN (SELECT NULL + 1 FROM t);", "id\n", "IN an operator over a bare NULL compared it with a string");
+    // A typed value keeps its type, so a real mismatch is still reported.
+    error("SELECT SUM(s) FROM h;", "SUM needs numbers, not TEXT", "SUM took a TEXT column");
+    error("SELECT MAX(s) + 1 FROM h;", "'+' needs numbers, not TEXT", "the MAX of a TEXT column was added to a number");
+    error("SELECT CASE WHEN id = 1 THEN NULL ELSE 'a' END + 1 FROM h;", "'+' needs numbers, not TEXT", "a CASE with a TEXT branch was added to a number");
+    error("SELECT NULLIF(s, 'a') + 1 FROM h;", "'+' needs numbers, not TEXT", "a NULLIF of TEXT was added to a number");
+    error("SELECT COALESCE(NULL, s) + 1 FROM h;", "'+' needs numbers, not TEXT", "a COALESCE with a TEXT argument was added to a number");
+    error("SELECT NULLIF(s, NULL) + 1 FROM h;", "'+' needs numbers, not TEXT", "a NULLIF of TEXT and NULL was added to a number");
+    error("SELECT COUNT(NULL) IN (SELECT 'a') FROM h;", "cannot compare INTEGER with TEXT", "COUNT of a bare NULL, which is 0, was taken as untyped");
+    // AND, OR, BETWEEN, and IN can still give TRUE or FALSE beside one NULL, and IS NULL never gives NULL, so they stay BOOLEAN.
+    error("SELECT (NULL AND FALSE) + 1;", "'+' needs numbers, not BOOLEAN", "NULL AND FALSE, which is FALSE, was taken as untyped");
+    error("SELECT (NULL OR TRUE) + 1;", "'+' needs numbers, not BOOLEAN", "NULL OR TRUE, which is TRUE, was taken as untyped");
+    error("SELECT (1 BETWEEN NULL AND 0) + 1;", "'+' needs numbers, not BOOLEAN", "BETWEEN with one NULL bound was taken as untyped");
+    error("SELECT (1 IN (NULL, 1)) + 1;", "'+' needs numbers, not BOOLEAN", "IN with one NULL listed was taken as untyped");
+    error("SELECT (NULL IS NULL) + 1;", "'+' needs numbers, not BOOLEAN", "IS NULL, which is never NULL, was taken as untyped");
+}
+
 // A group key, an aggregate, or a DISTINCT argument matches however its columns are spelled, while different expressions stay apart.
 void test_grouping_matches_by_meaning() {
     rqe::test::TemporaryDirectory directory;
@@ -1169,6 +1226,7 @@ int main() {
         {"unary plus", test_unary_plus},
         {"empty subqueries", test_empty_subqueries},
         {"bare NULL in subqueries", test_bare_null_subqueries},
+        {"bare NULL in expressions and aggregates", test_bare_null_expressions},
         {"grouping matches by meaning", test_grouping_matches_by_meaning},
         {"chained hash joins", test_chained_hash_joins},
         {"grouping over a join at every budget", test_grouping_over_join_budgets},

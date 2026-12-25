@@ -3,6 +3,7 @@
 #include "rqe/sql/lexer.hpp"
 #include "rqe/sql/text.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cctype>
@@ -31,6 +32,11 @@ bool comparable(const Bound& left, const Bound& right) {
         return true;
     }
     return left.type == right.type || (numeric(left.type) && numeric(right.type));
+}
+
+// Whether any argument is an untyped NULL.
+bool any_untyped(const std::vector<BoundPtr>& args) {
+    return std::any_of(args.begin(), args.end(), [](const BoundPtr& arg) { return arg && arg->untyped_null; });
 }
 
 std::shared_ptr<Bound> make(Bound::Kind kind, DataType type, bool nullable) {
@@ -293,9 +299,11 @@ private:
         if (expr.name == "+") {
             return operand;
         }
+        // NOT or minus over an untyped NULL gives NULL, so it stays untyped.
         if (expr.name == "NOT") {
             require_boolean(expr, *operand);
             auto bound = make(Bound::Kind::Not, DataType::Boolean, operand->nullable);
+            bound->untyped_null = operand->untyped_null;
             bound->args.push_back(std::move(operand));
             return bound;
         }
@@ -303,6 +311,7 @@ private:
             fail(expr, "minus needs a number, not " + sql_type_name(operand->type));
         }
         auto bound = make(Bound::Kind::Negate, operand->untyped_null ? DataType::Int64 : operand->type, operand->nullable);
+        bound->untyped_null = operand->untyped_null;
         bound->args.push_back(std::move(operand));
         return bound;
     }
@@ -313,19 +322,23 @@ private:
         }
     }
 
+    // An operator over an untyped NULL gives NULL, so it stays untyped, while AND and OR need both sides untyped, as FALSE AND NULL is FALSE.
     BoundPtr binary(const Expr& expr) {
         auto left = bind_expression(*expr.args[0]);
         auto right = bind_expression(*expr.args[1]);
         const bool nullable = left->nullable || right->nullable;
+        const bool untyped = left->untyped_null || right->untyped_null;
         if (expr.name == "AND" || expr.name == "OR") {
             require_boolean(*expr.args[0], *left);
             require_boolean(*expr.args[1], *right);
             auto bound = make(expr.name == "AND" ? Bound::Kind::And : Bound::Kind::Or, DataType::Boolean, nullable);
+            bound->untyped_null = left->untyped_null && right->untyped_null;
             bound->args = {std::move(left), std::move(right)};
             return bound;
         }
         if (expr.name == "||") {
             auto bound = make(Bound::Kind::Concat, DataType::String, nullable);
+            bound->untyped_null = untyped;
             bound->args = {std::move(left), std::move(right)};
             return bound;
         }
@@ -340,6 +353,7 @@ private:
             auto bound = make(Bound::Kind::Arithmetic, real ? DataType::Double : DataType::Int64,
                               nullable || expr.name == "/" || expr.name == "%");
             bound->op = expr.name;
+            bound->untyped_null = untyped;
             bound->args = {std::move(left), std::move(right)};
             return bound;
         }
@@ -348,6 +362,7 @@ private:
         }
         auto bound = make(Bound::Kind::Compare, DataType::Boolean, nullable);
         bound->op = expr.name;
+        bound->untyped_null = untyped;
         bound->args = {std::move(left), std::move(right)};
         return bound;
     }
@@ -365,6 +380,8 @@ private:
             }
         }
         bound->nullable = bound->args[0]->nullable || bound->args[1]->nullable || bound->args[2]->nullable;
+        // BETWEEN gives NULL when its value is an untyped NULL or both bounds are, while one NULL bound can still give FALSE.
+        bound->untyped_null = bound->args[0]->untyped_null || (bound->args[1]->untyped_null && bound->args[2]->untyped_null);
         return bound;
     }
 
@@ -379,6 +396,10 @@ private:
                                sql_type_name(bound->args.back()->type));
             }
         }
+        // IN gives NULL when its value is an untyped NULL or every listed value is, while one NULL in the list can still give TRUE.
+        bound->untyped_null = bound->args[0]->untyped_null ||
+                              (bound->args.size() > 1 &&
+                               std::all_of(bound->args.begin() + 1, bound->args.end(), [](const BoundPtr& arg) { return arg->untyped_null; }));
         return bound;
     }
 
@@ -392,6 +413,8 @@ private:
             }
             bound->nullable = bound->nullable || bound->args.back()->nullable;
         }
+        // LIKE gives NULL when its value or its pattern is an untyped NULL.
+        bound->untyped_null = bound->args[0]->untyped_null || bound->args[1]->untyped_null;
         return bound;
     }
 
@@ -418,12 +441,12 @@ private:
         const BoundPtr otherwise = expr.args.back() ? bind_expression(*expr.args.back()) : nullptr;
         results.push_back(otherwise);
         bound->args.push_back(otherwise);
+        // A CASE whose every result is untyped is always NULL, so it stays untyped too.
         bound->type = unify(expr, results, bound->untyped_null);
         bound->nullable = !otherwise;
         for (const auto& result : results) {
             bound->nullable = bound->nullable || (result && result->nullable);
         }
-        bound->untyped_null = false;
         return bound;
     }
 
@@ -469,8 +492,7 @@ private:
             bound->type = DataType::Int64;
         } else if (expr.name == "COALESCE") {
             arity(1, 64);
-            bool untyped = false;
-            bound->type = unify(expr, bound->args, untyped);
+            bound->type = unify(expr, bound->args, bound->untyped_null);
             bound->nullable = true;
             for (const auto& arg : bound->args) {
                 bound->nullable = bound->nullable && arg->nullable;
@@ -482,10 +504,15 @@ private:
                                sql_type_name(bound->args[1]->type));
             }
             bound->type = bound->args[0]->type;
+            bound->untyped_null = bound->args[0]->untyped_null;
             bound->nullable = true;
         } else {
             fail(expr, "unknown function " + expr.name +
                            " (functions: ABS, ROUND, LOWER, UPPER, TRIM, LENGTH, COALESCE, NULLIF, and the aggregates)");
+        }
+        // Every other function gives NULL for an untyped NULL argument, so it stays untyped.
+        if (expr.name != "COALESCE" && expr.name != "NULLIF") {
+            bound->untyped_null = any_untyped(bound->args);
         }
         return bound;
     }

@@ -30,7 +30,8 @@ struct Bound;
 using BoundPtr = std::shared_ptr<const Bound>;
 
 // An expression whose columns are resolved to input positions and whose result type is known.
-// An untyped NULL, from a bare NULL literal or a column holding only one, takes the type of whatever it meets, so it fits any column.
+// An untyped expression is always NULL, as a bare NULL literal, NULL + 1, and MAX(NULL) are.
+// It takes the type of whatever it meets, so it fits any column, as a NULL does in SQLite.
 struct Bound {
     enum class Kind { Literal, Column, Rownum, Not, Negate, And, Or, Arithmetic, Concat, Compare, IsNull, Between, InList,
                       Like, Case, Function };

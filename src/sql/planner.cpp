@@ -992,10 +992,12 @@ private:
     }
 
     // The columns that grouping reads, computed from its input, and the aggregates over them.
+    // An aggregate other than COUNT over an untyped argument is always NULL, so it is marked in untyped_aggregates and fits any type.
     struct GroupingInput {
         std::vector<BoundPtr> expressions;
         std::vector<Column> columns;
         std::vector<Aggregate> aggregates;
+        std::vector<bool> untyped_aggregates;
         bool distinct = false;
         bool mixed = false;
     };
@@ -1014,7 +1016,8 @@ private:
         for (std::size_t i = 0; i < schema.column_count(); i++) {
             grouped.relation.scope.push_back(ScopeColumn{"", schema.column(i).name, schema.column(i).type,
                                                          schema.column(i).nullable});
-            grouped.relation.untyped_nulls.push_back(i < group_by.size() && grouping.expressions[i]->untyped_null);
+            grouped.relation.untyped_nulls.push_back(i < group_by.size() ? grouping.expressions[i]->untyped_null
+                                                                          : grouping.untyped_aggregates[i - group_by.size()]);
         }
         auto post_scope = std::make_shared<Scope>(grouped.relation.scope);
         grouped.hook = grouped_hook(shared_scope, post_scope, grouped.relation.untyped_nulls, position, calls, group_by);
@@ -1089,10 +1092,14 @@ private:
         const auto first_distinct = std::find_if(calls.begin(), calls.end(), [](const Expr* call) { return call->distinct; });
         grouping.distinct = first_distinct != calls.end();
         grouping.mixed = grouping.distinct && std::any_of(calls.begin(), calls.end(), [](const Expr* call) { return !call->distinct; });
+        // An untyped argument is read as an INTEGER NULL, so SUM and AVG take it, as in SQLite.
+        std::vector<bool> untyped(groups, false);
         const auto append_argument = [&](const Expr& argument) {
             const std::size_t column = columns.size();
             expressions.push_back(bind_expression(argument, input, plain));
-            columns.emplace_back("v" + std::to_string(column), expressions.back()->type, expressions.back()->nullable);
+            const Bound& bound = *expressions.back();
+            untyped.push_back(bound.untyped_null);
+            columns.emplace_back("v" + std::to_string(column), bound.untyped_null ? DataType::Int64 : bound.type, bound.nullable || bound.untyped_null);
             return column;
         };
         std::string distinct_argument;
@@ -1112,6 +1119,7 @@ private:
                     fail_at(*call, call->name + "(*) is not supported, only COUNT(*)");
                 }
                 aggregates.push_back(Aggregate::count_rows("a" + std::to_string(aggregates.size())));
+                grouping.untyped_aggregates.push_back(false);
                 continue;
             }
             if (call->args.size() != 1) {
@@ -1134,6 +1142,7 @@ private:
                                : call->name == "MIN"   ? Aggregate::min(column, name)
                                : call->name == "MAX"   ? Aggregate::max(column, name)
                                                        : Aggregate::average(column, name));
+            grouping.untyped_aggregates.push_back(call->name != "COUNT" && untyped[column]);
         }
         if (different) {
             fail_at(*different, "DISTINCT aggregates must use the same expression");
@@ -1170,7 +1179,7 @@ private:
     }
 
     // Binds an expression over the grouped rows: an aggregate call or a group key becomes its output column, and any other column is an error.
-    static BindHook grouped_hook(std::shared_ptr<const Scope> shared_scope, std::shared_ptr<const Scope> post_scope, std::vector<bool> untyped_keys,
+    static BindHook grouped_hook(std::shared_ptr<const Scope> shared_scope, std::shared_ptr<const Scope> post_scope, std::vector<bool> untyped,
                                  const ColumnPosition& position, const std::vector<const Expr*>& calls, const std::vector<const Expr*>& group_by) {
         const std::size_t groups = group_by.size();
         std::vector<std::string> call_keys;
@@ -1183,19 +1192,19 @@ private:
             group_keys.push_back(identity(*group_key, position));
             key_kinds.push_back(without_plus(*group_key).kind);
         }
-        return [shared_scope, post_scope, untyped_keys, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
+        return [shared_scope, post_scope, untyped, position, call_keys, group_keys, key_kinds, groups](const Expr& expr) -> BoundPtr {
             // Only an aggregate call or a node of a kind some group key has can match, so no other node pays to encode the columns below it.
             const bool aggregate = expr.kind == ExprKind::Function && is_aggregate_name(expr.name);
             if (aggregate || std::find(key_kinds.begin(), key_kinds.end(), expr.kind) != key_kinds.end()) {
                 const std::string key = identity(expr, position);
                 for (std::size_t i = 0; aggregate && i < call_keys.size(); i++) {
                     if (call_keys[i] == key) {
-                        return column_ref(groups + i, (*post_scope)[groups + i]);
+                        return column_ref(groups + i, (*post_scope)[groups + i], untyped[groups + i]);
                     }
                 }
                 for (std::size_t i = 0; i < group_keys.size(); i++) {
                     if (group_keys[i] == key) {
-                        return column_ref(i, (*post_scope)[i], untyped_keys[i]);
+                        return column_ref(i, (*post_scope)[i], untyped[i]);
                     }
                 }
             }
