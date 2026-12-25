@@ -381,6 +381,10 @@ private:
         return [this, &scope, next](const Expr& expr) -> BoundPtr {
             if (is_subquery(expr)) {
                 require_uncorrelated(expr, scope);
+                // A grouped query reads a whole group key first, so IN's left side is never bound alone as an ungrouped column.
+                if (BoundPtr key = next ? next(expr) : nullptr) {
+                    return key;
+                }
             }
             if (expr.kind == ExprKind::Subquery) {
                 Relation relation = subquery_relation(expr, *expr.query);

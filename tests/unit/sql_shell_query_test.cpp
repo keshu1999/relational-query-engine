@@ -772,7 +772,7 @@ void test_group_by_positions() {
     rqe::test::TemporaryDirectory directory;
     const std::string start = "USE d;\n.mode csv\n";
     const auto setup = run(directory.path(), "CREATE DATABASE d; USE d; CREATE TABLE h (id INTEGER, k INTEGER, o1 INTEGER);"
-                                             "INSERT INTO h VALUES (1,0,2),(2,0,1),(3,1,0);");
+                                             "INSERT INTO h VALUES (1,0,2),(2,0,1),(3,1,0); CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);");
     require(setup.code == 0, setup.err.c_str());
     const auto rows = [&](const std::string& query, const std::string& expected, const char* message) {
         require_output(run(directory.path(), start + query), "Using database d.\n" + expected, message);
@@ -807,6 +807,21 @@ void test_group_by_positions() {
           "a DISTINCT argument's alias in HAVING got the wrong message");
     rows("SELECT k AS id, COUNT(*) AS n FROM h GROUP BY k HAVING COUNT(id) > 1;", "id,n\n0,2\n", "an input column in HAVING was taken for a select alias");
     error("SELECT o1, COUNT(*) FROM h GROUP BY k;", "column 'o1' must appear in GROUP BY or inside an aggregate", "an ungrouped column lost its message");
+    // A group key holding a subquery is matched whole, so the column on IN's left is not taken as ungrouped.
+    rows("SELECT k IN (SELECT v FROM t) AS m, COUNT(*) AS n FROM h GROUP BY 1 ORDER BY 1;", "m,n\nfalse,2\ntrue,1\n",
+         "an IN subquery named by its position was not matched as the group key");
+    rows("SELECT h.k IN (SELECT v FROM t) AS m, COUNT(*) AS n FROM h GROUP BY k IN (SELECT v FROM t) ORDER BY 1;", "m,n\nfalse,2\ntrue,1\n",
+         "an IN subquery spelled out in GROUP BY was not matched as the group key");
+    rows("SELECT k < ALL (SELECT v FROM t) AS m, COUNT(*) AS n FROM h GROUP BY 1 ORDER BY 1;", "m,n\nfalse,1\ntrue,2\n",
+         "an ALL subquery was not matched as the group key");
+    rows("SELECT NOT (k IN (SELECT v FROM t)) AS m, COUNT(*) AS n FROM h GROUP BY k IN (SELECT v FROM t) ORDER BY 1;", "m,n\nfalse,1\ntrue,2\n",
+         "an IN subquery inside a select expression was not matched as the group key");
+    rows("SELECT COUNT(*) AS n FROM h GROUP BY k IN (SELECT v FROM t) HAVING k IN (SELECT v FROM t) ORDER BY k IN (SELECT v FROM t);", "n\n1\n",
+         "an IN subquery in HAVING or ORDER BY was not matched as the group key");
+    error("SELECT k IN (SELECT o1 FROM h), COUNT(*) FROM h GROUP BY k IN (SELECT v FROM t);", "column 'k' must appear in GROUP BY",
+          "an IN subquery with another subquery was matched to the group key");
+    error("SELECT id IN (SELECT v FROM t), COUNT(*) FROM h GROUP BY k IN (SELECT v FROM t);", "column 'id' must appear in GROUP BY",
+          "an IN subquery over another column was matched to the group key");
 }
 
 // A plus sign changes no value, so ORDER BY +k reads an input column k before an alias k, and every other clause reads through it.
