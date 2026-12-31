@@ -1,14 +1,20 @@
 #include "rqe/sql/shell.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/sql/statistics.hpp"
 #include "common/file_helpers.hpp"
 #include "common/sql_shell_helpers.hpp"
 #include "common/stream_helpers.hpp"
 #include "common/test_helpers.hpp"
 
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 
 namespace {
 
@@ -318,6 +324,201 @@ void test_stats_format() {
             "the colored measurements lacked their colors");
 }
 
+#if !defined(_WIN32)
+// Output that keeps what is written to it, with no put area so that every write comes through xsputn.
+// When cut_short is set, writes fail while an interrupt is pending, as writes to a reader that stopped reading do.
+struct RecordedOutput : std::streambuf {
+    explicit RecordedOutput(bool cut_short) : cut_short(cut_short) {}
+
+    int_type overflow(int_type c) override {
+        if (traits_type::eq_int_type(c, traits_type::eof())) {
+            return traits_type::not_eof(c);
+        }
+        const char byte = traits_type::to_char_type(c);
+        return xsputn(&byte, 1) == 1 ? c : traits_type::eof();
+    }
+
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        if (cut_short && rqe::pending_interrupt() != 0) {
+            return 0;
+        }
+        text.append(data, static_cast<std::size_t>(size));
+        written();
+        return size;
+    }
+
+    virtual void written() {}
+
+    std::string str() const { return text; }
+
+    bool cut_short;
+    std::string text;
+};
+
+// Output that requests an interrupt once a chosen text appears, as Ctrl-C pressed while that text shows would.
+// It raises the signal itself when the shell has deferred it, as it should while a statement runs, and records whether it had.
+struct InterruptingOutput : RecordedOutput {
+    InterruptingOutput(std::string trigger, int signal, bool cut_short) : RecordedOutput(cut_short), trigger(std::move(trigger)), signal(signal) {}
+
+    void written() override {
+        if (!fired && text.find(trigger) != std::string::npos) {
+            fired = true;
+            struct sigaction current{};
+            deferred = sigaction(signal, nullptr, &current) == 0 && current.sa_handler != SIG_DFL && current.sa_handler != SIG_IGN;
+            if (deferred) {
+                std::raise(signal);
+            } else {
+                rqe::request_interrupt(signal);
+            }
+        }
+    }
+
+    std::string trigger;
+    int signal;
+    bool fired = false;
+    bool deferred = false;
+};
+
+// A test started in the background may inherit ignored signals, so these tests start from the default handling.
+void use_default_signals() {
+    for (const int signal : {SIGINT, SIGTERM, SIGHUP}) {
+        require(std::signal(signal, SIG_DFL) != SIG_ERR, "cannot restore a signal's default handling");
+    }
+    rqe::clear_interrupt();
+}
+
+// A database d whose table t holds the integers 1 to 1000 in falling order, which a sort orders in memory.
+void make_numbers(const std::filesystem::path& root) {
+    std::string rows = "a\n";
+    for (int i = 1000; i >= 1; i--) {
+        rows += std::to_string(i) + "\n";
+    }
+    write(root / "numbers.csv", rows);
+    require(run(root, "CREATE DATABASE d; USE d; CREATE TABLE t FROM " + quoted(root / "numbers.csv") + ";").code == 0,
+            "the numbers were not loaded");
+}
+
+struct InterruptedRun {
+    int code = 0;
+    int pending = 0;
+    bool deferred = false;
+    std::string out;
+    std::string err;
+};
+
+// Runs the input through the shell, interrupting it with the signal once the trigger text appears in the output.
+// Either stream can be cut short, so that its writes fail while the interrupt is pending.
+InterruptedRun interrupt_shell(const std::filesystem::path& root, const std::string& input, bool interactive,
+                               const std::string& trigger, int signal, bool cut_out = false, bool cut_err = false) {
+    InterruptingOutput shown{trigger, signal, cut_out};
+    std::ostream out{&shown};
+    RecordedOutput errors{cut_err};
+    std::ostream err{&errors};
+    std::istringstream in{input};
+    rqe::sql::ShellOptions options;
+    options.session.data_root = root / "data";
+    options.interactive = interactive;
+    InterruptedRun result;
+    result.code = rqe::sql::run_shell(options, in, out, err);
+    result.pending = rqe::pending_interrupt();
+    rqe::clear_interrupt();
+    result.deferred = shown.deferred;
+    result.out = shown.str();
+    result.err = errors.str();
+    require(shown.fired, "the output never showed the text that interrupts the shell");
+    return result;
+}
+
+// Ctrl-C at a terminal cancels the statement it interrupts, inside a script being read too, and the session goes on.
+// The rows after the first 200 stream one at a time, so the query stops at the 201st while the sort holds every row in memory.
+void test_ctrl_c_cancels_only_the_statement() {
+    use_default_signals();
+    rqe::test::TemporaryDirectory directory;
+    make_numbers(directory.path());
+    const auto script = directory.path() / "slow.sql";
+    write(script, "SELECT a AS number FROM t ORDER BY a;\nSELECT 'script went on' AS x;\n");
+    const std::string inputs[] = {"USE d;\nSELECT a AS number FROM t ORDER BY a;\nSELECT 'after' AS x;\n.quit\n",
+                                  "USE d;\n.read " + quoted(script) + "\nSELECT 'after' AS x;\n.quit\n",
+                                  "USE d;\nSELECT 'after' AS x;\nSELECT a AS number FROM t ORDER BY a"};
+    for (const auto& input : inputs) {
+        const auto result = interrupt_shell(directory.path(), input, true, "number", SIGINT);
+        require(result.deferred, "the shell did not defer Ctrl-C while a statement ran");
+        require(result.out.find("\n200 ") != std::string::npos && result.out.find("\n201 ") == std::string::npos,
+                "an interrupted query did not stop at the next row");
+        require(result.err == "Error: interrupted\n", ("an interrupted query reported the wrong error: " + result.err).c_str());
+        require(result.code == 0 && result.pending == 0, "Ctrl-C at a terminal ended the session or stayed pending");
+        require(result.out.find("after") != std::string::npos && result.out.find("script went on") == std::string::npos,
+                "the session did not go on after Ctrl-C, or the script it interrupted did");
+    }
+}
+
+// A script stops at Ctrl-C, and SIGTERM ends a session at a terminal too, each leaving its signal pending for the caller.
+void test_interrupts_end_scripts_and_terminations_end_sessions() {
+    use_default_signals();
+    rqe::test::TemporaryDirectory directory;
+    make_numbers(directory.path());
+    struct Case {
+        bool interactive;
+        int signal;
+    };
+    for (const Case item : {Case{false, SIGINT}, Case{true, SIGTERM}, Case{false, SIGTERM}}) {
+        const auto result = interrupt_shell(directory.path(), "USE d;\nSELECT a AS number FROM t ORDER BY a;\nSELECT 'after' AS x;\n.quit\n",
+                                            item.interactive, "number", item.signal);
+        require(result.deferred, "the shell did not defer the signal while a statement ran");
+        require(result.code == 1 && result.pending == item.signal && result.out.find("after") == std::string::npos,
+                "the input went on after a script's Ctrl-C or a SIGTERM, or the signal was forgotten");
+        require(result.err == "Error: interrupted\n", ("the interrupted statement reported the wrong error: " + result.err).c_str());
+    }
+}
+
+// An interrupt that comes as a statement finishes stops the script after it, with a warning, since the statement itself did not fail.
+// Only a session at a terminal goes on, with what follows the script.
+void test_interrupts_between_statements_are_reported() {
+    use_default_signals();
+    rqe::test::TemporaryDirectory directory;
+    const auto script = directory.path() / "pair.sql";
+    write(script, "SELECT 'first' AS x;\nSELECT 'second' AS y;\n");
+    for (const bool interactive : {true, false}) {
+        const auto result = interrupt_shell(directory.path(), ".read " + quoted(script) + "\nSELECT 'after' AS x;\n", interactive, "(1 row)", SIGINT);
+        require(result.deferred && result.out.find("second") == std::string::npos, "a script went on after an interrupt between its statements");
+        require(result.err == "Warning: the statement finished, but an interrupt stopped the input after it\n",
+                ("an interrupt between statements was reported wrongly: " + result.err).c_str());
+        require(result.code == (interactive ? 0 : 1) && result.pending == (interactive ? 0 : SIGINT) &&
+                    (result.out.find("after") != std::string::npos) == interactive,
+                "an interrupt between a script's statements ended a session, or did not end a script");
+    }
+}
+
+// A statement that follows an interrupted one on the same line never starts.
+void test_statements_after_an_interrupt_never_start() {
+    use_default_signals();
+    rqe::test::TemporaryDirectory directory;
+    make_numbers(directory.path());
+    const auto result = interrupt_shell(directory.path(), "USE d;\nSELECT 'first' AS x; SELECT 'second' AS y;\n.quit\n", true,
+                                        "first\n", SIGINT);
+    require(result.out.find("(1 row)") != std::string::npos && result.err == "Error: interrupted\n" &&
+                result.out.find("second") == std::string::npos,
+            "a statement after an interrupted one ran");
+    require(result.code == 0 && result.pending == 0, "Ctrl-C between statements ended the session or stayed pending");
+}
+
+// Ctrl-C can cut a write short, which leaves its stream bad, and the statements after it still show their rows and errors.
+// A result whose write failed because of the interrupt reports the interrupt, not the failed write.
+void test_streams_cut_short_by_ctrl_c_recover() {
+    use_default_signals();
+    rqe::test::TemporaryDirectory directory;
+    make_numbers(directory.path());
+    const auto output = interrupt_shell(directory.path(), "USE d;\nSELECT 'first' AS x;\nSELECT 'after' AS y;\n.quit\n", true, "first", SIGINT, true);
+    require(output.code == 0 && output.pending == 0 && output.out.find("after") != std::string::npos,
+            "a statement after output cut short by Ctrl-C lost its rows");
+    require(output.err == "Error: interrupted\n", ("a result cut short by Ctrl-C reported the wrong error: " + output.err).c_str());
+    const auto errors = interrupt_shell(directory.path(), "USE d;\nSELECT a AS number FROM t ORDER BY a;\nSELECT * FROM missing;\n.quit\n", true,
+                                        "number", SIGINT, false, true);
+    require(errors.code == 0 && errors.pending == 0 && errors.err.find("unknown table 'missing'") != std::string::npos,
+            ("an error after errors cut short by Ctrl-C was lost: " + errors.err).c_str());
+}
+#endif
+
 }
 
 int main() {
@@ -335,5 +536,12 @@ int main() {
         {"output files", test_output_files},
         {"stats", test_stats},
         {"stats format", test_stats_format},
+#if !defined(_WIN32)
+        {"Ctrl-C cancels only the statement", test_ctrl_c_cancels_only_the_statement},
+        {"interrupts end scripts and terminations end sessions", test_interrupts_end_scripts_and_terminations_end_sessions},
+        {"interrupts between statements are reported", test_interrupts_between_statements_are_reported},
+        {"statements after an interrupt never start", test_statements_after_an_interrupt_never_start},
+        {"streams cut short by Ctrl-C recover", test_streams_cut_short_by_ctrl_c_recover},
+#endif
     });
 }

@@ -11,6 +11,7 @@
 #include "rqe/data/schema.hpp"
 #include "rqe/data/value.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/execution/plan.hpp"
 #include "rqe/expression/parse.hpp"
 #include "rqe/operator/file_scan.hpp"
@@ -23,6 +24,7 @@
 #include "rqe/sort/sort_key.hpp"
 #include "rqe/sort/sort_metrics.hpp"
 #include "rqe/storage/csv.hpp"
+#include "rqe/storage/interruptible_io.hpp"
 #include "rqe/storage/result_writer.hpp"
 #include "rqe/storage/run_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
@@ -116,7 +118,9 @@ void emit(std::ostream& out, const std::string& report, bool color) {
 // std::cout does not throw when a write fails, so every command checks it before reporting success.
 void require_stdout() {
     std::cout.flush();
+    // Output that stopped waiting for a reader because of an interrupt reports the interrupt.
     if (!std::cout) {
+        rqe::check_interrupt();
         throw std::runtime_error("Cannot write to standard output");
     }
 }
@@ -602,8 +606,10 @@ void apply_device(rqe::ExecutionOptions& options, std::string_view device) {
 }
 
 // Runs one witnessed sort of rows under the arguments' settings and independently checks key order and, among tied keys, the order seq requires.
+// A sort held in memory reaches no other check, so each trial checks for an interrupt as it starts and for each row it checks.
 SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool witnessed = true,
                       const std::optional<rqe::StorageTierOptions>& tiers = std::nullopt) {
+    rqe::check_interrupt();
     auto execution_options = rqe::project::make_execution_options(arguments.memory_bytes);
     execution_options.storage_tiers = tiers;
     execution_options.offset_value_coding = arguments.coding;
@@ -622,6 +628,7 @@ SortOutcome sort_once(const SortArguments& arguments, std::uint64_t rows, bool w
     std::optional<std::int64_t> previous_key;
     std::int64_t previous_seq = 0;
     const auto visit = [&](const rqe::Row& row) {
+        rqe::check_interrupt();
         const auto& key = row.value(0);
         const auto current_key = key.is_null() ? std::nullopt
                                                : std::optional{std::get<std::int64_t>(key.storage())};
@@ -1135,8 +1142,9 @@ void run_pipeline(const RunArguments& arguments, const rqe::Plan& plan, rqe::Exe
         try {
             rows = rqe::write_csv(plan, std::cout, context, csv, buffer_bytes);
         } catch (const std::runtime_error& error) {
-            // A rejected write to std::cout reports the same failure as every other command.
+            // A rejected write to std::cout reports the same failure as every other command, unless an interrupt stopped it.
             if (!std::cout) {
+                rqe::check_interrupt();
                 throw std::runtime_error("Cannot write to standard output");
             }
             throw;
@@ -1559,13 +1567,18 @@ int main(int argc, char* argv[]) {
 #if !defined(_WIN32)
     // A reader that closes the pipe, as head does, then fails a write instead of ending the process, so its run files are removed.
     std::signal(SIGPIPE, SIG_IGN);
+    // An interrupt ends output that waits on the reader of a pipe or terminal, so a reader that stops cannot hold the process.
+    const rqe::StandardOutput standard_output;
 #endif
     const std::string_view mode = argc >= 2 ? argv[1] : "sort";
+    // Ctrl-C, SIGTERM and SIGHUP stop a command at its next check, so it unwinds and removes its files, and then the process ends by the signal.
+    // The SQL shell defers them itself, only while its statements run, since nothing needs removing while it waits for input.
     if (mode == "run") {
-        return run_command(argc, argv);
+        const rqe::InterruptScope interruptible;
+        return rqe::end_if_interrupted(run_command(argc, argv));
     }
     if (mode == "sql") {
-        return sql_command(argc, argv);
+        return rqe::end_if_interrupted(sql_command(argc, argv));
     }
     const bool query = is_query_mode(mode);
     const bool sweep = mode == "sort-sweep";
@@ -1604,6 +1617,8 @@ int main(int argc, char* argv[]) {
     } catch (const std::invalid_argument& error) {
         return argument_error(error.what());
     }
+    const rqe::InterruptScope interruptible;
+    int status = 0;
     try {
         if (mode == "--help") {
             print_usage(std::cout);
@@ -1631,9 +1646,9 @@ int main(int argc, char* argv[]) {
             run_demo(mode);
         }
         require_stdout();
-        return 0;
     } catch (const std::exception& error) {
         std::cerr << paint("ERROR: ", "\x1b[1;31m", use_color(2)) << error.what() << '\n';
-        return 1;
+        status = 1;
     }
+    return rqe::end_if_interrupted(status);
 }

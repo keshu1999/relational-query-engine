@@ -1,5 +1,6 @@
 #include "rqe/storage/csv.hpp"
 #include "rqe/execution/budget_allocator.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/storage/failure.hpp"
 #include "rqe/storage/result_writer.hpp"
 #include "rqe/storage/publish_file.hpp"
@@ -151,6 +152,8 @@ std::uint64_t stream_csv(const Plan& plan, ExecutionContext& context, const CsvO
         iterator->open();
         Row row;
         while (iterator->next(row)) {
+            // Every row written checks for a pending interrupt, so rows a plan already holds in memory stop too.
+            check_interrupt();
             append_record(buffer, row, options);
             buffer.push_back('\n');
             rows++;
@@ -214,6 +217,8 @@ std::uint64_t write_csv(const Plan& plan, const std::filesystem::path& destinati
         if (std::fclose(file.release()) != 0) {
             io_error("Cannot close CSV output", staging.path(), errno);
         }
+        // The rows may end without another check, so the last one comes before the file appears.
+        check_interrupt();
         // Publish atomically without replacing an existing destination, and leave the file under no other name.
         publish_new_file(staging.path(), resolved);
         return rows;
@@ -233,11 +238,14 @@ std::uint64_t write_csv(const Plan& plan, std::ostream& out, ExecutionContext& c
     check_csv_options(options);
     const std::uint64_t rows = stream_csv(plan, context, options, buffer_bytes, [&](std::string_view bytes) {
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        // An output that stopped waiting for a reader because of an interrupt reports the interrupt.
         if (!out) {
+            check_interrupt();
             throw std::runtime_error("Cannot write CSV output to the stream");
         }
     });
     if (!out.flush()) {
+        check_interrupt();
         throw std::runtime_error("Cannot write CSV output to the stream");
     }
     return rows;

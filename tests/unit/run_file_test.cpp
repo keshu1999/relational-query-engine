@@ -1,4 +1,5 @@
 #include "rqe/storage/run_file.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/storage/row_codec.hpp"
 #include "rqe/grouping/group_reducer.hpp"
 #include "common/file_helpers.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -415,6 +417,51 @@ void test_writer_budget_failure_cleanup() {
     require(context.memory().used_bytes() == 0, "failed append leaked allocations");
 }
 
+// A pending interrupt stops a writer or reader at its next block, failing it for good and freeing its buffers.
+void test_interrupts_stop_run_files_at_a_block() {
+    TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+    for (const bool finishing : {false, true}) {
+        auto run = TempRunFile::create(directory.path());
+        RunWriter writer{run, integer_schema(), context, 64};
+        writer.append(Row{{Value{1}}});
+        request_interrupt(SIGINT);
+        // Appending fills the 64-byte buffer within a few rows, and finishing writes out what it holds.
+        require_throws<Interrupted>([&] {
+            if (finishing) {
+                (void)writer.finish();
+                return;
+            }
+            for (int i = 0; i < 64; i++) {
+                writer.append(Row{{Value{i}}});
+            }
+        }, "a run file write ignored a pending interrupt");
+        clear_interrupt();
+        require(context.memory().used_bytes() == 0, "an interrupted writer kept its buffers");
+        require_throws<std::logic_error>([&] { (void)writer.finish(); }, "an interrupted writer went on");
+    }
+    auto run = TempRunFile::create(directory.path());
+    {
+        RunWriter writer{run, integer_schema(), context, 64};
+        for (int i = 0; i < 64; i++) {
+            writer.append(Row{{Value{i}}});
+        }
+        (void)writer.finish();
+    }
+    RunReader reader{run.path(), integer_schema(), context, 32};
+    request_interrupt(SIGINT);
+    Row output;
+    require_throws<Interrupted>([&] {
+        while (reader.next(output)) {
+        }
+    }, "a run file read ignored a pending interrupt");
+    clear_interrupt();
+    output = Row{};
+    require(context.memory().used_bytes() == 0, "an interrupted reader kept its buffers");
+    require_throws<std::logic_error>([&] { (void)reader.next(output); }, "an interrupted reader went on");
+    reader.close();
+}
+
 void test_bookkeeping_is_charged_while_open() {
     TemporaryDirectory directory;
     auto run = TempRunFile::create(directory.path());
@@ -554,6 +601,7 @@ int main() {
         {"unfinished write and early read close", test_unfinished_writer_and_early_reader_close},
         {"invalid options preserve files", test_invalid_options_and_nonempty_output_are_nondestructive},
         {"writer budget failure cleanup", test_writer_budget_failure_cleanup},
+        {"interrupts stop run files at a block", test_interrupts_stop_run_files_at_a_block},
         {"bookkeeping is charged while open", test_bookkeeping_is_charged_while_open},
         {"reader exact budget boundaries", test_reader_exact_budget_boundaries},
         {"short physical read", test_physical_truncation_after_open},

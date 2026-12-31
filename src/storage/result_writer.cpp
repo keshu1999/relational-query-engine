@@ -1,4 +1,5 @@
 #include "rqe/storage/result_writer.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/storage/publish_file.hpp"
 #include "rqe/storage/temp_run_file.hpp"
 
@@ -62,7 +63,9 @@ RunFileInfo write_result(const Plan& plan, const std::filesystem::path& destinat
     }
     const auto info = writer.finish();
     // Publish atomically without replacing an existing destination, and leave the file under no other name.
+    // A last check for an interrupt, so a result is never published while one is pending.
     try {
+        check_interrupt();
         publish_new_file(staging.path(), resolved);
     } catch (...) {
         // The publication error is already on its way, and a staged file that stays is named nowhere else.

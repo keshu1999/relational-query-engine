@@ -2,6 +2,8 @@
 #include "rqe/data/row.hpp"
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/interrupt.hpp"
+#include "rqe/storage/interruptible_io.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -63,15 +65,12 @@ public:
             // A record never stores more fields than the schema has columns, so this is the list's only allocation.
             fields_.reserve(schema_.column_count());
             errno = 0;
-#ifdef _WIN32
-            file_ = ::_wfopen(input_.c_str(), L"rb");
-#else
-            file_ = std::fopen(input_.c_str(), "rb");
-#endif
+            file_ = open_for_reading(input_);
             if (!file_) {
                 throw std::filesystem::filesystem_error("Cannot open CSV input", input_,
                                                         std::error_code{errno, std::generic_category()});
             }
+            read_state_ = {can_wait(file_), false};
             // The budgeted buffer replaces stdio's own, which would be memory outside the budget.
             if (std::setvbuf(file_, nullptr, _IONBF, 0) != 0) {
                 throw std::filesystem::filesystem_error("Cannot disable implicit CSV buffering", input_,
@@ -96,6 +95,8 @@ public:
             throw std::logic_error("CSV scan iterator is closed or failed");
         }
         try {
+            // Every row read checks for a pending interrupt, so a scan that feeds no output, as under COUNT(*), still stops.
+            check_interrupt();
             if (!read_record()) {
                 return false;
             }
@@ -134,12 +135,11 @@ private:
     // A UTF-8 byte-order mark, as spreadsheets often write, is skipped so it never becomes part of the first field.
     // Other leading bytes are replayed before the buffer, which works for any buffer size and for inputs that cannot seek.
     void skip_byte_order_mark() {
-        errno = 0;
-        lead_end_ = std::fread(lead_.data(), 1, lead_.size(), file_);
+        int error = 0;
+        lead_end_ = read_file(file_, read_state_, lead_.data(), lead_.size(), error);
         context_.stats().bytes_read += lead_end_;
-        if (std::ferror(file_)) {
-            throw std::filesystem::filesystem_error("Cannot read CSV input", input_,
-                                                    std::error_code{errno, std::generic_category()});
+        if (error != 0) {
+            throw std::filesystem::filesystem_error("Cannot read CSV input", input_, std::error_code{error, std::generic_category()});
         }
         const bool mark = lead_end_ == 3 && static_cast<unsigned char>(lead_[0]) == 0xEF &&
                           static_cast<unsigned char>(lead_[1]) == 0xBB && static_cast<unsigned char>(lead_[2]) == 0xBF;
@@ -167,14 +167,14 @@ private:
         return static_cast<unsigned char>(buffer_[begin_]);
     }
 
+    // A pipe or terminal is waited for in steps that a pending interrupt ends, so a writer that stops cannot hold the scan.
     bool refill() {
-        errno = 0;
-        end_ = std::fread(buffer_.data(), 1, buffer_.size(), file_);
+        int error = 0;
+        end_ = read_file(file_, read_state_, buffer_.data(), buffer_.size(), error);
         begin_ = 0;
         context_.stats().bytes_read += end_;
-        if (std::ferror(file_)) {
-            throw std::filesystem::filesystem_error("Cannot read CSV input", input_,
-                                                    std::error_code{errno, std::generic_category()});
+        if (error != 0) {
+            throw std::filesystem::filesystem_error("Cannot read CSV input", input_, std::error_code{error, std::generic_category()});
         }
         return end_ > 0;
     }
@@ -336,6 +336,8 @@ private:
     ExecutionContext& context_;
     Buffer buffer_;
     std::FILE* file_ = nullptr;
+    // Whether reading the input can wait on another process, as for a pipe, so each read waits in interruptible steps, and whether it ended.
+    ReadState read_state_;
     std::size_t begin_ = 0;
     std::size_t end_ = 0;
     std::array<char, 3> lead_{};

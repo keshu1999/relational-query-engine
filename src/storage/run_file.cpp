@@ -1,4 +1,5 @@
 #include "rqe/storage/run_file.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/storage/modeled_device.hpp"
 #include "rqe/storage/row_codec.hpp"
 
@@ -295,7 +296,9 @@ private:
         }
     }
 
+    // Each block written checks for a pending interrupt, so work that spills stops soon after Ctrl-C and its files are removed.
     void flush() {
+        check_interrupt();
         std::size_t offset = 0;
         const auto start = std::chrono::steady_clock::now();
         while (offset < end_) {
@@ -324,7 +327,9 @@ private:
         end_ = 0;
     }
 
+    // Each block read checks as well, so a merge of runs stops soon after Ctrl-C.
     void fill(ReadAheadInput* input) {
+        check_interrupt();
         if (input && input->pending) {
             take_prefetched(*input);
             return;

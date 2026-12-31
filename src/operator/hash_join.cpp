@@ -1,6 +1,7 @@
 #include "rqe/operator/hash_join.hpp"
 #include "rqe/execution/budget_allocator.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/sort/key_comparator.hpp"
 #include "rqe/sort/merge_sort.hpp"
 #include "rqe/sort/row_comparator.hpp"
@@ -275,6 +276,8 @@ public:
         // The held cushion is free while this call runs, for the rows it reads and writes, and held again when it returns a row.
         cushion_hold_.reset();
         try {
+            // Each row asked for checks for a pending interrupt, since rows held in memory can join into far more rows than were read.
+            check_interrupt();
             const bool more = next_row(output);
             if (more && holding_) {
                 hold_cushion();

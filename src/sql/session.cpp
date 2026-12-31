@@ -403,7 +403,7 @@ StatementResult Session::rewrite(const TableInfo& table, const Plan& rows, const
         stats_.add(context);
         check_unique(table, {scratch.path()});
         StatementResult result = report(written);
-        fs::rename(scratch.path(), table.data);
+        replace_rows(scratch.path(), table.data);
         return result;
     } catch (...) {
         rethrow_after_scratch(scratch);

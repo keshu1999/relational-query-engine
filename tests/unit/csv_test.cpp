@@ -1,14 +1,17 @@
 #include "rqe/operator/csv_scan.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/operator/scan.hpp"
 #include "rqe/storage/csv.hpp"
 #include "common/failing_plan.hpp"
 #include "common/file_helpers.hpp"
+#include "common/interrupting_plan.hpp"
 #include "common/test_helpers.hpp"
 
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -411,6 +414,37 @@ void test_failed_writes_name_a_staging_file_left_behind() {
 #endif
 }
 
+// A pending interrupt stops a CSV scan before its next row, and a write before its next row, with nothing published or left behind.
+void test_interrupts_stop_scans_and_writes() {
+    rqe::test::TemporaryDirectory directory;
+    const auto path = directory.path() / "data.csv";
+    write_file(path, "id,name,score,active\n1,a,2,true\n2,b,3,false\n");
+    ExecutionContext context{ExecutionOptions{1 << 20, directory.path(), 42, false}};
+    const CsvScanPlan scan{schema(), path};
+    auto iterator = scan.make_iterator(context);
+    iterator->open();
+    Row row;
+    require(iterator->next(row), "the first record was not read");
+    request_interrupt(SIGINT);
+    require_throws<Interrupted>([&] { (void)iterator->next(row); }, "a CSV scan ignored a pending interrupt");
+    clear_interrupt();
+    require_throws<std::logic_error>([&] { (void)iterator->next(row); }, "an interrupted scan kept reading");
+    iterator->close();
+    row = Row{};
+    // These rows are held in memory by a plan that never checks, so only the writer can stop.
+    const rqe::test::InterruptingPlan rows{std::make_unique<ScanPlan>(schema(), tricky_rows()), 1};
+    const auto out = directory.path() / "result.csv";
+    require_throws<Interrupted>([&] { (void)write_csv(rows, out, context); }, "a CSV write ignored a pending interrupt");
+    clear_interrupt();
+    // An interrupt that comes as the rows end still keeps the file from being published.
+    const rqe::test::InterruptingPlan ending{std::make_unique<ScanPlan>(schema(), tricky_rows()), tricky_rows().size()};
+    require_throws<Interrupted>([&] { (void)write_csv(ending, out, context); }, "a CSV write published its file after an interrupt at its end");
+    clear_interrupt();
+    const auto files = std::distance(std::filesystem::directory_iterator{directory.path()}, std::filesystem::directory_iterator{});
+    require(!std::filesystem::exists(out) && files == 1, "an interrupted write published its file or left its staging file");
+    require(context.memory().used_bytes() == 0, "an interrupted scan or write leaked memory");
+}
+
 void test_lifecycle_and_failed_writes() {
     rqe::test::TemporaryDirectory directory;
     const auto path = directory.path() / "data.csv";
@@ -450,6 +484,7 @@ int main() {
         {"failure keeps earlier rows", test_failure_keeps_earlier_rows},
         {"readers and writers check options alike", test_readers_and_writers_check_options_alike},
         {"lifecycle and failed writes", test_lifecycle_and_failed_writes},
+        {"interrupts stop scans and writes", test_interrupts_stop_scans_and_writes},
         {"failed writes name a staging file left behind", test_failed_writes_name_a_staging_file_left_behind},
     });
 }

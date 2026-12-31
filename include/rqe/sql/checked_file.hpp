@@ -1,6 +1,8 @@
 #ifndef RQE_SQL_CHECKED_FILE_HPP
 #define RQE_SQL_CHECKED_FILE_HPP
 
+#include "rqe/storage/interruptible_io.hpp"
+
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -31,6 +33,8 @@ protected:
 private:
     std::filesystem::path path_;
     std::FILE* file_ = nullptr;
+    // Whether reading the file can wait on another process, as for a pipe, and whether its end was read.
+    ReadState read_state_;
     std::array<char, 4096> buffer_{};
 };
 

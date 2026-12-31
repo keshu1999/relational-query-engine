@@ -28,6 +28,7 @@ add_library(rqe
     src/data/schema.cpp
     src/data/row.cpp
     src/execution/execution_context.cpp
+    src/execution/interrupt.cpp
     src/execution/memory_budget.cpp
     src/project/execution_options.cpp
     src/operator/scan.cpp
@@ -58,6 +59,7 @@ add_library(rqe
     src/storage/result_writer.cpp
     src/storage/csv.cpp
     src/storage/publish_file.cpp
+    src/storage/interruptible_io.cpp
     src/operator/csv_scan.cpp
 )
 

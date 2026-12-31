@@ -1,4 +1,5 @@
 #include "rqe/sql/csv_schema.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/sql/checked_file.hpp"
 #include "rqe/sql/text.hpp"
 
@@ -21,7 +22,9 @@ namespace fs = std::filesystem;
 namespace {
 
 // Reads one RFC 4180 record, returning false at the end of the input, and keeps whether each field was quoted.
+// Inference can read millions of records before a column shows its type, so each record checks for an interrupt.
 bool read_record(std::istream& in, char delimiter, std::vector<std::string>& fields, std::vector<bool>& quoted) {
+    check_interrupt();
     fields.clear();
     quoted.clear();
     int c = in.get();

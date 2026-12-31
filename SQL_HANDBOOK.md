@@ -138,6 +138,8 @@ make demo-sql                                 # runs examples/sql/company.sql on
 
 At the interactive prompt, a statement or dot-command error prints a message and returns you to the prompt. An error in a `.read` file stops that file and returns you to the prompt. With `-c`, `-f`, or input from a pipe, the statements run in order and the first error stops them with exit status 1. Statements that already ran keep their changes, since there are no transactions. Statements on the same line are checked together first, so a syntax error anywhere on a line runs none of that line's statements. Argument errors exit with 2 before anything runs.
 
+Ctrl-C stops the running statement and removes its temporary files, as far as the system allows. One Ctrl-C is enough, even while a statement waits on a named pipe or on output that nothing is reading. The statement makes no change, unless it had already started saving one, which then finishes. A result that was being printed is cut short, possibly in the middle of a line. In the interactive shell it returns you to the prompt. During `.read` it stops the whole file, even while the shell waits for more of the file from a named pipe. With `-c`, `-f`, or input from a pipe, no later statement runs, and the shell ends by the signal, which a calling shell reports as status 130. `SIGTERM` and `SIGHUP` stop a statement the same way and then end the shell. Pressing Ctrl-C again does not end the shell any sooner. On Windows, Ctrl-C ends the shell at once, without this cleanup.
+
 | Command | Purpose |
 |---|---|
 | `.help` | List the commands, with examples |
@@ -151,7 +153,7 @@ At the interactive prompt, a statement or dot-command error prints a message and
 | `.witness on\|off`, `.join merge\|hash`, `.memory BYTES` | Verify operators or not, choose the join method, and set the budget |
 | `.quit`, `.exit` | Leave the shell |
 
-`SELECT ... INTO 'result.csv';` saves one query's rows instead of printing them, tab-separated for a `.tsv` path. Neither `INTO` nor `.output` replaces an existing file. If a query fails, `INTO` leaves no file, while `.output` keeps the rows it had already written.
+`SELECT ... INTO 'result.csv';` saves one query's rows instead of printing them, tab-separated for a `.tsv` path. Neither `INTO` nor `.output` replaces an existing file. If a query fails or is stopped with Ctrl-C, `INTO` leaves no file, while `.output` keeps the rows it had already written.
 
 ## See What a Query Did
 

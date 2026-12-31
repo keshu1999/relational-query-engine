@@ -3,11 +3,14 @@
 #include "rqe/operator/scan.hpp"
 #include "rqe/data/schema.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "common/file_helpers.hpp"
 #include "common/generated_scan.hpp"
+#include "common/interrupting_plan.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
+#include <csignal>
 #include <cstdint>
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -241,6 +244,43 @@ void test_external_sort_spills_merges_and_reopens() {
     iterator->close();
     output = Row{};
     require(context.memory().used_bytes() == 0, "reopened external sort leaked memory");
+}
+
+// An interrupt stops a sort that spills, while it writes runs or while it merges them, and its run files go as it unwinds.
+void test_interrupts_remove_spilled_runs() {
+    const Schema schema{{{"key", DataType::Int64}, {"val", DataType::String}}};
+    std::vector<Row> input;
+    for (std::int64_t i = 0; i < 300; i++) {
+        input.push_back(Row{{Value{(i * 37) % 11}, Value{std::string(200, 'a') + std::to_string(i)}}});
+    }
+    for (const bool read_ahead : {true, false}) {
+        for (const bool merging : {false, true}) {
+            const rqe::test::TemporaryDirectory directory;
+            ExecutionOptions options{24576, directory.path(), 42, false};
+            options.read_ahead = read_ahead;
+            ExecutionContext context{options};
+            // Halfway through the input the interrupt arrives while runs are written, and otherwise after the merge's first row.
+            const std::size_t interrupt_at = merging ? input.size() + 1 : input.size() / 2;
+            const SortPlan plan{std::make_unique<rqe::test::InterruptingPlan>(std::make_unique<ScanPlan>(schema, input), interrupt_at),
+                                SortKey{KeyColumn{0}}};
+            auto iterator = plan.make_iterator(context);
+            Row output;
+            require_throws<Interrupted>([&] {
+                iterator->open();
+                if (merging) {
+                    require(context.stats().bytes_written > 0 && iterator->next(output), "the sort did not spill and merge");
+                    request_interrupt(SIGINT);
+                }
+                while (iterator->next(output)) {
+                }
+            }, "a spilled sort ignored a pending interrupt");
+            clear_interrupt();
+            iterator->close();
+            output = Row{};
+            require(std::filesystem::is_empty(directory.path()), "an interrupted sort left run files behind");
+            require(context.memory().used_bytes() == 0, "an interrupted sort leaked memory");
+        }
+    }
 }
 
 void test_external_sort_duplicate_and_constant_keys() {
@@ -1192,6 +1232,7 @@ int main() {
         {"budget failure cleanup and retry", test_budget_failure_cleanup_and_retry},
         {"failure after input releases buffers", test_failure_after_input_releases_buffers},
         {"external sort spills, merges and reopens", test_external_sort_spills_merges_and_reopens},
+        {"interrupts remove spilled runs", test_interrupts_remove_spilled_runs},
         {"external sort duplicate and constant keys", test_external_sort_duplicate_and_constant_keys},
         {"external sort skewed row sizes", test_external_sort_skewed_row_sizes},
         {"presorted runs chain", test_presorted_runs_chain},

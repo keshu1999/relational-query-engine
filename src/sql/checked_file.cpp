@@ -1,18 +1,13 @@
 #include "rqe/sql/checked_file.hpp"
+#include "rqe/storage/interruptible_io.hpp"
 
-#include <cerrno>
 #include <ios>
 #include <system_error>
 
 namespace rqe::sql {
 
-CheckedFileBuffer::CheckedFileBuffer(const std::filesystem::path& path) : path_(path) {
-#if defined(_WIN32)
-    file_ = ::_wfopen(path.c_str(), L"rb");
-#else
-    file_ = std::fopen(path.c_str(), "rb");
-#endif
-}
+CheckedFileBuffer::CheckedFileBuffer(const std::filesystem::path& path)
+    : path_(path), file_(open_for_reading(path)), read_state_{file_ != nullptr && can_wait(file_), false} {}
 
 CheckedFileBuffer::~CheckedFileBuffer() {
     if (file_) {
@@ -31,13 +26,13 @@ CheckedFileBuffer::int_type CheckedFileBuffer::underflow() {
     if (!file_) {
         return traits_type::eof();
     }
-    errno = 0;
-    const std::size_t got = std::fread(buffer_.data(), 1, buffer_.size(), file_);
+    // A pipe or terminal is waited for in steps that a pending interrupt ends, which then throws Interrupted.
+    int error = 0;
+    const std::size_t got = read_file(file_, read_state_, buffer_.data(), buffer_.size(), error);
+    if (error != 0) {
+        throw std::ios_base::failure("cannot read " + path_.string(), std::error_code{error, std::generic_category()});
+    }
     if (got == 0) {
-        // Only ferror tells a failed read from the end of the file.
-        if (std::ferror(file_)) {
-            throw std::ios_base::failure("cannot read " + path_.string(), std::error_code{errno, std::generic_category()});
-        }
         return traits_type::eof();
     }
     setg(buffer_.data(), buffer_.data(), buffer_.data() + got);
@@ -51,6 +46,7 @@ CheckedFileBuffer::pos_type CheckedFileBuffer::seekoff(off_type offset, std::ios
         return pos_type(off_type(-1));
     }
     setg(buffer_.data(), buffer_.data(), buffer_.data());
+    read_state_.ended = false;
     return pos_type(0);
 }
 

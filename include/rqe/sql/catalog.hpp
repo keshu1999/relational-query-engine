@@ -68,8 +68,12 @@ private:
 // Copies every line after the header of one CSV file to the end of a table's CSV file, through a copy buffer charged to memory.
 // A table edited by hand may have lost its final line break, which is restored first so the new rows start on their own line.
 // Every read and write is checked and the final size confirmed, and any failure cuts the table back to its old size.
-// The streams are unbuffered and the header is skipped, and the copy buffer is charged to the statement's budget.
+// A pending interrupt stops it only before the table grows, so an append that has started, or its rollback, finishes.
 void append_rows(const std::filesystem::path& from, const std::filesystem::path& to, MemoryBudget& memory, std::size_t buffer_bytes);
+
+// Replaces a table's CSV file with a complete staged one by renaming it into place, so the table is either the old one or the new one.
+// A pending interrupt stops it first, which is the last check before an UPDATE or DELETE changes the table.
+void replace_rows(const std::filesystem::path& from, const std::filesystem::path& to);
 
 }
 

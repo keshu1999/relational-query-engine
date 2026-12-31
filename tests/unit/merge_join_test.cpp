@@ -2,12 +2,14 @@
 #include "rqe/operator/scan.hpp"
 #include "rqe/operator/sort.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "common/execution_helpers.hpp"
 #include "common/file_helpers.hpp"
 #include "common/join_tuples.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -337,6 +339,28 @@ void test_failure_requires_close() {
     require(context.memory().used_bytes() == 0, "failed join leaked memory");
 }
 
+// Rows held in memory can join into far more rows than were read, so the join checks each row it returns for a pending interrupt.
+void test_interrupts_stop_joins_held_in_memory() {
+    ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
+    std::vector<Tuple> same;
+    for (int i = 0; i < 100; i++) {
+        same.push_back({1, "v" + std::to_string(i)});
+    }
+    const SortKey key{KeyColumn{0}};
+    const MergeJoinPlan plan{sorted(same, "lv", key), sorted(same, "rv", key), key, key, MergeJoinMode::Inner};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row row;
+    require(iterator->next(row), "the join returned no rows");
+    request_interrupt(SIGINT);
+    require_throws<Interrupted>([&] { (void)iterator->next(row); }, "a join held in memory ignored a pending interrupt");
+    clear_interrupt();
+    rqe::test::require_closed_after_failure(*iterator, "MergeJoin continued after an interrupt");
+    iterator->close();
+    row = Row{};
+    require(context.memory().used_bytes() == 0, "an interrupted join leaked memory");
+}
+
 void test_validation() {
     const SortKey key{KeyColumn{0}};
     require_throws<std::invalid_argument>([&] {
@@ -411,6 +435,7 @@ int main() {
         {"small groups stay in memory when memory is short", test_small_groups_stay_in_memory_when_memory_is_short},
         {"unsorted input is rejected", test_unsorted_input_is_rejected},
         {"failure requires close", test_failure_requires_close},
+        {"interrupts stop joins held in memory", test_interrupts_stop_joins_held_in_memory},
         {"validation", test_validation},
         {"lifecycle", test_lifecycle},
     });

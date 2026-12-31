@@ -1,3 +1,4 @@
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/execution/memory_budget.hpp"
 #include "rqe/sql/catalog.hpp"
 #include "common/file_helpers.hpp"
@@ -59,6 +60,85 @@ void test_append_buffer_budget() {
     require(file_bytes(to) == "v\n1\n2\n3\n4\n", "a long header was copied or lost the rows after it");
 }
 
+// The names in a folder, sorted.
+std::vector<std::string> names(const std::filesystem::path& folder) {
+    std::vector<std::string> found;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+        found.push_back(entry.path().filename().string());
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+// Requests an interrupt and runs the change, returning whether it stopped for the interrupt and left it pending.
+// The interrupt is cleared afterwards, whatever happened.
+template <class Change>
+bool stopped_by_interrupt(const Change& change) {
+    struct Clear {
+        ~Clear() { rqe::clear_interrupt(); }
+    } clear;
+    rqe::request_interrupt(SIGINT);
+    try {
+        change();
+    } catch (const rqe::Interrupted& interrupted) {
+        return interrupted.signal() == SIGINT && rqe::pending_interrupt() == SIGINT;
+    }
+    return false;
+}
+
+// A pending interrupt stops each change just before its first lasting step, so nothing changes and no file is left behind.
+// Inferring a file's columns and checking a new table's columns, which can take long, stop for it too.
+void test_interrupts_stop_changes_before_they_start() {
+    rqe::test::TemporaryDirectory directory;
+    const auto root = directory.path() / "data";
+    rqe::sql::Catalog catalog{root};
+    const rqe::Schema schema{{{"k", rqe::DataType::Int64}}};
+    require(stopped_by_interrupt([&] { catalog.create_database("d", false); }) && !catalog.has_database("d"),
+            "an interrupted CREATE DATABASE made the database");
+    catalog.create_database("d", false);
+    const auto rows = directory.path() / "rows.csv";
+    write(rows, "k\n1\n");
+    require(stopped_by_interrupt([&] { (void)rqe::sql::infer_schema(rows); }), "inferring a file's columns ignored an interrupt");
+    require(stopped_by_interrupt([&] { catalog.check_new_table("d", "t", schema); }), "checking a new table's columns ignored an interrupt");
+    require(stopped_by_interrupt([&] { (void)catalog.create_table("d", "t", schema, {false}); }) && std::filesystem::is_empty(root / "d"),
+            "an interrupted CREATE TABLE made the table or left a file");
+    const auto table = catalog.create_table("d", "t", schema, {false});
+    require(stopped_by_interrupt([&] { (void)catalog.drop_table("d", "t", false); }) && catalog.has_table("d", "t") && file_bytes(table.data) == "k\n",
+            "an interrupted DROP TABLE removed the table");
+    const auto staged = directory.path() / "staged.csv";
+    write(staged, "k\n42\n");
+    rqe::MemoryBudget budget{4096};
+    require(stopped_by_interrupt([&] { rqe::sql::append_rows(staged, table.data, budget, 64); }) && file_bytes(table.data) == "k\n" &&
+                budget.used_bytes() == 0,
+            "an interrupted append changed the table or kept its buffer charged");
+    require(stopped_by_interrupt([&] { rqe::sql::replace_rows(staged, table.data); }) && file_bytes(table.data) == "k\n" && file_bytes(staged) == "k\n42\n",
+            "an interrupted UPDATE or DELETE replaced the table");
+    require(stopped_by_interrupt([&] { (void)catalog.drop_database("d", false); }) && catalog.has_table("d", "t"),
+            "an interrupted DROP DATABASE removed the database");
+    require(names(root) == std::vector<std::string>{"d"} && names(root / "d") == std::vector<std::string>{"t.csv", "t.schema"},
+            "an interrupted change left a file behind");
+}
+
+// An interrupt that arrives once CREATE TABLE has published its rows waits for the schema, so the whole table is made and the interrupt stays pending.
+void test_interrupts_wait_for_a_started_create() {
+    rqe::test::TemporaryDirectory directory;
+    rqe::sql::Catalog catalog{directory.path() / "data"};
+    catalog.create_database("d", false);
+    const auto staged = catalog.scratch_path("d", "t");
+    write(staged, "k\n42\n");
+    bool created = false;
+    try {
+        (void)catalog.create_table("d", "t", rqe::Schema{{{"k", rqe::DataType::Int64}}}, {false}, staged, [] { rqe::request_interrupt(SIGINT); });
+        created = true;
+    } catch (const rqe::Interrupted&) {
+    }
+    const int pending = rqe::pending_interrupt();
+    rqe::clear_interrupt();
+    require(created && pending == SIGINT, "an interrupt between CREATE TABLE's two files stopped it or was lost");
+    require(catalog.has_table("d", "t") && file_bytes(catalog.table("d", "t").data) == "k\n42\n" && !std::filesystem::exists(staged),
+            "a CREATE TABLE interrupted between its files did not make the whole table");
+}
+
 // DROP DATABASE removes nested folders too, and the shell never deletes a folder it did not just drop, whatever its name.
 void test_dropped_database_cleanup() {
     rqe::test::TemporaryDirectory directory;
@@ -74,12 +154,7 @@ void test_dropped_database_cleanup() {
     write(data / ".rqe-dropped-1234" / "inner" / "t.csv", "a\n1\n");
     require_output(run(directory.path(), "DROP DATABASE d;"), "Database d dropped.\n", "a database holding nested folders was not dropped");
     require_output(run(directory.path(), ".mode csv\nSHOW DATABASES;"), "database\n", "a hidden folder was listed as a database");
-    std::vector<std::string> left;
-    for (const auto& entry : std::filesystem::directory_iterator(data)) {
-        left.push_back(entry.path().filename().string());
-    }
-    std::sort(left.begin(), left.end());
-    require(left == std::vector<std::string>{".dropped-project-backup", ".rqe-dropped-1234"},
+    require(names(data) == std::vector<std::string>{".dropped-project-backup", ".rqe-dropped-1234"},
             "DROP DATABASE left something behind or removed a folder it did not drop");
     require(file_bytes(data / ".dropped-project-backup" / "notes.txt") == "keep me\n" &&
                 file_bytes(data / ".rqe-dropped-1234" / "inner" / "t.csv") == "a\n1\n",
@@ -292,5 +367,7 @@ int main() {
 #endif
         {"append buffer budget", test_append_buffer_budget},
         {"damaged schema files", test_damaged_schema_files},
+        {"interrupts stop changes before they start", test_interrupts_stop_changes_before_they_start},
+        {"interrupts wait for a started CREATE TABLE", test_interrupts_wait_for_a_started_create},
     });
 }

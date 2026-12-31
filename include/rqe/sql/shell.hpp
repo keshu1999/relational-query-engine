@@ -29,6 +29,8 @@ struct ShellOptions {
 
 // Reads statements ending in ';' and dot-commands such as .help and .tables, runs them, and prints messages and results.
 // Returns 0 when every statement succeeded, and 1 when one failed, which ends a script or -c run at the failing statement.
+// An interrupt stops the statement it reaches, and the shell then returns 1 with the interrupt still pending.
+// Only Ctrl-C in an interactive session is forgotten instead, so it cancels just that statement.
 int run_shell(const ShellOptions& options, std::istream& in, std::ostream& out, std::ostream& err);
 
 }

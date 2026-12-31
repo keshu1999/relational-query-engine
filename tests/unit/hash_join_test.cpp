@@ -3,14 +3,17 @@
 #include "rqe/operator/scan.hpp"
 #include "rqe/operator/sort.hpp"
 #include "rqe/execution/execution_context.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "common/execution_helpers.hpp"
 #include "common/failing_plan.hpp"
 #include "common/file_helpers.hpp"
+#include "common/interrupting_plan.hpp"
 #include "common/join_tuples.hpp"
 #include "common/test_helpers.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -531,6 +534,58 @@ void test_failure_requires_close() {
     require(std::filesystem::is_empty(directory.path()), "failed build left run files behind");
 }
 
+// An interrupt stops a join that spills, while it probes or while it builds, and its partition files go as it unwinds.
+void test_interrupts_remove_spilled_partitions() {
+    rqe::test::TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{32768, directory.path(), 42, false}};
+    const auto left = tuples(1500, 200, 7, 30, "l", 13);
+    const auto right = tuples(1500, 200, 7, 30, "r", 14);
+    for (const bool building : {false, true}) {
+        auto probe = scan(left, "lv");
+        auto build = scan(right, "rv");
+        if (building) {
+            build = std::make_unique<rqe::test::InterruptingPlan>(std::move(build), 1200);
+        } else {
+            probe = std::make_unique<rqe::test::InterruptingPlan>(std::move(probe), 1000);
+        }
+        const HashJoinPlan plan{std::move(probe), std::move(build), key, key, MergeJoinMode::Inner};
+        auto iterator = plan.make_iterator(context);
+        Row row;
+        // The rows are read and not kept, so a join that ignored the interrupt would finish instead of running out of memory.
+        require_throws<Interrupted>([&] {
+            iterator->open();
+            while (iterator->next(row)) {
+            }
+        }, "a spilled join ignored a pending interrupt");
+        clear_interrupt();
+        iterator->close();
+        row = Row{};
+        require(context.memory().used_bytes() == 0, "an interrupted join leaked memory");
+        require(std::filesystem::is_empty(directory.path()), "an interrupted join left partition files behind");
+    }
+}
+
+// Rows held in memory can join into far more rows than were read, so the join checks each row it returns for a pending interrupt.
+void test_interrupts_stop_joins_held_in_memory() {
+    ExecutionContext context{ExecutionOptions{1024 * 1024, ".", 42, false}};
+    std::vector<Tuple> same;
+    for (int i = 0; i < 100; i++) {
+        same.push_back({1, "v" + std::to_string(i)});
+    }
+    const HashJoinPlan plan{scan(same, "lv"), scan(same, "rv"), key, key, MergeJoinMode::Inner};
+    auto iterator = plan.make_iterator(context);
+    iterator->open();
+    Row row;
+    require(iterator->next(row), "the join returned no rows");
+    request_interrupt(SIGINT);
+    require_throws<Interrupted>([&] { (void)iterator->next(row); }, "a join held in memory ignored a pending interrupt");
+    clear_interrupt();
+    rqe::test::require_closed_after_failure(*iterator, "HashJoin continued after an interrupt");
+    iterator->close();
+    row = Row{};
+    require(context.memory().used_bytes() == 0, "an interrupted join leaked memory");
+}
+
 }
 
 int main() {
@@ -552,5 +607,7 @@ int main() {
         {"build side at the memory boundary", test_build_side_at_the_memory_boundary},
         {"lifecycle", test_lifecycle},
         {"failure requires close", test_failure_requires_close},
+        {"interrupts remove spilled partitions", test_interrupts_remove_spilled_partitions},
+        {"interrupts stop joins held in memory", test_interrupts_stop_joins_held_in_memory},
     });
 }

@@ -135,6 +135,24 @@ if(NOT WIN32)
     set_tests_properties(sql_allocation_failure PROPERTIES LABELS "unit;sql")
 endif()
 
+# Signals, and the driver processes that receive them, need POSIX.
+if(NOT WIN32)
+    add_executable(rqe_interrupt_test unit/interrupt_test.cpp)
+    target_link_libraries(rqe_interrupt_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+    add_test(NAME interrupt COMMAND rqe_interrupt_test)
+    set_tests_properties(interrupt PROPERTIES LABELS "unit")
+
+    add_executable(rqe_interruptible_io_test unit/interruptible_io_test.cpp)
+    target_link_libraries(rqe_interruptible_io_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
+    add_test(NAME interruptible_io COMMAND rqe_interruptible_io_test)
+    set_tests_properties(interruptible_io PROPERTIES LABELS "unit;storage")
+
+    add_executable(rqe_driver_interrupt_test integration/driver_interrupt_test.cpp)
+    target_link_libraries(rqe_driver_interrupt_test PRIVATE rqe_test_support rqe_project_options rqe_project_warnings)
+    add_test(NAME driver_interrupts COMMAND rqe_driver_interrupt_test $<TARGET_FILE:rqe_driver>)
+    set_tests_properties(driver_interrupts PROPERTIES LABELS "driver;sql;sort")
+endif()
+
 add_executable(rqe_limit_test unit/limit_test.cpp)
 target_link_libraries(rqe_limit_test PRIVATE rqe_test_support rqe rqe_project_options rqe_project_warnings)
 add_test(NAME limit_operator COMMAND rqe_limit_test)

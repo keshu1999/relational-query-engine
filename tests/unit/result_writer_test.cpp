@@ -4,6 +4,7 @@
 #include "rqe/operator/sort.hpp"
 #include "rqe/operator/witness.hpp"
 #include "common/file_helpers.hpp"
+#include "common/interrupting_plan.hpp"
 #include "common/run_file_helpers.hpp"
 #include "common/test_helpers.hpp"
 
@@ -236,6 +237,18 @@ void test_invalid_paths() {
     require(fs::is_empty(directory.path()), "invalid arguments created files");
 }
 
+// An interrupt that comes as the rows end stops the result before it is published, with nothing left behind.
+void test_interrupt_at_the_end_publishes_nothing() {
+    TemporaryDirectory directory;
+    ExecutionContext context{ExecutionOptions{65536, directory.path(), 42, false}};
+    const std::vector<Row> rows{Row{{Value{1}}}, Row{{Value{2}}}};
+    const rqe::test::InterruptingPlan plan{std::make_unique<ScanPlan>(schema(), rows), rows.size()};
+    require_throws<Interrupted>([&] { (void)write_result(plan, directory.path() / "out.run", context, 7); },
+                                "a result was published after an interrupt at its end");
+    clear_interrupt();
+    require(fs::is_empty(directory.path()) && context.memory().used_bytes() == 0, "an interrupted result left a file or kept memory");
+}
+
 #if defined(__unix__) || defined(__APPLE__)
 void test_dangling_symlink_is_not_replaced() {
     TemporaryDirectory directory;
@@ -262,6 +275,7 @@ int main() {
         {"empty result and budget failure", test_empty_result_and_budget_failure},
         {"witness failure is not published", test_witness_failure_is_not_published},
         {"invalid output paths", test_invalid_paths},
+        {"interrupt at the end publishes nothing", test_interrupt_at_the_end_publishes_nothing},
 #if defined(__unix__) || defined(__APPLE__)
         {"dangling link is not replaced", test_dangling_symlink_is_not_replaced},
 #endif

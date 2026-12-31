@@ -110,7 +110,7 @@ Every feature above runs end to end, with these limits:
 - `DISTRIBUTION` is `random` (default), `ascending`, `descending`, `duplicates` (ten key values), `constant`, or `nulls` (every fourth key NULL).
 - `uncoded`, `uncached`, and `synchronous` turn off offset-value coding, cache-sized runs, and read-ahead. `ssd` or `hdd` makes each run file transfer take that device's latency plus size over bandwidth from `include/MemHierarchy.h`, one at a time.
 - `sort-sweep` witnesses every table row and reports a boundary beyond `MAX_ROWS` (default 200,000) as `at least MAX_ROWS`.
-- Exit codes are 0 on success, 1 on a runtime error, and 2 on invalid arguments. Reports are colored on a terminal unless `NO_COLOR` is set or `TERM` is `dumb`. `Test.exe --help` prints the usage.
+- Exit codes are 0 on success, 1 on a runtime error, and 2 on invalid arguments. On macOS and Linux, Ctrl-C, `SIGTERM`, or `SIGHUP` stops a command soon after it arrives, removes its temporary files as far as the system allows, and then ends the process by that signal, so a shell reports status 130 for Ctrl-C. One signal is enough even while the command waits on a pipe, a named pipe, or a terminal. On Windows, Ctrl-C ends the process at once, without that cleanup. Reports are colored on a terminal unless `NO_COLOR` is set or `TERM` is `dumb`. `Test.exe --help` prints the usage.
 
 Sort, query, and file commands report the sort's measurements, abridged here from `Test.exe sort 2000 65536` with macOS's default `TMPDIR`, since counts at small budgets shift with the temporary path's length:
 

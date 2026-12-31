@@ -1,4 +1,5 @@
 #include "rqe/sql/catalog.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/execution/memory_budget.hpp"
 #include "rqe/sql/checked_file.hpp"
 #include "rqe/storage/failure.hpp"
@@ -204,6 +205,8 @@ void Catalog::create_database(const std::string& name, bool if_not_exists) {
         }
         throw std::invalid_argument("database '" + name + "' already exists");
     }
+    // The last check for an interrupt, since making the folder makes the database.
+    check_interrupt();
     fs::create_directory(path);
 }
 
@@ -222,6 +225,8 @@ fs::path Catalog::drop_database(const std::string& name, bool if_exists) {
         parked = root_ / (".rqe-dropped-" + std::to_string(random()));
     } while (fs::exists(fs::symlink_status(parked)));
     // Moving the folder aside is the one step that drops the database, so it is either whole or gone.
+    // The last check for an interrupt comes just before it.
+    check_interrupt();
     fs::rename(path, parked);
     // Only this folder is ever removed, and anything the system refuses to delete stays in it for the user to remove.
     remove_folder(parked);
@@ -335,7 +340,9 @@ void Catalog::check_new_table(const std::string& database, const std::string& ta
     if (schema.column_count() == 0) {
         throw std::invalid_argument("a table needs at least one column");
     }
+    // Comparing each name with every earlier one takes long for thousands of columns, so each column checks for an interrupt.
     for (std::size_t i = 0; i < schema.column_count(); i++) {
+        check_interrupt();
         const auto& column = schema.column(i);
         if (column.name.empty() || column.name.find_first_of("\t\r\n") != std::string::npos) {
             throw std::invalid_argument("column names must be non-empty and hold no tab or line break");
@@ -378,6 +385,9 @@ TableInfo Catalog::create_table(const std::string& database, const std::string& 
                     << '\t' << (i < unique.size() && unique[i] ? "unique" : "-") << '\n';
             }
         });
+        // The last check for an interrupt comes before the data is published, and none comes between it and the schema.
+        // So an interrupted CREATE makes no table, and one that started publishing makes the whole table.
+        check_interrupt();
         publish_new_file(data_scratch, data);
         data_published = true;
         if (!rows.empty() && rows_taken) {
@@ -415,6 +425,8 @@ fs::path Catalog::drop_table(const std::string& database, const std::string& tab
     fs::path parked = scratch_path(database, name);
     // The data file moves aside first and the schema goes last, so the table is either still whole or gone.
     const bool has_data = fs::exists(data);
+    // The last check for an interrupt, since moving the data aside starts the drop.
+    check_interrupt();
     if (has_data) {
         fs::rename(data, parked);
     }
@@ -463,6 +475,8 @@ void append_rows(const fs::path& from, const fs::path& to, MemoryBudget& memory,
         }
         ends_line = byte == '\n';
     }
+    // The last check for an interrupt, since the table grows next.
+    check_interrupt();
     try {
         std::ofstream out;
         out.rdbuf()->pubsetbuf(nullptr, 0);
@@ -494,6 +508,11 @@ void append_rows(const fs::path& from, const fs::path& to, MemoryBudget& memory,
         }
         throw;
     }
+}
+
+void replace_rows(const fs::path& from, const fs::path& to) {
+    check_interrupt();
+    fs::rename(from, to);
 }
 
 fs::path Catalog::scratch_path(const std::string& database, const std::string& table) const {

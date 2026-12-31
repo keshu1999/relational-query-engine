@@ -3,12 +3,14 @@
 #include "rqe/sql/csv_schema.hpp"
 #include "rqe/sql/expression.hpp"
 #include "rqe/sql/parser.hpp"
+#include "rqe/execution/interrupt.hpp"
 #include "rqe/storage/csv.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <iostream>
 #include <memory>
@@ -177,6 +179,8 @@ public:
                     best_effort([&] { out_ << shown << std::flush; });
                 }
                 if (!std::getline(in, line)) {
+                    // An interrupt that ends a script's wait for more text also makes the read fail, and it is reported as an interrupt.
+                    check_interrupt();
                     // A read that fails, as when memory runs out, is not the end of the input, so the rest is never silently skipped.
                     // Standard input reads through C's stdin, whose error flag records a failed read the stream reports as an end.
                     if (in.bad() || (&in == &std::cin && std::ferror(stdin))) {
@@ -189,7 +193,7 @@ public:
             // Looking for a dot-command copies nothing, since failing here for lack of memory would report a script as failed after its change finished.
             const auto first = line.find_first_not_of(" \t\r\n");
             if (buffer.empty() && first != std::string::npos && line[first] == '.') {
-                if (!command(trim(line)) && !interactive_) {
+                if (stops(command(trim(line)))) {
                     return false;
                 }
                 if (quit_) {
@@ -201,7 +205,7 @@ public:
             if (ends_statement(buffer)) {
                 const bool ok = statements(buffer);
                 buffer.clear();
-                if (!ok && !interactive_) {
+                if (stops(ok)) {
                     return false;
                 }
             }
@@ -211,12 +215,47 @@ public:
             best_effort([&] { out_ << '\n'; });
         }
         // Text left after the last statement is checked without copying it, since failing here for lack of memory would report a finished change as failed.
-        return buffer.find_first_not_of(" \t\r\n") == std::string::npos || statements(buffer) || interactive_;
+        return !stops(buffer.find_first_not_of(" \t\r\n") == std::string::npos || statements(buffer));
     }
 
+    // Whether a statement or command ends this input, as an error does in a script and a pending interrupt always does.
+    // Ctrl-C at a terminal cancels only what it interrupted, so it is forgotten there and the session goes on.
+    // A write that Ctrl-C cut short leaves its stream bad, so the streams are cleared for the statements that follow.
+    // An interrupt that comes as a statement finishes fails nothing, so a warning says why the input stops.
+    bool stops(bool ok) noexcept {
+        if (interactive_ && pending_interrupt() == SIGINT) {
+            clear_interrupt();
+            out_.clear();
+            err_.clear();
+        }
+        if (ok && pending_interrupt() != 0) {
+            warn("the statement finished, but an interrupt stopped the input after it");
+        }
+        return pending_interrupt() != 0 || (!ok && !interactive_);
+    }
+
+    // Runs a script as one command of this input, so Ctrl-C at a terminal ends the script, even while it waits for more text, and not the session.
+    // The shell is interactive again however the script ends.
+    bool run_script(std::istream& script) {
+        const InterruptScope interruptible;
+        struct Restore {
+            bool& setting;
+            const bool saved = setting;
+            ~Restore() {
+                setting = saved;
+            }
+        };
+        const Restore restore{interactive_};
+        interactive_ = false;
+        return run(script);
+    }
+
+    // Signals wait for a check while the statements run, so one that is interrupted unwinds and removes its files.
     bool statements(const std::string& text) {
+        const InterruptScope interruptible;
         try {
             for (const auto& statement : parse_statements(text)) {
+                check_interrupt();
                 const auto start = std::chrono::steady_clock::now();
                 StatementResult result = session_.execute(statement);
                 if (result.plan) {
@@ -381,7 +420,9 @@ private:
             for (const auto& cells : pending) {
                 print(cells);
             }
+            // Every row after the first 200 checks for a pending interrupt, so a long result stops soon after Ctrl-C.
             while (more && iterator->next(row)) {
+                check_interrupt();
                 print(text_of(row));
             }
         } catch (...) {
@@ -394,7 +435,9 @@ private:
         iterator->close();
         out_ << "(" << count << " row" << (count == 1 ? "" : "s") << ")\n";
         // A stream reports a failed write only through its state, so rows that could not be written make the query fail.
+        // An output that stopped waiting for its reader because of an interrupt reports the interrupt.
         if (!out_.flush()) {
+            check_interrupt();
             throw std::runtime_error("the results could not be written to the output");
         }
         return count;
@@ -439,11 +482,7 @@ private:
                     throw std::invalid_argument("cannot open " + args[1]);
                 }
                 std::istream script{&buffer};
-                const bool saved = interactive_;
-                interactive_ = false;
-                const bool ok = run(script);
-                interactive_ = saved;
-                return ok;
+                return run_script(script);
             } else if (name == ".mode" && args.size() == 2 && (args[1] == "table" || args[1] == "csv" || args[1] == "tsv")) {
                 mode_ = args[1] == "table" ? Mode::Table : args[1] == "csv" ? Mode::Csv : Mode::Tsv;
             } else if (name == ".output" && args.size() == 2) {
